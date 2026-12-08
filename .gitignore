@@ -1,1 +1,5 @@
 target
+node_modules
+.next
+next-env.d.ts
+tests/fixtures/next/AGENTS.md

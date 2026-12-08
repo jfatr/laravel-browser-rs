@@ -1,0 +1,14 @@
+{
+  "name": "laravel-browser-next-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev"
+  },
+  "dependencies": {
+    "next": "16.5.1",
+    "next-auth": "4.24.15",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}
