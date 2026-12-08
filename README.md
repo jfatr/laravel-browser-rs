@@ -40,8 +40,17 @@ async fn users_sign_up_through_the_frontend(app: Application) -> laravel::Result
 - The frontend's backend URL points at one bridge (`127.0.0.1:9899` by default). The bridge
   reads the lane from the `x-laravel-lane` header, or from the lane host in `x-forwarded-host`,
   `Referer` or `Origin`, and forwards the request to that test's server.
+- On Unix every test process listens on the bridge port at once (`SO_REUSEPORT`), so the bridge
+  keeps answering when one of them exits; only requests that process had already accepted are
+  cut. Elsewhere one process listens at a time, and another takes the port over within 200 ms of
+  it exiting. The processes sharing a bridge or frontend port coordinate through files in the
+  temporary directory, so they must run as the same user with the same `TMPDIR`. Frontends that share a bridge port must find the lane the
+  same way (`route_by`).
 - One frontend serves every test, including tests that `cargo test` runs at the same time. The
-  first test starts it, detached and reused by later runs while its port answers.
+  first test starts it, detached and reused by later runs while it answers with the same
+  configuration. A server this crate didn't start on that port fails the test, unless the
+  frontend has no `command`. While the command starts, the first server answering on the port is
+  taken for it, so keep the port free.
 - The browser is Chromium through [playwright-rs](https://github.com/padamson/playwright-rust),
   launched once per process. Actions and assertions wait as Playwright's do.
 
@@ -53,4 +62,12 @@ Install the browser once, and in CI before the tests:
 cargo run --example install-browsers
 ```
 
-Requires `laravel-rust` with `Application::serve_for_test`.
+Requires `laravel-rust` with `Application::serve_for_test`, which is not released yet: until it is,
+`Cargo.toml` depends on a local checkout of the framework's `feat/serve-in-test` branch at
+`../rust-framework/.claude/worktrees/serve-in-test`. Point that path at your own checkout.
+
+To run this crate's own tests, also install the Next.js fixture's dependencies once:
+
+```shell
+npm ci --prefix tests/fixtures/next
+```

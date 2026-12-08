@@ -12,6 +12,26 @@ pub enum Error {
         reason: String,
     },
 
+    /// Two frontends share a bridge port but find the test lane in different ways.
+    #[error(
+        "the laravel-browser bridge on port {port} routes requests by other headers or lane-host setting than this frontend; give this frontend its own `bridge_port`"
+    )]
+    BridgeRoutingConflict {
+        /// The bridge port.
+        port: u16,
+    },
+
+    /// Something this crate didn't start for this frontend already answers on its port.
+    #[error(
+        "port {port} is already served by {holder}; stop it, or drop the frontend's `command` to use a server you run yourself"
+    )]
+    FrontendPortTaken {
+        /// The frontend's port.
+        port: u16,
+        /// What holds the port.
+        holder: String,
+    },
+
     /// The frontend's command couldn't start or never answered.
     #[error("the frontend at {url} isn't ready: {reason}\n\nlast lines of {log}:\n{tail}")]
     FrontendUnavailable {

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use playwright_rs::protocol::locator::{AriaRole, GetByRoleOptions};
 use playwright_rs::{expect, expect_page};
 
 use crate::driver;
@@ -49,7 +50,7 @@ impl Page {
         self
     }
 
-    /// Click the button or link whose text contains `text`.
+    /// Click the button or link whose accessible name contains `text`.
     ///
     /// # Panics
     ///
@@ -57,8 +58,18 @@ impl Page {
     pub async fn press(&self, text: &str) -> &Self {
         let page = self.page.clone();
         let target = text.to_owned();
-        let result =
-            driver::run(async move { page.get_by_text(&target, false).click(None).await }).await;
+        let result = driver::run(async move {
+            let named = || {
+                let mut options = GetByRoleOptions::default();
+                options.name = Some(target.clone());
+                Some(options)
+            };
+            page.get_by_role(AriaRole::Button, named())
+                .or_(&page.get_by_role(AriaRole::Link, named()))
+                .click(None)
+                .await
+        })
+        .await;
         self.check("press", text, result);
         self
     }

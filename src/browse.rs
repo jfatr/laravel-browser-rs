@@ -4,7 +4,6 @@ use laravel::Application;
 use laravel::testing::TestServer;
 use playwright_rs::protocol::BrowserContext;
 
-use crate::bridge::{self, LaneGuard};
 use crate::{Frontend, Page, driver, lane};
 
 /// Browse a [`Frontend`] against the test's own application.
@@ -35,7 +34,6 @@ pub trait BrowsesFrontend {
 impl BrowsesFrontend for Application {
     async fn browse(&self, frontend: &'static Frontend) -> Browse {
         let server = self.serve_for_test().await;
-        let lane = bridge::register(server.port());
 
         if let Err(error) = frontend.ensure(self.config().app.base_path.clone()).await {
             panic!("{error}");
@@ -60,7 +58,6 @@ impl BrowsesFrontend for Application {
                 frontend.port
             ),
             context: Some(context),
-            _lane: lane,
             server,
         }
     }
@@ -71,7 +68,6 @@ impl BrowsesFrontend for Application {
 pub struct Browse {
     base_url: String,
     context: Option<BrowserContext>,
-    _lane: LaneGuard,
     server: TestServer,
 }
 

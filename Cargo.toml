@@ -18,7 +18,7 @@ laravel = { package = "laravel-rust", path = "../rust-framework/.claude/worktree
 playwright-rs = { version = "0.21", default-features = false, features = ["ring", "native-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "process", "macros"] }
 axum = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 bytes = "1"
 thiserror = "2"
 

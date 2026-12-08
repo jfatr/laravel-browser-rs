@@ -12,6 +12,8 @@ mod driver;
 mod error;
 mod frontend;
 mod lane;
+mod loopback;
+mod machine;
 mod page;
 
 pub use self::browse::{Browse, BrowsesFrontend};

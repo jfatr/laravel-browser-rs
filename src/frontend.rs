@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderName;
 use tokio::sync::OnceCell;
 
 use crate::bridge::{self, Routing};
-use crate::{Error, driver};
+use crate::{Error, driver, loopback, machine};
 
 const DEFAULT_BRIDGE_PORT: u16 = 9899;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const LOG_TAIL_BYTES: u64 = 4_000;
 const INHERITED_VARIABLES: [&str; 6] = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG"];
@@ -83,7 +85,10 @@ impl Frontend {
 
     /// The command that serves the frontend, run in its directory without a shell. `{port}`,
     /// `{url}` and `{bridge}` in the arguments become the frontend's port, its URL and the
-    /// bridge's URL. Without a command, the frontend must already be running.
+    /// bridge's URL. A server already answering on the port is reused only when this crate
+    /// started it with the same configuration. Once the command starts, the first server that
+    /// answers on the port is taken for it, so keep the port free while the frontend starts. Without a command, the frontend must already be
+    /// running, and whatever answers on the port is used.
     #[must_use]
     pub fn command<I, S>(mut self, executable: impl Into<String>, arguments: I) -> Self
     where
@@ -125,6 +130,11 @@ impl Frontend {
     }
 
     /// The bridge's port, the same for every test and process. Defaults to 9899.
+    ///
+    /// Frontends that share a bridge port must set the same [`route_by`](Self::route_by) and
+    /// lane-host forwarding; otherwise browsing the second one fails. On Unix every test process
+    /// listens on the port, so it keeps answering when one exits; requests that process had
+    /// already accepted are cut. Elsewhere another process takes the port over within 200 ms.
     #[must_use]
     pub const fn bridge_port(mut self, port: u16) -> Self {
         self.bridge_port = port;
@@ -196,11 +206,11 @@ impl Frontend {
 
     async fn start(&self, base: &Path) -> Result<(), Error> {
         let probe = self.probe_url();
+        let directory = base.join(&self.directory);
         if answers(&probe).await {
-            return Ok(());
+            return self.check_ours(&directory);
         }
 
-        let directory = base.join(&self.directory);
         let log = self.log_path(base);
         let Some(executable) = &self.executable else {
             return Err(Self::unavailable(
@@ -215,15 +225,24 @@ impl Frontend {
             Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
         };
         if answers(&probe).await {
-            return Ok(());
+            return self.check_ours(&directory);
         }
 
-        if let Err(reason) = self.spawn(executable, &directory, &log) {
-            return Err(Self::unavailable(&probe, &log, reason));
-        }
+        let mut child = match self.spawn(executable, &directory, &log) {
+            Ok(child) => child,
+            Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
+        };
 
         let deadline = Instant::now() + self.timeout;
         while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = std::fs::remove_file(self.marker_path());
+                return Err(Self::unavailable(
+                    &probe,
+                    &log,
+                    format!("the command exited with {status}"),
+                ));
+            }
             if answers(&probe).await {
                 return Ok(());
             }
@@ -236,7 +255,7 @@ impl Frontend {
         ))
     }
 
-    fn spawn(&self, executable: &str, directory: &Path, log: &Path) -> Result<(), String> {
+    fn spawn(&self, executable: &str, directory: &Path, log: &Path) -> Result<Child, String> {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("couldn't create {}: {error}", parent.display()))?;
@@ -270,12 +289,73 @@ impl Frontend {
             .stderr(errors);
         detach(&mut command);
 
-        command.spawn().map(drop).map_err(|error| {
+        let child = command.spawn().map_err(|error| {
             format!(
                 "couldn't run `{executable}` in {}: {error}",
                 directory.display()
             )
+        })?;
+        let marker = format!("{}\n{}", child.id(), self.identity(directory));
+        write_private(&self.marker_path(), &marker)
+            .map_err(|error| format!("couldn't record the frontend's process: {error}"))?;
+        Ok(child)
+    }
+
+    /// Accept a frontend already answering on the port only when this crate started it with this
+    /// frontend's configuration; without a command, whatever answers is the frontend.
+    fn check_ours(&self, directory: &Path) -> Result<(), Error> {
+        if self.executable.is_none() {
+            return Ok(());
+        }
+        let marker = self.marker_path();
+        let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
+        let (pid, identity) = recorded.split_once('\n').unwrap_or(("", ""));
+        let alive = is_alive(pid);
+        if !alive {
+            let _ = std::fs::remove_file(&marker);
+        }
+        if alive && identity == self.identity(directory) {
+            return Ok(());
+        }
+        let holder = if alive {
+            format!("process {pid}, started by laravel-browser with another configuration")
+        } else {
+            "a process laravel-browser didn't start".to_owned()
+        };
+        Err(Error::FrontendPortTaken {
+            port: self.port,
+            holder,
         })
+    }
+
+    fn identity(&self, directory: &Path) -> String {
+        let directory = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf());
+        let mut lines = vec![
+            directory.display().to_string(),
+            self.executable.clone().unwrap_or_default(),
+        ];
+        lines.extend(self.arguments.iter().map(|argument| self.fill(argument)));
+        let mut env: BTreeMap<String, String> = self
+            .backend_url_env
+            .iter()
+            .map(|name| (name.clone(), self.bridge_url()))
+            .collect();
+        env.extend(
+            self.env
+                .iter()
+                .map(|(name, value)| (name.clone(), self.fill(value))),
+        );
+        lines.extend(
+            env.into_iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        format!("{:016x}", fnv1a(lines.join("\n").as_bytes()))
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        machine::port_file(&format!("laravel-browser-frontend-{}.process", self.port))
     }
 
     fn fill(&self, value: &str) -> String {
@@ -319,15 +399,60 @@ fn detach(command: &mut Command) {
 #[cfg(not(unix))]
 fn detach(_command: &mut Command) {}
 
+/// A 64-bit FNV-1a digest, stable across builds and processes.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    std::fs::write(path, contents)
+}
+
+#[cfg(unix)]
+fn is_alive(pid: &str) -> bool {
+    pid.parse::<u32>().is_ok()
+        && Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn is_alive(pid: &str) -> bool {
+    pid.parse::<u32>().is_ok()
+        && Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|word| word == pid)
+            })
+}
+
 async fn answers(url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return false;
-    };
-    client.get(url).send().await.is_ok()
+    loopback::client(Some(Duration::from_secs(5)))
+        .get(url)
+        .send()
+        .await
+        .is_ok()
 }
 
 fn tail(log: &Path) -> String {
@@ -341,43 +466,41 @@ fn tail(log: &Path) -> String {
     text
 }
 
-/// A file lock so only one process starts the frontend on a port.
-struct Lock(PathBuf);
+/// A file lock so only one process starts the frontend on a port; the OS releases it when the
+/// process holding it dies.
+struct Lock {
+    _held: File,
+}
 
 impl Lock {
     async fn acquire(port: u16, timeout: Duration) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("laravel-browser-frontend-{port}.lock"));
+        let name = format!("laravel-browser-frontend-{port}.lock");
+        let file = machine::open_shared(&name).map_err(|error| {
+            format!(
+                "couldn't open {}: {error}",
+                machine::port_file(&name).display()
+            )
+        })?;
         let deadline = Instant::now() + timeout;
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale(&path) {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "another process held {} for {timeout:?}",
-                            path.display()
-                        ));
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _held: file }),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     tokio::time::sleep(PROBE_INTERVAL).await;
                 }
-                Err(error) => return Err(format!("couldn't create {}: {error}", path.display())),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(format!(
+                        "another process held {} for {timeout:?}",
+                        machine::port_file(&name).display()
+                    ));
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(format!(
+                        "couldn't lock {}: {error}",
+                        machine::port_file(&name).display()
+                    ));
+                }
             }
         }
     }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn is_stale(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|modified| modified.elapsed().unwrap_or_default() > DEFAULT_TIMEOUT * 2)
 }
