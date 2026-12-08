@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use laravel::Application;
 use laravel::testing::TestServer;
 use playwright_rs::protocol::BrowserContext;
 
-use crate::{Frontend, Page, driver, lane};
+use crate::{Frontend, Page, coverage, driver, lane};
 
 /// Browse a [`Frontend`] against the test's own application.
 pub trait BrowsesFrontend {
@@ -58,6 +59,7 @@ impl BrowsesFrontend for Application {
                 frontend.port
             ),
             context: Some(context),
+            covered_pages: Arc::default(),
             server,
         }
     }
@@ -68,6 +70,7 @@ impl BrowsesFrontend for Application {
 pub struct Browse {
     base_url: String,
     context: Option<BrowserContext>,
+    covered_pages: Arc<Mutex<Vec<playwright_rs::protocol::Page>>>,
     server: TestServer,
 }
 
@@ -82,9 +85,21 @@ impl Browse {
             .context
             .clone()
             .expect("the context is open until the browse drops");
-        let page = driver::run(async move { context.new_page().await })
-            .await
-            .unwrap_or_else(|error| panic!("couldn't open a page: {error}"));
+        let page = driver::run(async move {
+            let page = context.new_page().await?;
+            if coverage::enabled() {
+                coverage::start(&page).await?;
+            }
+            Ok::<_, playwright_rs::Error>(page)
+        })
+        .await
+        .unwrap_or_else(|error| panic!("couldn't open a page: {error}"));
+        if coverage::enabled() {
+            self.covered_pages
+                .lock()
+                .expect("the covered pages lock is never poisoned")
+                .push(page.clone());
+        }
         let page = Page::new(page, self.base_url.clone());
         page.visit(path).await;
         page
@@ -103,10 +118,29 @@ impl Browse {
 
 impl Drop for Browse {
     fn drop(&mut self) {
-        if let Some(context) = self.context.take() {
+        let Some(context) = self.context.take() else {
+            return;
+        };
+        if !coverage::enabled() {
             driver::handle().spawn(async move {
                 let _ = context.close().await;
             });
+            return;
         }
+        let pages = std::mem::take(
+            &mut *self
+                .covered_pages
+                .lock()
+                .expect("the covered pages lock is never poisoned"),
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        driver::handle().spawn(async move {
+            coverage::finish(pages).await;
+            let _ = context.close().await;
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(COVERAGE_TIMEOUT);
     }
 }
+
+const COVERAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

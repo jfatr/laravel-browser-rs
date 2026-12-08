@@ -21,6 +21,7 @@ axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 bytes = "1"
 thiserror = "2"
+serde_json = "1"
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", path = "../rust-framework/.claude/worktrees/serve-in-test", default-features = false, features = ["database-sqlite"] }

@@ -8,6 +8,7 @@
 
 mod bridge;
 mod browse;
+mod coverage;
 mod driver;
 mod error;
 mod frontend;
