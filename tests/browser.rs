@@ -1,0 +1,118 @@
+//! Browser tests against the fixture frontend in `tests/fixtures/frontend`.
+
+use std::sync::LazyLock;
+use std::time::Instant;
+
+use laravel::Application;
+use laravel::db;
+use laravel::event;
+use laravel::routing::Router;
+use laravel_browser::{BrowsesFrontend, Frontend};
+
+db::migrations!(fn migrations = "tests/fixtures/migrations");
+
+static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
+    Frontend::new("tests/fixtures/frontend", 3191)
+        .command("node", ["server.mjs", "{port}"])
+        .backend_url_env("BACKEND_URL")
+        .ready_path("/health")
+        .bridge_port(9891)
+});
+
+struct SignedUp;
+
+async fn count_users() -> laravel::Result<String> {
+    let count = db::default_connection()?
+        .query("SELECT COUNT(*) FROM users")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    Ok(count.to_string())
+}
+
+async fn sign_up() -> laravel::Result<&'static str> {
+    insert_user("abigail@laravel.com").await?;
+    event::dispatch(SignedUp).await?;
+    Ok("Signed up")
+}
+
+async fn insert_user(email: &str) -> laravel::Result<()> {
+    db::default_connection()?
+        .query(db::AssertSqlSafe(format!(
+            "INSERT INTO users (email) VALUES ('{email}')"
+        )))
+        .insert()
+        .await?;
+    Ok(())
+}
+
+fn application() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "primary"),
+            (
+                "DATABASE_URL",
+                concat!(
+                    "sqlite://",
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/target/browser-tests.sqlite"
+                ),
+            ),
+        ])
+        .with_migrations(migrations())
+        .refresh_database()
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/users/count", count_users);
+                route.post("/sign-up", sign_up);
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = application)]
+async fn the_frontend_renders_and_writes_through_the_tests_application(app: Application) {
+    let events = event::fake();
+    insert_user("taylor@laravel.com").await.unwrap();
+
+    let started = Instant::now();
+    let browser = app.browse(&FRONTEND).await;
+    let ready = started.elapsed();
+
+    let page = browser.visit("/users").await;
+    page.assert_see("Users: 1").await;
+    page.press("Add user").await;
+    page.assert_see("Signed up")
+        .await
+        .assert_see("Users: 2")
+        .await;
+    println!("TIMING ready={ready:?} total={:?}", started.elapsed());
+
+    assert_eq!(
+        count_users().await.unwrap(),
+        "2",
+        "the test sees what the frontend wrote"
+    );
+    events.assert_dispatched_times::<SignedUp>(1);
+}
+
+#[laravel::test(app = application)]
+async fn parallel_tests_each_see_their_own_rows(app: Application) {
+    for index in 0..5 {
+        insert_user(&format!("user{index}@laravel.com"))
+            .await
+            .unwrap();
+    }
+
+    let browser = app.browse(&FRONTEND).await;
+
+    browser.visit("/users").await.assert_see("Users: 5").await;
+}
+
+#[laravel::test(app = application)]
+async fn a_test_without_rows_sees_none(app: Application) {
+    let browser = app.browse(&FRONTEND).await;
+
+    browser.visit("/users").await.assert_see("Users: 0").await;
+}

@@ -1,0 +1,32 @@
+//! Browser tests for Laravel for Rust that drive a separate frontend, such as a Next.js app,
+//! against the test's own application: its transaction, its fakes and its clock.
+//!
+//! Each test serves its application on a port of its own, its lane. The browser opens the
+//! frontend on `<subdomain>-w<port>.localhost`, and the frontend reaches the backend through one
+//! bridge, which sends each request to the lane it came from. One frontend serves every test,
+//! including tests that run at the same time.
+
+mod bridge;
+mod browse;
+mod driver;
+mod error;
+mod frontend;
+mod lane;
+mod page;
+
+pub use self::browse::{Browse, BrowsesFrontend};
+pub use self::error::Error;
+pub use self::frontend::Frontend;
+pub use self::lane::HEADER as LANE_HEADER;
+pub use self::page::Page;
+pub use playwright_rs;
+
+/// Run `future` where the browser runs, for Playwright calls made through
+/// [`Page::playwright`].
+pub async fn run<F>(future: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    driver::run(future).await
+}

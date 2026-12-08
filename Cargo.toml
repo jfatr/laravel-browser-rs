@@ -1,0 +1,32 @@
+[package]
+name = "laravel-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Browser tests for Laravel for Rust that drive a separate frontend against the test's own application"
+repository = "https://github.com/jfatr/laravel-browser-rs"
+readme = "README.md"
+license = "MIT"
+keywords = ["laravel", "browser", "testing", "playwright", "e2e"]
+categories = ["web-programming", "development-tools::testing"]
+
+[lib]
+name = "laravel_browser"
+
+[dependencies]
+laravel = { package = "laravel-rust", path = "../rust-framework/.claude/worktrees/serve-in-test", default-features = false }
+playwright-rs = { version = "0.21", default-features = false, features = ["ring", "native-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "process", "macros"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+bytes = "1"
+thiserror = "2"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", path = "../rust-framework/.claude/worktrees/serve-in-test", default-features = false, features = ["database-sqlite"] }
+tempfile = "3"
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"

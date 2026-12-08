@@ -1,0 +1,56 @@
+# laravel-browser
+
+Browser tests for [Laravel for Rust](https://github.com/laravel/rust-framework) that drive a
+separate frontend, such as a Next.js app, against the test's own application: the rows it wrote
+in its transaction, its fakes and its clock.
+
+```rust
+use std::sync::LazyLock;
+use laravel::testing::prelude::*;
+use laravel_browser::{BrowsesFrontend, Frontend};
+
+static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
+    Frontend::new("../frontend", 3101)
+        .command("pnpm", ["exec", "next", "dev", "-p", "{port}"])
+        .backend_url_env("NEXT_BACKEND_URL")
+        .ready_path("/api/health")
+});
+
+#[laravel::test]
+async fn users_sign_up_through_the_frontend(app: Application) -> laravel::Result<()> {
+    let mail = laravel::mail::fake();
+
+    let browser = app.browse(&FRONTEND).await;
+    let page = browser.visit("/sign-up").await;
+    page.fill("#email", "taylor@laravel.com").await;
+    page.press("Create account").await;
+    page.assert_path("/dashboard").await;
+
+    assert_eq!(User::query().count().await?, 1);
+    Ok(())
+}
+```
+
+## How it works
+
+- Each test serves its application on a free port with `serve_for_test`. That port is its
+  lane.
+- The browser opens the frontend on `<subdomain>-w<port>.localhost:<frontend port>`, in a
+  browser context of the test's own.
+- The frontend's backend URL points at one bridge (`127.0.0.1:9899` by default). The bridge
+  reads the lane from the `x-laravel-lane` header, or from the lane host in `x-forwarded-host`,
+  `Referer` or `Origin`, and forwards the request to that test's server.
+- One frontend serves every test, including tests that `cargo test` runs at the same time. The
+  first test starts it, detached and reused by later runs while its port answers.
+- The browser is Chromium through [playwright-rs](https://github.com/padamson/playwright-rust),
+  launched once per process. Actions and assertions wait as Playwright's do.
+
+## Setup
+
+Install the browser once, and in CI before the tests:
+
+```shell
+cargo run --example install-browsers
+```
+
+Requires `laravel-rust` with `Application::serve_for_test`.
