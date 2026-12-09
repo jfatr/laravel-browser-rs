@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::Application;
 use laravel::Error;
-use laravel::errors::{Handled, RecordReports};
+use laravel::testing::ServedReports;
 
 /// The application served on a real port during a test, for the browser and the frontend.
 ///
@@ -20,7 +20,7 @@ use laravel::errors::{Handled, RecordReports};
 #[derive(Debug)]
 pub struct TestServer {
     address: SocketAddr,
-    reports: RecordReports,
+    reports: ServedReports,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     serving: Option<tokio::task::JoinHandle<()>>,
     grace: Duration,
@@ -46,7 +46,7 @@ impl TestServer {
             .local_addr()
             .expect("a bound listener has an address");
 
-        let reports = RecordReports::default();
+        let reports = ServedReports::default();
         let router = recording(app.clone().into_router(), &reports);
 
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -85,13 +85,7 @@ impl TestServer {
 
     /// The errors the application reported while serving so far, which no longer fail the test.
     pub fn take_reports(&self) -> Vec<Arc<Error>> {
-        std::mem::take(
-            &mut *self
-                .reports
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        self.reports.take()
     }
 
     /// Stop the server and wait, up to the `server.shutdown_timeout` setting, for the requests
@@ -140,35 +134,15 @@ impl Drop for TestServer {
 }
 
 /// Wraps `router` so each request records what the application reports into `reports`.
-fn recording(router: axum::Router, reports: &RecordReports) -> axum::Router {
-    let recorded = reports.clone();
-    let handled = reports.clone();
+fn recording(router: axum::Router, reports: &ServedReports) -> axum::Router {
+    let reports = reports.clone();
     axum::Router::new()
         .fallback_service(router)
-        .layer(axum::middleware::map_response(
-            move |response: axum::response::Response| {
-                let handled = handled.clone();
-                async move {
-                    if let Some(Handled {
-                        error,
-                        reported: true,
-                    }) = response.extensions().get::<Handled>()
-                    {
-                        handled
-                            .0
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(Arc::clone(error));
-                    }
-                    response
-                }
-            },
-        ))
         .layer(axum::middleware::map_request(
             move |mut request: axum::extract::Request| {
-                let recorded = recorded.clone();
+                let reports = reports.clone();
                 async move {
-                    request.extensions_mut().insert(recorded);
+                    reports.watch(&mut request);
                     request
                 }
             },

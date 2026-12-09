@@ -62,8 +62,8 @@ Install the browser once, and in CI before the tests:
 cargo run --example install-browsers
 ```
 
-Requires `laravel-rust` with `laravel::errors::{RecordReports, Handled}` public, which is not
-released yet: until it is, `Cargo.toml` depends on a local checkout of the framework's
+Requires `laravel-rust` with `laravel::testing::ServedReports`, which is not released yet: until
+it is, `Cargo.toml` depends on a local checkout of the framework's
 `feat/export-error-reports` branch at `../rust-framework/.claude/worktrees/export-error-reports`.
 Point that path at your own checkout.
 
