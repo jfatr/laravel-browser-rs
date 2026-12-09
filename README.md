@@ -33,7 +33,7 @@ async fn users_sign_up_through_the_frontend(app: Application) -> laravel::Result
 
 ## How it works
 
-- Each test serves its application on a free port with `serve_for_test`. That port is its
+- Each test serves its application on a free port with `TestServer`. That port is its
   lane.
 - The browser opens the frontend on `<subdomain>-w<port>.localhost:<frontend port>`, in a
   browser context of the test's own.
@@ -62,9 +62,10 @@ Install the browser once, and in CI before the tests:
 cargo run --example install-browsers
 ```
 
-Requires `laravel-rust` with `Application::serve_for_test`, which is not released yet: until it is,
-`Cargo.toml` depends on a local checkout of the framework's `feat/serve-in-test` branch at
-`../rust-framework/.claude/worktrees/serve-in-test`. Point that path at your own checkout.
+Requires `laravel-rust` with `laravel::errors::{RecordReports, Handled}` public, which is not
+released yet: until it is, `Cargo.toml` depends on a local checkout of the framework's
+`feat/export-error-reports` branch at `../rust-framework/.claude/worktrees/export-error-reports`.
+Point that path at your own checkout.
 
 To run this crate's own tests, also install the Next.js fixture's dependencies once:
 

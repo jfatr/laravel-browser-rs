@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use laravel::Application;
-use laravel::testing::TestServer;
 use playwright_rs::protocol::BrowserContext;
 
-use crate::{Frontend, Page, coverage, driver, lane};
+use crate::{Frontend, Page, TestServer, coverage, driver, lane};
 
 /// Browse a [`Frontend`] against the test's own application.
 pub trait BrowsesFrontend {
@@ -34,7 +33,7 @@ pub trait BrowsesFrontend {
 
 impl BrowsesFrontend for Application {
     async fn browse(&self, frontend: &'static Frontend) -> Browse {
-        let server = self.serve_for_test().await;
+        let server = TestServer::start(self).await;
 
         if let Err(error) = frontend.ensure(self.config().app.base_path.clone()).await {
             panic!("{error}");

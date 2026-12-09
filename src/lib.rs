@@ -16,12 +16,14 @@ mod lane;
 mod loopback;
 mod machine;
 mod page;
+mod server;
 
 pub use self::browse::{Browse, BrowsesFrontend};
 pub use self::error::Error;
 pub use self::frontend::Frontend;
 pub use self::lane::HEADER as LANE_HEADER;
 pub use self::page::Page;
+pub use self::server::TestServer;
 pub use playwright_rs;
 
 /// Run `future` where the browser runs, for Playwright calls made through
