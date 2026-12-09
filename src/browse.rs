@@ -47,6 +47,9 @@ impl BrowsesFrontend for Application {
         let context = driver::run(async move {
             let context = browser.new_context().await?;
             context.set_extra_http_headers(headers).await?;
+            if coverage::enabled() {
+                coverage::prepare(&context).await?;
+            }
             Ok::<_, playwright_rs::Error>(context)
         })
         .await
@@ -70,7 +73,7 @@ impl BrowsesFrontend for Application {
 pub struct Browse {
     base_url: String,
     context: Option<BrowserContext>,
-    covered_pages: Arc<Mutex<Vec<playwright_rs::protocol::Page>>>,
+    covered_pages: Arc<Mutex<Vec<coverage::CoveredPage>>>,
     server: TestServer,
 }
 
@@ -85,20 +88,22 @@ impl Browse {
             .context
             .clone()
             .expect("the context is open until the browse drops");
-        let page = driver::run(async move {
+        let (page, covered) = driver::run(async move {
             let page = context.new_page().await?;
-            if coverage::enabled() {
-                coverage::start(&page).await?;
-            }
-            Ok::<_, playwright_rs::Error>(page)
+            let covered = if coverage::enabled() {
+                Some(coverage::start(&context, &page).await?)
+            } else {
+                None
+            };
+            Ok::<_, playwright_rs::Error>((page, covered))
         })
         .await
         .unwrap_or_else(|error| panic!("couldn't open a page: {error}"));
-        if coverage::enabled() {
+        if let Some(covered) = covered {
             self.covered_pages
                 .lock()
                 .expect("the covered pages lock is never poisoned")
-                .push(page.clone());
+                .push(covered);
         }
         let page = Page::new(page, self.base_url.clone());
         page.visit(path).await;
@@ -133,13 +138,19 @@ impl Drop for Browse {
                 .lock()
                 .expect("the covered pages lock is never poisoned"),
         );
+        let pending = coverage::pending();
         let (done, finished) = std::sync::mpsc::channel();
         driver::handle().spawn(async move {
-            coverage::finish(pages).await;
+            coverage::finish(pages, pending).await;
             let _ = context.close().await;
             let _ = done.send(());
         });
-        let _ = finished.recv_timeout(COVERAGE_TIMEOUT);
+        if finished.recv_timeout(COVERAGE_TIMEOUT).is_err() {
+            eprintln!(
+                "laravel-browser: saving this test's JavaScript coverage took longer than {}s; it is marked incomplete",
+                COVERAGE_TIMEOUT.as_secs()
+            );
+        }
     }
 }
 

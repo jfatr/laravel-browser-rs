@@ -45,6 +45,15 @@ http
     try {
       if (request.url === "/health") {
         response.end("ok")
+      } else if (request.url === "/coverage") {
+        response.writeHead(200, { "content-type": "text/html" })
+        response.end(`<!DOCTYPE html><html><body><p id="covered"></p><script src="/app.js"></script></body></html>`)
+      } else if (request.url === "/app.js") {
+        response.writeHead(200, { "content-type": "text/javascript" })
+        response.end(`function covered() { document.getElementById("covered").textContent = "Covered" }\ncovered(); //# sourceMappingURL=app.js.map\n`)
+      } else if (request.url === "/app.js.map") {
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify({ version: 3, sources: ["src/app.ts"], names: [], mappings: "AAAA" }))
       } else if (request.url.startsWith("/api/")) {
         await proxy(request, response)
       } else if (request.url === "/users") {

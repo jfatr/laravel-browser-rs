@@ -1,18 +1,46 @@
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use playwright_rs::protocol::{JSCoverageEntry, Page, StartJSCoverageOptions};
+use playwright_rs::protocol::{
+    BrowserContext, CDPSession, JSCoverageEntry, Page, StartJSCoverageOptions,
+};
 use serde_json::{Value, json};
 
 pub(crate) const COVERAGE_DIR_ENV: &str = "LARAVEL_TIA_JS_COVERAGE_DIR";
 pub(crate) const SOURCES_DIR_ENV: &str = "LARAVEL_TIA_JS_SOURCES_DIR";
-const SOURCE_MAP_MARKER: &str = "sourceMappingURL=";
+const ISTANBUL_BINDING: &str = "__laravelTiaIstanbul";
+const ISTANBUL_ON_PAGEHIDE: &str = "addEventListener('pagehide', () => { \
+    if (globalThis.__coverage__ && globalThis.__laravelTiaIstanbul) { \
+        globalThis.__laravelTiaIstanbul(JSON.stringify(globalThis.__coverage__)); \
+    } \
+});";
+const MAP_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+static UNWRITTEN_MARKERS: AtomicUsize = AtomicUsize::new(0);
 
 struct Output {
     coverage: PathBuf,
     sources: PathBuf,
+}
+
+type SourceMapUrls = HashMap<(String, String), String>;
+
+/// A page whose JavaScript coverage is being collected, with the source map URL V8 parsed for each script.
+#[derive(Debug)]
+pub(crate) struct CoveredPage {
+    page: Page,
+    _session: CDPSession,
+    source_maps: Arc<Mutex<SourceMapUrls>>,
+}
+
+enum SourceMap {
+    None,
+    Fetched(String),
+    Failed(String),
 }
 
 /// Returns where JavaScript coverage goes when a test impact analysis records this process.
@@ -33,108 +61,242 @@ pub(crate) fn enabled() -> bool {
     output().is_some()
 }
 
-/// Starts collecting the JavaScript `page` runs, across its navigations.
-pub(crate) async fn start(page: &Page) -> Result<(), playwright_rs::Error> {
+/// Saves the Istanbul counters of every document of `context` when the document is replaced.
+pub(crate) async fn prepare(context: &BrowserContext) -> Result<(), playwright_rs::Error> {
+    context
+        .expose_function(ISTANBUL_BINDING, |arguments| async move {
+            if let Some(output) = output() {
+                save_istanbul(output, arguments.first().and_then(Value::as_str));
+            }
+            Value::Null
+        })
+        .await?;
+    context.add_init_script(ISTANBUL_ON_PAGEHIDE).await
+}
+
+/// Starts collecting the JavaScript `page` runs across its navigations, and the source map URL of every script it parses.
+pub(crate) async fn start(
+    context: &BrowserContext,
+    page: &Page,
+) -> Result<CoveredPage, playwright_rs::Error> {
+    let session = context.new_cdp_session(page).await?;
+    let source_maps: Arc<Mutex<SourceMapUrls>> = Arc::default();
+    let recorded = Arc::clone(&source_maps);
+    session.on("Debugger.scriptParsed", move |event| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            let text = |field: &str| event[field].as_str().unwrap_or_default().to_string();
+            recorded
+                .lock()
+                .expect("the source map lock is never poisoned")
+                .insert((text("scriptId"), text("url")), text("sourceMapURL"));
+            Ok(())
+        }
+    });
+    session.send("Debugger.enable", None).await?;
+    session
+        .send("Debugger.setSkipAllPauses", Some(json!({ "skip": true })))
+        .await?;
     page.coverage()
         .start_js_coverage(StartJSCoverageOptions::default().reset_on_navigation(false))
-        .await
+        .await?;
+    Ok(CoveredPage {
+        page: page.clone(),
+        _session: session,
+        source_maps,
+    })
+}
+
+/// Writes a marker saying this test's coverage is not complete yet; `finish` removes it once everything is saved.
+pub(crate) fn pending() -> Option<PathBuf> {
+    output().and_then(|output| {
+        mark(
+            output,
+            "the browser did not finish saving this test's coverage",
+        )
+    })
 }
 
 /// Stops collecting on `pages` and writes what they ran, with each script's source and source map.
-pub(crate) async fn finish(pages: Vec<Page>) {
+pub(crate) async fn finish(pages: Vec<CoveredPage>, pending: Option<PathBuf>) {
     let Some(output) = output() else {
         return;
     };
-    for page in pages {
-        let istanbul = page
+    for covered in pages {
+        let page = &covered.page;
+        match page
             .evaluate_value("JSON.stringify(globalThis.__coverage__ ?? null)")
             .await
-            .ok();
-        let Ok(entries) = page.coverage().stop_js_coverage().await else {
-            continue;
-        };
-        let scripts = write_scripts(output, entries).await;
-        write(&output.coverage, "v8", &Value::Array(scripts));
-        if let Some(istanbul) = istanbul.filter(|text| text != "null")
-            && let Ok(value) = serde_json::from_str::<Value>(&istanbul)
         {
-            write(&output.coverage, "istanbul", &value);
+            Ok(text) => save_istanbul(output, Some(&text)),
+            Err(error) => {
+                mark(
+                    output,
+                    &format!("reading the Istanbul counters failed: {error}"),
+                );
+            }
         }
+        match page.coverage().stop_js_coverage().await {
+            Ok(entries) => {
+                let source_maps = std::mem::take(
+                    &mut *covered
+                        .source_maps
+                        .lock()
+                        .expect("the source map lock is never poisoned"),
+                );
+                save_scripts(output, entries, &source_maps).await;
+            }
+            Err(error) => {
+                mark(output, &format!("stopping the V8 coverage failed: {error}"));
+            }
+        }
+    }
+    settle(pending);
+}
+
+/// Removes the pending marker, unless a later marker could not be written: then it stays as the trace of the gap.
+fn settle(pending: Option<PathBuf>) {
+    if let Some(pending) = pending
+        && UNWRITTEN_MARKERS.load(Ordering::Relaxed) == 0
+    {
+        let _ = std::fs::remove_file(pending);
     }
 }
 
-async fn write_scripts(output: &Output, entries: Vec<JSCoverageEntry>) -> Vec<Value> {
-    let mut scripts = Vec::new();
-    for entry in entries {
-        let Some(source) = entry.source else {
-            continue;
-        };
-        if !entry.url.starts_with("http") {
-            continue;
+fn save_istanbul(output: &Output, text: Option<&str>) {
+    let Some(text) = text.filter(|text| *text != "null") else {
+        return;
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => {
+            if let Err(error) = write(&output.coverage, "istanbul", &value) {
+                mark(
+                    output,
+                    &format!("writing the Istanbul counters failed: {error}"),
+                );
+            }
         }
-        let key = content_key(&entry.url, &source);
-        let source_file = output.sources.join(format!("{key}.json"));
-        if !source_file.exists() {
-            let map = source_map(&entry.url, &source).await;
-            write_atomically(
-                &source_file,
-                &json!({ "url": entry.url, "source": source, "map": map }),
+        Err(error) => {
+            mark(
+                output,
+                &format!("the Istanbul counters do not parse: {error}"),
             );
         }
-        let functions: Vec<Value> = entry
-            .functions
-            .iter()
-            .map(|function| {
-                let ranges: Vec<[i64; 3]> = function
-                    .ranges
-                    .iter()
-                    .map(|range| {
-                        [
-                            range.start_offset as i64,
-                            range.end_offset as i64,
-                            range.count,
-                        ]
-                    })
-                    .collect();
-                json!({ "name": function.function_name, "ranges": ranges })
-            })
-            .collect();
-        scripts.push(json!({ "url": entry.url, "source": key, "functions": functions }));
     }
-    scripts
 }
 
-/// Fetches the external source map a script names, or `None` when it has none or it is inline.
-async fn source_map(url: &str, source: &str) -> Option<String> {
-    let reference = source
-        .rsplit_once(SOURCE_MAP_MARKER)?
-        .1
-        .lines()
-        .next()?
-        .trim();
-    if reference.starts_with("data:") {
-        return None;
+async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_maps: &SourceMapUrls) {
+    let scripts: Vec<(JSCoverageEntry, String)> = entries
+        .into_iter()
+        .filter(|entry| !entry.url.is_empty())
+        .filter_map(|entry| {
+            let key = content_key(&entry.url, entry.source.as_deref()?);
+            Some((entry, key))
+        })
+        .collect();
+    let records: Vec<Value> = scripts
+        .iter()
+        .map(|(entry, key)| script_record(entry, key))
+        .collect();
+    if let Err(error) = write(&output.coverage, "v8", &Value::Array(records)) {
+        mark(output, &format!("writing the V8 coverage failed: {error}"));
     }
-    let base = reqwest::Url::parse(url).ok()?;
-    let mut map_url = base.join(reference).ok()?;
+    for (entry, key) in scripts {
+        let source_file = output.sources.join(format!("{key}.json"));
+        if source_file.exists() {
+            continue;
+        }
+        let Some(map_url) = source_maps.get(&(entry.script_id.clone(), entry.url.clone())) else {
+            mark(
+                output,
+                &format!("V8 reported no source map URL for {}", entry.url),
+            );
+            continue;
+        };
+        let source = entry.source.unwrap_or_default();
+        let map = match source_map(&entry.url, map_url).await {
+            SourceMap::None => Value::Null,
+            SourceMap::Fetched(map) => Value::String(map),
+            SourceMap::Failed(reason) => {
+                mark(
+                    output,
+                    &format!(
+                        "the source map of {} could not be read: {reason}",
+                        entry.url
+                    ),
+                );
+                continue;
+            }
+        };
+        let content = json!({ "url": entry.url, "source": source, "map": map });
+        if let Err(error) = write_atomically(&source_file, &content) {
+            mark(
+                output,
+                &format!("writing the source of {} failed: {error}", entry.url),
+            );
+        }
+    }
+}
+
+fn script_record(entry: &JSCoverageEntry, key: &str) -> Value {
+    let functions: Vec<Value> = entry
+        .functions
+        .iter()
+        .map(|function| {
+            let ranges: Vec<[i64; 3]> = function
+                .ranges
+                .iter()
+                .map(|range| {
+                    [
+                        range.start_offset as i64,
+                        range.end_offset as i64,
+                        range.count,
+                    ]
+                })
+                .collect();
+            json!({ "name": function.function_name, "ranges": ranges })
+        })
+        .collect();
+    json!({ "url": entry.url, "source": key, "functions": functions })
+}
+
+/// Resolves the source map URL V8 parsed for a script: none, an inline `data:` URL kept as is, or one fetched over HTTP.
+async fn source_map(url: &str, reference: &str) -> SourceMap {
+    if reference.is_empty() {
+        return SourceMap::None;
+    }
+    if reference.starts_with("data:") {
+        return SourceMap::Fetched(reference.to_string());
+    }
+    let Some(mut map_url) = reqwest::Url::parse(url)
+        .ok()
+        .filter(|base| matches!(base.scheme(), "http" | "https"))
+        .and_then(|base| base.join(reference).ok())
+    else {
+        return SourceMap::Failed(format!("{reference} cannot be fetched from {url}"));
+    };
     if map_url
         .host_str()
         .is_some_and(|host| host.ends_with(".localhost"))
+        && map_url.set_host(Some("127.0.0.1")).is_err()
     {
-        map_url.set_host(Some("127.0.0.1")).ok()?;
+        return SourceMap::Failed(format!("{map_url} has no loopback address"));
     }
-    let response = crate::loopback::client(Some(std::time::Duration::from_secs(30)))
+    let response = match crate::loopback::client(Some(MAP_FETCH_TIMEOUT))
         .get(map_url)
         .send()
         .await
-        .ok()?;
-    response
-        .status()
-        .is_success()
-        .then_some(response)?
-        .text()
-        .await
-        .ok()
+    {
+        Ok(response) => response,
+        Err(error) => return SourceMap::Failed(error.to_string()),
+    };
+    if !response.status().is_success() {
+        return SourceMap::Failed(format!("HTTP {}", response.status()));
+    }
+    match response.text().await {
+        Ok(map) => SourceMap::Fetched(map),
+        Err(error) => SourceMap::Failed(error.to_string()),
+    }
 }
 
 fn content_key(url: &str, source: &str) -> String {
@@ -144,25 +306,200 @@ fn content_key(url: &str, source: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn write(directory: &Path, kind: &str, value: &Value) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Records in the test's coverage directory that part of its coverage was lost, and why.
+fn mark(output: &Output, reason: &str) -> Option<PathBuf> {
+    match write(&output.coverage, "incomplete", &json!({ "reason": reason })) {
+        Ok(file) => Some(file),
+        Err(error) => {
+            UNWRITTEN_MARKERS.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "laravel-browser: JavaScript coverage is incomplete ({reason}) and the marker could not be written: {error}"
+            );
+            None
+        }
+    }
+}
+
+fn write(directory: &Path, kind: &str, value: &Value) -> std::io::Result<PathBuf> {
     let file = directory.join(format!(
         "{kind}-{}-{}.json",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    write_atomically(&file, value);
+    write_atomically(&file, value)?;
+    Ok(file)
 }
 
-fn write_atomically(file: &Path, value: &Value) {
-    let Some(directory) = file.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(directory).is_err() {
-        return;
+fn write_atomically(file: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
     }
-    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&temporary, value.to_string()).is_ok() {
-        let _ = std::fs::rename(&temporary, file);
+    let temporary = file.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::write(&temporary, value.to_string())
+        .and_then(|()| std::fs::rename(&temporary, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(dir: &Path) -> Output {
+        Output {
+            coverage: dir.join("coverage"),
+            sources: dir.join("sources"),
+        }
+    }
+
+    fn entry(url: &str, source: &str) -> JSCoverageEntry {
+        serde_json::from_value(json!({
+            "url": url,
+            "scriptId": "1",
+            "source": source,
+            "functions": [{
+                "functionName": "LoginPage",
+                "isBlockCoverage": false,
+                "ranges": [{ "startOffset": 0, "endOffset": 20, "count": 2 }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn files(dir: &Path, prefix: &str) -> Vec<Value> {
+        let mut found: Vec<Value> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                    .map(|e| {
+                        serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by_key(Value::to_string);
+        found
+    }
+
+    fn parsed(entries: &[(&str, &str)]) -> SourceMapUrls {
+        entries
+            .iter()
+            .map(|(url, map)| (("1".to_string(), url.to_string()), map.to_string()))
+            .collect()
+    }
+
+    fn saved_source(output: &Output, url: &str, source: &str) -> Option<Value> {
+        let key = content_key(url, source);
+        let text = std::fs::read_to_string(output.sources.join(format!("{key}.json"))).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    #[tokio::test]
+    async fn writes_the_files_laravel_tia_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let webpack = "webpack-internal:///./app/login/page.js";
+        let inline = "data:application/json;base64,e30=";
+        save_scripts(
+            &output,
+            vec![
+                entry(webpack, "function LoginPage(){}"),
+                entry("http://127.0.0.1:1/plain.js", "function a(){}"),
+            ],
+            &parsed(&[(webpack, inline), ("http://127.0.0.1:1/plain.js", "")]),
+        )
+        .await;
+        let key = content_key(webpack, "function LoginPage(){}");
+        let v8 = files(&output.coverage, "v8-");
+        assert_eq!(v8.len(), 1);
+        assert!(v8[0].as_array().unwrap().contains(&json!({
+            "url": webpack,
+            "source": key,
+            "functions": [{ "name": "LoginPage", "ranges": [[0, 20, 2]] }]
+        })));
+        assert_eq!(
+            saved_source(&output, webpack, "function LoginPage(){}"),
+            Some(json!({ "url": webpack, "source": "function LoginPage(){}", "map": inline }))
+        );
+        assert_eq!(
+            saved_source(&output, "http://127.0.0.1:1/plain.js", "function a(){}"),
+            Some(
+                json!({ "url": "http://127.0.0.1:1/plain.js", "source": "function a(){}", "map": null })
+            )
+        );
+        assert!(files(&output.coverage, "incomplete-").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_source_map_that_cannot_be_fetched_is_not_cached_and_marks_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let url = "webpack-internal:///./lib/a.js";
+        save_scripts(
+            &output,
+            vec![entry(url, "function a(){}")],
+            &parsed(&[(url, "a.js.map")]),
+        )
+        .await;
+        assert_eq!(saved_source(&output, url, "function a(){}"), None);
+        let gaps = files(&output.coverage, "incomplete-");
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("a.js"));
+    }
+
+    #[tokio::test]
+    async fn a_script_v8_reported_no_parse_for_marks_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        save_scripts(
+            &output,
+            vec![entry("http://127.0.0.1:1/late.js", "function a(){}")],
+            &SourceMapUrls::new(),
+        )
+        .await;
+        let gaps = files(&output.coverage, "incomplete-");
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("late.js"));
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_file_publish_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.json");
+        std::thread::scope(|scope| {
+            for size in [1, 50_000] {
+                let file = &file;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        write_atomically(file, &json!({ "map": "x".repeat(size) })).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(serde_json::from_str::<Value>(&text).is_ok());
+    }
+
+    #[test]
+    fn the_pending_marker_stays_when_a_later_marker_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "a file, not a directory").unwrap();
+        let unwritable = Output {
+            coverage: blocked.join("coverage"),
+            sources: blocked.join("sources"),
+        };
+        let pending = dir.path().join("incomplete-pending.json");
+        std::fs::write(&pending, "{}").unwrap();
+        assert!(mark(&unwritable, "lost").is_none());
+        settle(Some(pending.clone()));
+        assert!(pending.exists());
     }
 }
