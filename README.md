@@ -1,4 +1,4 @@
-# laravel-browser
+# laravel-browser-rs
 
 Browser tests for [Laravel for Rust](https://github.com/laravel/rust-framework) that drive a
 separate frontend, such as a Next.js app, against the test's own application: the rows it wrote
@@ -90,8 +90,13 @@ and streamed responses they return report isn't checked:
 })
 ```
 
-Requires `laravel-rust` from the framework's `0.x` branch, newer than the published 0.3.0:
-`Cargo.toml` depends on it by git revision.
+Add it as a dev-dependency; the library is imported as `laravel_browser`. It works with
+`laravel-rust` 0.3:
+
+```toml
+[dev-dependencies]
+laravel-browser-rs = "0.1"
+```
 
 To run this crate's own tests, also install the Next.js fixture's dependencies once:
 
