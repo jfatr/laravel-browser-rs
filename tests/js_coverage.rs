@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use laravel::Application;
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 use serde_json::Value;
 
 static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
@@ -18,6 +18,9 @@ static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .create()
 }
 

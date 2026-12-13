@@ -9,7 +9,7 @@ use laravel::http::{HeaderMap, Json, StatusCode, header};
 use laravel::prelude::Valid;
 use laravel::routing::Router;
 use laravel::{Application, hash};
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 use serde_json::{Value, json};
 
 db::migrations!(fn migrations = "tests/fixtures/next-migrations");
@@ -121,6 +121,9 @@ async fn publish(headers: HeaderMap, post: Valid<NewPost>) -> laravel::Result<St
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .with_envs([
             ("DB_CONNECTION", "primary"),
             (

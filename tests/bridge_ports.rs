@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use laravel::Application;
 use laravel::db;
 use laravel::routing::Router;
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 
 db::migrations!(fn migrations = "tests/fixtures/migrations");
 
@@ -37,6 +37,9 @@ async fn count_users() -> laravel::Result<String> {
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .with_envs([
             ("DB_CONNECTION", "primary"),
             (

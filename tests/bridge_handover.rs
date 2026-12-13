@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use laravel::Application;
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 
 const HELPER: &str = "LARAVEL_BROWSER_BRIDGE_HELPER";
 const BRIDGE_IDENTITY_URL: &str = "http://127.0.0.1:9888/__laravel-browser/bridge";
@@ -22,6 +22,9 @@ static WEB: LazyLock<Frontend> = LazyLock::new(|| {
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .create()
 }
 

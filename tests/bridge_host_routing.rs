@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use laravel::Application;
 use laravel::routing::Router;
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 
 static WEB: LazyLock<Frontend> = LazyLock::new(|| {
     Frontend::new("tests/fixtures/frontend", 3187)
@@ -21,6 +21,9 @@ async fn greeting() -> &'static str {
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
                 route.get("/greeting", greeting);

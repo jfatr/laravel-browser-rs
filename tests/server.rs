@@ -10,8 +10,10 @@ use tokio::sync::Notify;
 use laravel::Application;
 use laravel::db;
 use laravel::event;
+use laravel::http::{Request, StatusCode};
 use laravel::routing::Router;
-use laravel_browser::TestServer;
+use laravel::testing::MakesHttpRequests;
+use laravel_browser::{BrowserServiceProvider, TestServer};
 
 db::migrations!(fn migrations = "tests/fixtures/migrations");
 
@@ -52,10 +54,67 @@ async fn fail_slowly() -> laravel::Result<&'static str> {
     Err(laravel::Error::msg("the slow request broke something"))
 }
 
+async fn report_and_answer() -> &'static str {
+    laravel::report(std::io::Error::other(
+        "the frontend asked for a missing image",
+    ));
+    "answered"
+}
+
+async fn download_that_fails() -> laravel::http::Download {
+    laravel::http::Download::try_stream(
+        "export.csv",
+        futures_util::stream::iter([
+            Ok("id\n"),
+            Err(laravel::Error::msg("the export broke partway")),
+        ]),
+    )
+}
+
+async fn stream_that_fails() -> laravel::http::Streamed {
+    laravel::http::Streamed::channel(|sender| async move {
+        sender.send("first chunk").await?;
+        Err(laravel::Error::msg("the stream broke partway"))
+    })
+}
+
+struct ReplaceServerErrors;
+
+impl laravel::http::Middleware for ReplaceServerErrors {
+    async fn handle(
+        &self,
+        request: Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        let response = next.run(request).await;
+        if response.status().is_server_error() {
+            return Ok(laravel::http::Response::new("Something went wrong")
+                .with_status(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        Ok(response)
+    }
+}
+
+struct ClearExtensions;
+
+impl laravel::http::Middleware for ClearExtensions {
+    async fn handle(
+        &self,
+        mut request: Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        request.extensions_mut().clear();
+        Ok(next.run(request).await)
+    }
+}
+
 fn application(root: &Path) -> Application {
     let url = format!("sqlite://{}", root.join("database.sqlite").display());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .with_envs([
             ("DB_CONNECTION", "primary"),
             ("DATABASE_URL", url.as_str()),
@@ -69,6 +128,15 @@ fn application(root: &Path) -> Application {
                 route.post("/sign-up", sign_up);
                 route.get("/fail", fail);
                 route.get("/fail-slowly", fail_slowly);
+                route.get("/reported", report_and_answer);
+                route.get("/download", download_that_fails);
+                route.get("/stream", stream_that_fails);
+                route.middleware(ReplaceServerErrors).group(|route| {
+                    route.get("/replaced", fail);
+                });
+                route.middleware(ClearExtensions).group(|route| {
+                    route.get("/cleared", fail);
+                });
             });
             routing.web(|route: &mut Router| {
                 route.get("/missing", || async {
@@ -208,6 +276,73 @@ async fn take_reports_returns_what_the_application_reported_while_serving() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn take_reports_keeps_what_middleware_hides_and_what_the_application_reports_itself() {
+    let root = tempfile::tempdir().unwrap();
+    let app = application(root.path());
+
+    app.scope(async || {
+        let server = TestServer::start(&app).await;
+
+        for (path, status, reported) in [
+            ("replaced", Some(500), "the frontend broke something"),
+            ("cleared", Some(500), "the frontend broke something"),
+            (
+                "reported",
+                Some(200),
+                "the frontend asked for a missing image",
+            ),
+            ("download", None, "the export broke partway"),
+            ("stream", None, "the stream broke partway"),
+        ] {
+            let sent = client()
+                .get(format!("{}/api/{path}", server.url()))
+                .send()
+                .await;
+            if let Some(status) = status {
+                let response = sent.unwrap();
+                assert_eq!(response.status(), status, "/api/{path}");
+                text(response).await;
+            } else if let Ok(response) = sent {
+                let _ = response.bytes().await;
+            }
+
+            let reports = server.take_reports();
+            assert_eq!(reports.len(), 1, "/api/{path}: {reports:?}");
+            assert!(
+                reports[0].to_string().contains(reported),
+                "/api/{path}: {reports:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn requests_the_test_makes_itself_are_not_the_servers_reports() {
+    let root = tempfile::tempdir().unwrap();
+    let app = application(root.path());
+
+    app.scope(async || {
+        let server = TestServer::start(&app).await;
+
+        app.get("/api/fail").await.assert_internal_server_error();
+
+        assert!(server.take_reports().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "needs `laravel_browser::BrowserServiceProvider`")]
+async fn serving_without_the_provider_fails_the_test() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+
+    TestServer::start(&app).await;
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use laravel::Application;
-use laravel_browser::{BrowsesFrontend, Frontend};
+use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 
 static WEB: LazyLock<Frontend> = LazyLock::new(|| {
     Frontend::new("tests/fixtures/frontend", 3197)
@@ -25,6 +25,9 @@ static ADMIN: LazyLock<Frontend> = LazyLock::new(|| {
 fn application() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(BrowserServiceProvider);
+        })
         .create()
 }
 
