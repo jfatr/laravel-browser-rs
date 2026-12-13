@@ -10,10 +10,10 @@ use tokio::sync::Notify;
 use laravel::Application;
 use laravel::db;
 use laravel::event;
-use laravel::http::{Request, StatusCode};
+use laravel::http::{IntoResponse, Request, StatusCode};
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel_browser::{BrowserServiceProvider, TestServer};
+use laravel_browser::{BrowserServiceProvider, MarkServedRequests, TestServer};
 
 db::migrations!(fn migrations = "tests/fixtures/migrations");
 
@@ -95,6 +95,37 @@ impl laravel::http::Middleware for ReplaceServerErrors {
     }
 }
 
+struct GlobalGate;
+
+impl laravel::http::Middleware for GlobalGate {
+    async fn handle(
+        &self,
+        mut request: Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        match request.uri().path() {
+            "/api/gated" => Err(laravel::Error::msg("the tenant could not be resolved")),
+            "/api/gated-task" => {
+                laravel::task::spawn(async {
+                    laravel::report(std::io::Error::other("the gate's task failed"));
+                })
+                .await?;
+                Ok(next.run(request).await)
+            }
+            "/api/gated-stream" => Ok(laravel::http::Streamed::channel(|sender| async move {
+                sender.send("first chunk").await?;
+                Err(laravel::Error::msg("the gate's stream broke partway"))
+            })
+            .into_response()),
+            "/api/gated-cleared" => {
+                request.extensions_mut().clear();
+                Ok(next.run(request).await)
+            }
+            _ => Ok(next.run(request).await),
+        }
+    }
+}
+
 struct ClearExtensions;
 
 impl laravel::http::Middleware for ClearExtensions {
@@ -122,9 +153,16 @@ fn application(root: &Path) -> Application {
         ])
         .with_migrations(migrations())
         .refresh_database()
+        .with_middleware(|middleware, _| {
+            middleware
+                .prepend(GlobalGate)
+                .remove::<MarkServedRequests>()
+                .prepend(MarkServedRequests);
+        })
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
                 route.get("/users/count", count_users);
+                route.get("/gated-cleared", fail);
                 route.post("/sign-up", sign_up);
                 route.get("/fail", fail);
                 route.get("/fail-slowly", fail_slowly);
@@ -289,6 +327,10 @@ async fn take_reports_keeps_what_middleware_hides_and_what_the_application_repor
         for (path, status, reported) in [
             ("replaced", Some(500), "the frontend broke something"),
             ("cleared", Some(500), "the frontend broke something"),
+            ("gated", Some(500), "the tenant could not be resolved"),
+            ("gated-cleared", Some(500), "the frontend broke something"),
+            ("gated-task", Some(404), "the gate's task failed"),
+            ("gated-stream", None, "the gate's stream broke partway"),
             (
                 "reported",
                 Some(200),

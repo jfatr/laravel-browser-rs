@@ -24,6 +24,8 @@ use laravel::http::{Middleware, Next, Request, Response};
 /// the request it's serving finishes. An error the application reported while serving fails the
 /// test then, unless [`take_reports`](Self::take_reports) took it first. Dropping doesn't wait for
 /// the requests still running: [`shutdown`](Self::shutdown) does, and checks their errors too.
+/// Neither waits for work a request started with `laravel::task::background`: an error that work
+/// reports after the server stopped doesn't fail the test.
 #[derive(Debug)]
 pub struct TestServer {
     address: SocketAddr,
@@ -197,17 +199,41 @@ static SERVERS: LazyLock<Mutex<HashMap<u64, Reports>>> = LazyLock::new(Mutex::de
 
 static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
 
-/// Which [`TestServer`] a request came through, until the application's context takes it.
-#[derive(Clone, Copy, Debug)]
-struct ServedBy(u64);
+tokio::task_local! {
+    static SERVED_BY: u64;
+}
 
-/// Keeps in the request's context which [`TestServer`] it came through, so what the application
-/// reports for it, in the tasks it starts too, reaches that server.
-struct MarkServedRequests;
+/// Marks which [`TestServer`] a request came through, so what the tasks it starts report reaches
+/// that server too.
+///
+/// [`BrowserServiceProvider`] puts it first in the global middleware. An application that
+/// prepends its own global middleware puts it back in front of them; otherwise what tasks those
+/// middleware start, or streamed responses they return, report isn't checked:
+///
+/// ```no_run
+/// # use laravel::Application;
+/// # use laravel_browser::{BrowserServiceProvider, MarkServedRequests};
+/// # struct ResolveTenant;
+/// # impl laravel::http::Middleware for ResolveTenant {
+/// #     async fn handle(&self, request: laravel::http::Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> { Ok(next.run(request).await) }
+/// # }
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(BrowserServiceProvider);
+///     })
+///     .with_middleware(|middleware, _| {
+///         middleware
+///             .prepend(ResolveTenant)
+///             .remove::<MarkServedRequests>()
+///             .prepend(MarkServedRequests);
+///     });
+/// ```
+#[derive(Debug)]
+pub struct MarkServedRequests;
 
 impl Middleware for MarkServedRequests {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        if let Some(ServedBy(server)) = request.extension::<ServedBy>().copied() {
+        if let Ok(server) = SERVED_BY.try_with(|server| *server) {
             laravel::context::add_hidden(SERVER_KEY, server);
         }
         Ok(next.run(request).await)
@@ -216,8 +242,13 @@ impl Middleware for MarkServedRequests {
 
 /// The reports of the server the current request came through, if it came through one.
 fn serving_reports() -> Option<Reports> {
-    laravel::context::Context::current()?;
-    let server = laravel::context::get_hidden::<u64>(SERVER_KEY)?;
+    let server = match SERVED_BY.try_with(|server| *server) {
+        Ok(server) => server,
+        Err(_) => {
+            laravel::context::Context::current()?;
+            laravel::context::get_hidden::<u64>(SERVER_KEY)?
+        }
+    };
     SERVERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -225,14 +256,13 @@ fn serving_reports() -> Option<Reports> {
         .cloned()
 }
 
-/// Wraps `router` so each request it serves is marked as coming through `server`.
+/// Wraps `router` so each request it serves runs as coming through `server`.
 fn recording(router: axum::Router, server: u64) -> axum::Router {
     axum::Router::new()
         .fallback_service(router)
-        .layer(axum::middleware::map_request(
-            move |mut request: axum::extract::Request| async move {
-                request.extensions_mut().insert(ServedBy(server));
-                request
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                SERVED_BY.scope(server, next.run(request))
             },
         ))
 }

@@ -64,7 +64,22 @@ cargo run --example install-browsers
 
 Register `BrowserServiceProvider` in the application the tests create. It hands the test server
 what the application reports while serving a request, including in the tasks the request starts,
-so the test fails on an error the browser's request hit even when the page looked fine:
+so the test fails on an error the browser's request hit even when the page looked fine. Work a
+request starts with `laravel::task::background` isn't awaited: an error it reports after the
+test server stopped doesn't fail the test.
+
+The provider puts `MarkServedRequests` first in the global middleware. If the application
+prepends its own global middleware, put it back in front, or what tasks those middleware start
+and streamed responses they return report isn't checked:
+
+```rust
+.with_middleware(|middleware, _| {
+    middleware
+        .prepend(ResolveTenant)
+        .remove::<MarkServedRequests>()
+        .prepend(MarkServedRequests);
+})
+```
 
 ```rust
 use laravel_browser::BrowserServiceProvider;
