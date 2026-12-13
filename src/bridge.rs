@@ -20,6 +20,8 @@ const HOP_BY_HOP: [HeaderName; 4] = [
     header::UPGRADE,
     HeaderName::from_static("keep-alive"),
 ];
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const KEEPER_INTERVAL: Duration = Duration::from_millis(200);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -252,6 +254,18 @@ async fn forward(
     strip_hop_by_hop(&mut headers);
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::HOST);
+    // A browser that opened the lane host on the bridge itself (an application that serves its
+    // own pages) is told to the application as a proxy would, port included, so the URLs and
+    // redirects it builds lead back to the browser's origin.
+    if !headers.contains_key(X_FORWARDED_HOST)
+        && let Some(host) = parts.headers.get(header::HOST)
+        && host
+            .to_str()
+            .is_ok_and(|host| lane::port_in(host).is_some())
+    {
+        headers.insert(X_FORWARDED_HOST, host.clone());
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
+    }
     if routing.forward_lane_host
         && let Some(host) = lane_host(&parts.headers, routing)
         && let Ok(value) = HeaderValue::from_str(&host)

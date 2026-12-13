@@ -90,6 +90,21 @@ and streamed responses they return report isn't checked:
 })
 ```
 
+An application that serves its own pages (`Frontend::new(".", 9899)` with no `command`) is
+opened on the lane host through the bridge. The bridge tells it that host in `X-Forwarded-Host`
+and `X-Forwarded-Proto`, and the test server gives it the client's address, so trust the local
+proxy in the tests' application and the URLs and redirects it builds, `Redirect::back()`
+included, lead back to the browser:
+
+```rust
+.with_middleware(|middleware, _| {
+    middleware.trust_proxies(["127.0.0.1"]);
+})
+```
+
+The test server runs every request to the end, even one the browser drops when it navigates, so
+a query cut halfway can't close the test's connection.
+
 Add it as a dev-dependency; the library is imported as `laravel_browser`. It works with
 `laravel-rust` 0.3:
 
