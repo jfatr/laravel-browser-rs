@@ -139,7 +139,7 @@ impl laravel::http::Middleware for ClearExtensions {
     }
 }
 
-fn application(root: &Path) -> Application {
+fn builder(root: &Path) -> laravel::foundation::ApplicationBuilder {
     let url = format!("sqlite://{}", root.join("database.sqlite").display());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -153,12 +153,6 @@ fn application(root: &Path) -> Application {
         ])
         .with_migrations(migrations())
         .refresh_database()
-        .with_middleware(|middleware, _| {
-            middleware
-                .prepend(GlobalGate)
-                .remove::<MarkServedRequests>()
-                .prepend(MarkServedRequests);
-        })
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
                 route.get("/users/count", count_users);
@@ -186,6 +180,24 @@ fn application(root: &Path) -> Application {
             errors.render(|_: &NoSuchPage, _request, _status| {
                 Some(laravel::view("errors.no-such-view", ()))
             });
+        })
+}
+
+fn application(root: &Path) -> Application {
+    builder(root)
+        .with_middleware(|middleware, _| {
+            middleware.prepend(GlobalGate);
+        })
+        .create()
+}
+
+fn application_marking_first(root: &Path) -> Application {
+    builder(root)
+        .with_middleware(|middleware, _| {
+            middleware
+                .prepend(GlobalGate)
+                .remove::<MarkServedRequests>()
+                .prepend(MarkServedRequests);
         })
         .create()
 }
@@ -316,6 +328,49 @@ async fn take_reports_returns_what_the_application_reported_while_serving() {
     .await;
 }
 
+async fn take_each_once(server: &TestServer, cases: &[(&str, Option<u16>, &str)]) {
+    for &(path, status, reported) in cases {
+        let sent = client()
+            .get(format!("{}/api/{path}", server.url()))
+            .send()
+            .await;
+        if let Some(status) = status {
+            let response = sent.unwrap();
+            assert_eq!(response.status(), status, "/api/{path}");
+            text(response).await;
+        } else if let Ok(response) = sent {
+            let _ = response.bytes().await;
+        }
+
+        let reports = server.take_reports();
+        assert_eq!(reports.len(), 1, "/api/{path}: {reports:?}");
+        assert!(
+            reports[0].to_string().contains(reported),
+            "/api/{path}: {reports:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn take_reports_keeps_what_tasks_of_global_middleware_report_once_marking_runs_first() {
+    let root = tempfile::tempdir().unwrap();
+    let app = application_marking_first(root.path());
+
+    app.scope(async || {
+        let server = TestServer::start(&app).await;
+
+        take_each_once(
+            &server,
+            &[
+                ("gated-task", Some(404), "the gate's task failed"),
+                ("gated-stream", None, "the gate's stream broke partway"),
+            ],
+        )
+        .await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn take_reports_keeps_what_middleware_hides_and_what_the_application_reports_itself() {
     let root = tempfile::tempdir().unwrap();
@@ -324,13 +379,11 @@ async fn take_reports_keeps_what_middleware_hides_and_what_the_application_repor
     app.scope(async || {
         let server = TestServer::start(&app).await;
 
-        for (path, status, reported) in [
+        let cases = [
             ("replaced", Some(500), "the frontend broke something"),
             ("cleared", Some(500), "the frontend broke something"),
             ("gated", Some(500), "the tenant could not be resolved"),
             ("gated-cleared", Some(500), "the frontend broke something"),
-            ("gated-task", Some(404), "the gate's task failed"),
-            ("gated-stream", None, "the gate's stream broke partway"),
             (
                 "reported",
                 Some(200),
@@ -338,26 +391,8 @@ async fn take_reports_keeps_what_middleware_hides_and_what_the_application_repor
             ),
             ("download", None, "the export broke partway"),
             ("stream", None, "the stream broke partway"),
-        ] {
-            let sent = client()
-                .get(format!("{}/api/{path}", server.url()))
-                .send()
-                .await;
-            if let Some(status) = status {
-                let response = sent.unwrap();
-                assert_eq!(response.status(), status, "/api/{path}");
-                text(response).await;
-            } else if let Ok(response) = sent {
-                let _ = response.bytes().await;
-            }
-
-            let reports = server.take_reports();
-            assert_eq!(reports.len(), 1, "/api/{path}: {reports:?}");
-            assert!(
-                reports[0].to_string().contains(reported),
-                "/api/{path}: {reports:?}"
-            );
-        }
+        ];
+        take_each_once(&server, &cases).await;
     })
     .await;
 }
