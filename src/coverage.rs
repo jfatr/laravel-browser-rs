@@ -190,7 +190,6 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
     let mut scripts = Vec::with_capacity(entries.len());
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(source) = entry.source else { continue };
         if entry.url.is_empty() {
             continue;
         }
@@ -205,6 +204,16 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
             continue;
         };
         let url = script.1;
+        let Some(source) = entry.source else {
+            // TIA needs the generated text to convert V8 offsets to map positions.
+            if !map_url.is_empty() {
+                mark(
+                    output,
+                    &format!("V8 omitted the source of mapped script {url}"),
+                );
+            }
+            continue;
+        };
         let key = content_key(&url, &source, map_url);
         records.push(script_record(&url, entry.functions, &key));
         scripts.push((url, source, key, map_url));
@@ -574,6 +583,26 @@ mod tests {
         let gaps = files(&output.coverage, "incomplete-");
         assert_eq!(gaps.len(), 1);
         assert!(gaps[0]["reason"].as_str().unwrap().contains("a.js"));
+    }
+
+    #[tokio::test]
+    async fn missing_source_for_a_mapped_script_marks_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let url = "webpack-internal:///./lib/absent.js";
+        let mut missing = entry(url, "ignored");
+        missing.source = None;
+        let mut plain = entry("plain.js", "ignored");
+        plain.source = None;
+        save_scripts(
+            &output,
+            vec![missing, plain],
+            &parsed(&[(url, "data:,{}"), ("plain.js", "")]),
+        )
+        .await;
+        let gaps = files(&output.coverage, "incomplete-");
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("absent.js"));
     }
 
     #[tokio::test]
