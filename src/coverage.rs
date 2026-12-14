@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -206,33 +207,33 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
         if source_file.exists() {
             continue;
         }
-        let Some(map_url) = source_maps.get(&(entry.script_id.clone(), entry.url.clone())) else {
-            mark(
-                output,
-                &format!("V8 reported no source map URL for {}", entry.url),
-            );
+        let script = (entry.script_id, entry.url);
+        let url = &script.1;
+        let Some(map_url) = source_maps.get(&script) else {
+            mark(output, &format!("V8 reported no source map URL for {url}"));
             continue;
         };
         let source = entry.source.unwrap_or_default();
-        let map = match source_map(&entry.url, map_url).await {
+        let map = match source_map(url, map_url).await {
             SourceMap::None => Value::Null,
             SourceMap::Fetched(map) => Value::String(map),
             SourceMap::Failed(reason) => {
                 mark(
                     output,
-                    &format!(
-                        "the source map of {} could not be read: {reason}",
-                        entry.url
-                    ),
+                    &format!("the source map of {url} could not be read: {reason}"),
                 );
                 continue;
             }
         };
-        let content = json!({ "url": entry.url, "source": source, "map": map });
+        let content = Value::Object(serde_json::Map::from_iter([
+            ("url".into(), Value::String(url.clone())),
+            ("source".into(), Value::String(source)),
+            ("map".into(), map),
+        ]));
         if let Err(error) = write_atomically(&source_file, &content) {
             mark(
                 output,
-                &format!("writing the source of {} failed: {error}", entry.url),
+                &format!("writing the source of {url} failed: {error}"),
             );
         }
     }
@@ -339,7 +340,13 @@ fn write_atomically(file: &Path, value: &Value) -> std::io::Result<()> {
         std::process::id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = std::fs::write(&temporary, value.to_string())
+    // Stream large bundles and maps without allocating a second JSON-sized string.
+    let written = std::fs::File::create(&temporary)
+        .and_then(|file| {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()
+        })
         .and_then(|()| std::fs::rename(&temporary, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -467,6 +474,20 @@ mod tests {
         let gaps = files(&output.coverage, "incomplete-");
         assert_eq!(gaps.len(), 1);
         assert!(gaps[0]["reason"].as_str().unwrap().contains("late.js"));
+    }
+
+    #[test]
+    fn large_escaped_source_round_trips_and_failed_rename_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.json");
+        let value = json!({"source": "Málaga 東京\n\"\\".repeat(8192)});
+        write_atomically(&file, &value).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, value);
+        let blocked = dir.path().join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomically(&blocked, &value).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
