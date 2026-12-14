@@ -75,7 +75,13 @@ impl TestServer {
 
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(async move {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            // With the client's address the application can trust the bridge's forwarded headers
+            // (`trust_proxies(["127.0.0.1"])`), as it does behind a proxy in production.
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
                 let _ = stopped.await;
             });
             if let Err(error) = server.await {
@@ -261,8 +267,15 @@ fn recording(router: axum::Router, server: u64) -> axum::Router {
     axum::Router::new()
         .fallback_service(router)
         .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                SERVED_BY.scope(server, next.run(request))
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                // Run every request to the end, even when the browser drops it (a navigation that
+                // cuts an in-flight fetch): a query cancelled halfway closes the test's pinned
+                // connection, and the next one opens a transaction without the test's rows.
+                match tokio::spawn(SERVED_BY.scope(server, next.run(request))).await {
+                    Ok(response) => response,
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(error) => panic!("the request's task stopped: {error}"),
+                }
             },
         ))
 }
