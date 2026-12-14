@@ -212,12 +212,14 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
     if let Err(error) = write(&output.coverage, "v8", &Value::Array(records)) {
         mark(output, &format!("writing the V8 coverage failed: {error}"));
     }
+    // Only external maps need an HTTP client. Share its connection pool for this page.
+    let client = OnceLock::new();
     for (url, source, key, map_url) in scripts {
         let source_file = output.sources.join(format!("{key}.json"));
         if source_file.exists() {
             continue;
         }
-        let map = match source_map(&url, map_url).await {
+        let map = match source_map(&url, map_url, &client).await {
             SourceMap::None => Value::Null,
             SourceMap::Fetched(map) => Value::String(map),
             SourceMap::Failed(reason) => {
@@ -273,7 +275,7 @@ fn script_record(url: &str, coverage: Vec<JSFunctionCoverage>, key: &str) -> Val
 }
 
 /// Resolves the source map URL V8 parsed for a script: none, an inline `data:` URL kept as is, or one fetched over HTTP.
-async fn source_map(url: &str, reference: &str) -> SourceMap {
+async fn source_map(url: &str, reference: &str, client: &OnceLock<reqwest::Client>) -> SourceMap {
     if reference.is_empty() {
         return SourceMap::None;
     }
@@ -294,7 +296,8 @@ async fn source_map(url: &str, reference: &str) -> SourceMap {
     {
         return SourceMap::Failed(format!("{map_url} has no loopback address"));
     }
-    let response = match crate::loopback::client(Some(MAP_FETCH_TIMEOUT))
+    let response = match client
+        .get_or_init(|| crate::loopback::client(Some(MAP_FETCH_TIMEOUT)))
         .get(map_url)
         .send()
         .await
@@ -509,6 +512,48 @@ mod tests {
         save_scripts(&output, vec![entry(url, "a()")], &parsed(&[(url, "")])).await;
         save_scripts(&output, vec![entry(url, "a()")], &SourceMapUrls::new()).await;
         assert_eq!(files(&output.coverage, "incomplete-").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_external_maps_open_a_connection_and_it_is_reused() {
+        use axum::{Router, extract::ConnectInfo, routing::get};
+        use std::net::SocketAddr;
+
+        let client = OnceLock::new();
+        assert!(matches!(
+            source_map("app.js", "", &client).await,
+            SourceMap::None
+        ));
+        assert!(matches!(
+            source_map("app.js", "data:,{}", &client).await,
+            SourceMap::Fetched(_)
+        ));
+        assert!(client.get().is_none());
+
+        // The application installs the TLS provider used by the loopback client.
+        let _app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        // The peer address includes the client's ephemeral port, unique to this connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/app.js", listener.local_addr().unwrap());
+        let app = Router::new().fallback(get(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() },
+        ));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let first = source_map(&base, "first.map", &client).await;
+        let second = source_map(&base, "second.map", &client).await;
+        server.abort();
+        assert!(
+            matches!((first, second), (SourceMap::Fetched(a), SourceMap::Fetched(b)) if a == b)
+        );
     }
 
     #[tokio::test]
