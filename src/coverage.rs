@@ -206,7 +206,7 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
         };
         let url = script.1;
         let key = content_key(&url, &source, map_url);
-        records.push(script_record(&url, &entry.functions, &key));
+        records.push(script_record(&url, entry.functions, &key));
         scripts.push((url, source, key, map_url));
     }
     if let Err(error) = write(&output.coverage, "v8", &Value::Array(records)) {
@@ -242,25 +242,34 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
     }
 }
 
-fn script_record(url: &str, coverage: &[JSFunctionCoverage], key: &str) -> Value {
-    let functions: Vec<Value> = coverage
-        .iter()
+fn script_record(url: &str, coverage: Vec<JSFunctionCoverage>, key: &str) -> Value {
+    // Move the function names and range arrays into the record. Passing the finished
+    // functions back through json! would serialize the entire tree a second time.
+    let functions = coverage
+        .into_iter()
         .map(|function| {
-            let ranges: Vec<[i64; 3]> = function
+            let ranges = function
                 .ranges
-                .iter()
+                .into_iter()
                 .map(|range| {
-                    [
-                        range.start_offset as i64,
-                        range.end_offset as i64,
-                        range.count,
-                    ]
+                    Value::Array(vec![
+                        Value::from(range.start_offset as i64),
+                        Value::from(range.end_offset as i64),
+                        Value::from(range.count),
+                    ])
                 })
                 .collect();
-            json!({ "name": function.function_name, "ranges": ranges })
+            Value::Object(serde_json::Map::from_iter([
+                ("name".into(), Value::String(function.function_name)),
+                ("ranges".into(), Value::Array(ranges)),
+            ]))
         })
         .collect();
-    json!({ "url": url, "source": key, "functions": functions })
+    Value::Object(serde_json::Map::from_iter([
+        ("url".into(), Value::from(url)),
+        ("source".into(), Value::from(key)),
+        ("functions".into(), Value::Array(functions)),
+    ]))
 }
 
 /// Resolves the source map URL V8 parsed for a script: none, an inline `data:` URL kept as is, or one fetched over HTTP.
@@ -409,6 +418,27 @@ mod tests {
         let key = content_key(url, source, map_url);
         let text = std::fs::read_to_string(output.sources.join(format!("{key}.json"))).ok()?;
         Some(serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn coverage_preserves_anonymous_functions_and_unexecuted_blocks() {
+        let functions = serde_json::from_value(json!([
+            {"functionName": "", "isBlockCoverage": true, "ranges": [
+                {"startOffset": 0, "endOffset": 31, "count": 3},
+                {"startOffset": 8, "endOffset": 17, "count": 0}
+            ]},
+            {"functionName": "λ", "isBlockCoverage": false, "ranges": []}
+        ]))
+        .unwrap();
+        assert_eq!(
+            script_record("app.js", functions, "key"),
+            json!({
+                "url":"app.js", "source":"key", "functions":[
+                    {"name":"", "ranges":[[0,31,3],[8,17,0]]},
+                    {"name":"λ", "ranges":[]}
+                ]
+            })
+        );
     }
 
     #[tokio::test]
