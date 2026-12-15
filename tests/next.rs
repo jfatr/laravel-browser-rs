@@ -15,11 +15,24 @@ use serde_json::{Value, json};
 db::migrations!(fn migrations = "tests/fixtures/next-migrations");
 
 static NEXT: LazyLock<Frontend> = LazyLock::new(|| {
-    Frontend::new("tests/fixtures/next", 3192)
-        .command(
-            "node",
-            ["node_modules/next/dist/bin/next", "dev", "-p", "{port}"],
-        )
+    let frontend = match std::env::var("LARAVEL_BROWSER_NEXT_MODE").as_deref() {
+        Ok("start") => Frontend::new("tests/fixtures/next", 3193).next_prebuilt(),
+        Ok("dev") | Err(std::env::VarError::NotPresent) => {
+            Frontend::new("tests/fixtures/next", 3192).command(
+                "node",
+                [
+                    "node_modules/next/dist/bin/next",
+                    "dev",
+                    "-H",
+                    "127.0.0.1",
+                    "-p",
+                    "{port}",
+                ],
+            )
+        }
+        _ => panic!("LARAVEL_BROWSER_NEXT_MODE must be dev or start"),
+    };
+    frontend
         .backend_url_env("BACKEND_URL")
         .env("NEXTAUTH_SECRET", "laravel-browser-fixture-secret")
         .env("AUTH_TRUST_HOST", "true")
@@ -119,6 +132,7 @@ async fn publish(headers: HeaderMap, post: Valid<NewPost>) -> laravel::Result<St
 }
 
 fn application() -> Application {
+    std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {

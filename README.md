@@ -11,7 +11,7 @@ use laravel_browser::{BrowsesFrontend, Frontend};
 
 static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
     Frontend::new("../frontend", 3101)
-        .command("pnpm", ["exec", "next", "dev", "-p", "{port}"])
+        .next_prebuilt()
         .backend_url_env("NEXT_BACKEND_URL")
         .ready_path("/api/health")
 });
@@ -113,11 +113,30 @@ Add it as a dev-dependency; the library is imported as `laravel_browser`. It wor
 laravel-browser-rs = "0.1"
 ```
 
-To run this crate's own tests, also install the Next.js fixture's dependencies once:
+## Prebuilt Next.js
+
+Build your frontend before using `.next_prebuilt()`. The helper starts the
+local Next.js CLI with Node on loopback. The app must support `next start`
+and use the default `.next` directory. Keep the backend URL in a runtime
+server variable. Public values and static routes can be fixed at build time.
+
+For the bundled Next.js and NextAuth fixture, run:
 
 ```shell
 npm ci --prefix tests/fixtures/next
+npm run build --prefix tests/fixtures/next
+LARAVEL_BROWSER_NEXT_MODE=start cargo test --locked --test next
 ```
+
+Repeat the last line to reuse the server on port 3193. Each test still gets
+a fresh browser context and its own backend. Stop the old frontend before
+rebuilding. Across runs a changed `.next/BUILD_ID` prevents reuse of an old
+server. Use a unique build ID per build. The helper does not detect source
+changes before a rebuild.
+
+For development, `cargo test --locked --test next` keeps using `next dev`
+on port 3192. With a custom frontend, use `.command(...)` for other servers
+or output layouts.
 
 ## Run the same browser scenario against PHP and Rust
 
