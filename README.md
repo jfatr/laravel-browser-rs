@@ -118,3 +118,34 @@ To run this crate's own tests, also install the Next.js fixture's dependencies o
 ```shell
 npm ci --prefix tests/fixtures/next
 ```
+
+## Run the same browser scenario against PHP and Rust
+
+Use `Browse::connect(base_url).await` to open an isolated context against a running
+HTTP(S) server. The caller owns the server. No frontend bridge is required.
+
+With Chromium installed, run either backend or both:
+
+```shell
+cargo test --locked --test parity php::
+cargo test --locked --test parity rust::
+cargo test --locked --test parity
+```
+
+By default the PHP tests launch PHP CLI on a loopback port and the Rust tests
+start a Laravel Rust test server. Set `PHP_BASE_URL` or `RUST_BASE_URL` to use
+an existing instance serving the same fixture routes. The two scenarios check
+a button click and navigation to `/about`.
+
+## Local test server pools
+
+Use `Browse::connect_case(&base_url, &case_id).await` when a local fixture expects
+an `X-Laravel-Test-Case` header for the lifetime of a browser context. The caller
+owns the server and must keep the lease active until the last assertion. Each call
+opens its own context. Plain `Browse::connect` does not add a case identifier.
+Use only local pages with trusted resources. The header applies to the entire
+context, including requests to other origins. Never put secrets in the identifier.
+
+`Browse::normalize_url` validates an HTTP(S) base URL without starting a browser.
+Run `cargo test --locked --test case_context --test parity` with PHP CLI and
+Chromium installed to check header separation and both example backends.
