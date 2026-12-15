@@ -16,7 +16,7 @@ db::migrations!(fn migrations = "tests/fixtures/next-migrations");
 
 static NEXT: LazyLock<Frontend> = LazyLock::new(|| {
     let frontend = match std::env::var("LARAVEL_BROWSER_NEXT_MODE").as_deref() {
-        Ok("start") => Frontend::new("tests/fixtures/next", 3193).next_prebuilt(),
+        Ok("start") => Frontend::new("tests/fixtures/next", 3210).next_prebuilt(),
         Ok("dev") | Err(std::env::VarError::NotPresent) => {
             Frontend::new("tests/fixtures/next", 3192).command(
                 "node",

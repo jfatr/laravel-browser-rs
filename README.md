@@ -128,7 +128,7 @@ npm run build --prefix tests/fixtures/next
 LARAVEL_BROWSER_NEXT_MODE=start cargo test --locked --test next
 ```
 
-Repeat the last line to reuse the server on port 3193. Each test still gets
+Repeat the last line to reuse the server on port 3210. Each test still gets
 a fresh browser context and its own backend. Stop the old frontend before
 rebuilding. Across runs a changed `.next/BUILD_ID` prevents reuse of an old
 server. Use a unique build ID per build. The helper does not detect source

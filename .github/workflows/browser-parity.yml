@@ -23,4 +23,5 @@ jobs:
         run: |
           npm ci --prefix tests/fixtures/next
           npm run build --prefix tests/fixtures/next
-          cargo test --locked --test next
+          cargo build --locked --example shared-chromium
+          "${CARGO_TARGET_DIR:-target}/debug/examples/shared-chromium" --tests
