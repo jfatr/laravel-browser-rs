@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable
       - run: php -v && cargo run --locked --example install-browsers
-      - run: cargo test --locked --lib --test parity --test case_context
+      - run: cargo test --locked --lib --test parity --test case_context --test shared_chromium
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

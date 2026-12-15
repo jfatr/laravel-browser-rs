@@ -172,3 +172,24 @@ still accepts HTTP and HTTPS and uses no case proxy.
 `Browse::normalize_url` validates an HTTP(S) base URL without starting a browser.
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
 Chromium installed to check header separation and both example backends.
+
+## Share Chromium across integration binaries
+
+One binary already launches Chromium lazily on its first browser test.
+For multiple browser binaries in one invocation, use the example from this
+checkout after preparing the prebuilt Next.js fixture above.
+
+```sh
+cargo build --locked --example shared-chromium
+LARAVEL_BROWSER_NEXT_MODE=start "${CARGO_TARGET_DIR:-target}/debug/examples/shared-chromium" \
+    --test next --test parity --test case_context
+```
+
+The example launches Chromium up front. It forwards arguments to
+`cargo test --locked` and returns failure if the tests fail. The server
+listens only on loopback. Each test still uses a new browser context.
+For a custom runner, create one `SharedChromium::launch()?`, call
+`attach(&mut command)?` on each test command and retain the owner until all
+children have finished. Dropping the owner requests shutdown. Use a matching
+Playwright driver in the parent and test binaries. Keep normal lazy startup
+for HTTP-only runs.
