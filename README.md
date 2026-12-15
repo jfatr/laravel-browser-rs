@@ -143,8 +143,12 @@ Use `Browse::connect_case(&base_url, &case_id).await` when a local fixture expec
 an `X-Laravel-Test-Case` header for the lifetime of a browser context. The caller
 owns the server and must keep the lease active until the last assertion. Each call
 opens its own context. Plain `Browse::connect` does not add a case identifier.
-Use only local pages with trusted resources. The header applies to the entire
-context, including requests to other origins. Never put secrets in the identifier.
+Leased contexts require loopback HTTP. A per-context loopback proxy injects
+the case header only for the configured origin. Requests through the proxy
+to other origins are refused, including redirects. Use trusted local fixtures
+without external assets, WebSockets or HTTPS in this mode. Call
+`browser.close().await` before releasing the case. Plain `Browse::connect`
+still accepts HTTP and HTTPS and uses no case proxy.
 
 `Browse::normalize_url` validates an HTTP(S) base URL without starting a browser.
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and

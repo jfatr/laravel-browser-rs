@@ -1,0 +1,15 @@
+name: Browser parity
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: php -v && cargo run --locked --example install-browsers
+      - run: cargo test --locked --lib --test parity --test case_context

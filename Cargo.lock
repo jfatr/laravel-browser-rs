@@ -1588,6 +1588,7 @@ dependencies = [
  "laravel-rust",
  "playwright-rs",
  "reqwest",
+ "rustls",
  "serde_json",
  "tempfile",
  "thiserror",

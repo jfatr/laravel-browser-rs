@@ -40,3 +40,79 @@ fn normalization_needs_no_browser() {
         assert!(std::panic::catch_unwind(|| Browse::normalize_url(url)).is_err());
     }
 }
+
+#[tokio::test]
+async fn cross_origin_redirect_does_not_forward_case_id() {
+    let dst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = format!("http://{}/", dst.local_addr().unwrap());
+    let other = Router::new().route(
+        "/",
+        get(|headers: HeaderMap| async move {
+            if headers.contains_key("x-laravel-test-case") {
+                "unexpected header"
+            } else {
+                "isolated destination"
+            }
+        }),
+    );
+    let downstream = tokio::spawn(async move { axum::serve(dst, other).await.unwrap() });
+    let src = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", src.local_addr().unwrap());
+    let first = Router::new().route(
+        "/",
+        get(move |headers: HeaderMap| async move {
+            assert_eq!(headers["x-laravel-test-case"], "case-a");
+            axum::response::Redirect::temporary(&redirect)
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(src, first).await.unwrap() });
+    let browser = Browse::connect_case(&base, "case-a").await;
+    browser
+        .visit("/")
+        .await
+        .assert_see("Outside test origin")
+        .await;
+    browser.close().await;
+    upstream.abort();
+    downstream.abort();
+}
+
+#[tokio::test]
+async fn local_redirect_preserves_case_and_session() {
+    use axum::{http::header, response::Redirect};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::SET_COOKIE, "session=abc; Path=/")],
+                    Redirect::to("/home"),
+                )
+            }),
+        )
+        .route(
+            "/home",
+            get(|headers: HeaderMap| async move {
+                if headers
+                    .get("x-laravel-test-case")
+                    .is_some_and(|v| v == "case-a")
+                    && headers.get("cookie").is_some_and(|v| v == "session=abc")
+                {
+                    String::from("session restored")
+                } else {
+                    String::from("missing state")
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let browser = Browse::connect_case(&base, "case-a").await;
+    browser
+        .visit("/")
+        .await
+        .assert_see("session restored")
+        .await;
+    browser.close().await;
+    server.abort();
+}
