@@ -17,6 +17,8 @@ mod loopback;
 mod machine;
 mod page;
 mod server;
+mod shared;
+pub use shared::SharedChromium;
 
 pub use self::browse::{Browse, BrowsesFrontend};
 pub use self::error::Error;

@@ -1,0 +1,27 @@
+name: Browser parity
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: php -v && cargo run --locked --example install-browsers
+      - run: cargo test --locked --lib --test parity --test case_context --test shared_chromium
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build the Next.js fixture once and run the browser suite
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+          LARAVEL_BROWSER_NEXT_MODE: start
+        run: |
+          npm ci --prefix tests/fixtures/next
+          npm run build --prefix tests/fixtures/next
+          cargo build --locked --example shared-chromium
+          "${CARGO_TARGET_DIR:-target}/debug/examples/shared-chromium" --tests

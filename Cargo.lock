@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-browser-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bytes",
@@ -1588,6 +1588,7 @@ dependencies = [
  "laravel-rust",
  "playwright-rs",
  "reqwest",
+ "rustls",
  "serde_json",
  "tempfile",
  "thiserror",

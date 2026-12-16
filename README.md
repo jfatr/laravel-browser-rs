@@ -11,7 +11,7 @@ use laravel_browser::{BrowsesFrontend, Frontend};
 
 static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
     Frontend::new("../frontend", 3101)
-        .command("pnpm", ["exec", "next", "dev", "-p", "{port}"])
+        .next_prebuilt()
         .backend_url_env("NEXT_BACKEND_URL")
         .ready_path("/api/health")
 });
@@ -113,8 +113,86 @@ Add it as a dev-dependency; the library is imported as `laravel_browser`. It wor
 laravel-browser-rs = "0.1"
 ```
 
-To run this crate's own tests, also install the Next.js fixture's dependencies once:
+## Prebuilt Next.js
+
+Build your frontend before using `.next_prebuilt()`. The helper starts the
+local Next.js CLI with Node on loopback. The app must support `next start`
+and use the default `.next` directory. Keep the backend URL in a runtime
+server variable. Public values and static routes can be fixed at build time.
+
+For the bundled Next.js and NextAuth fixture, run:
 
 ```shell
 npm ci --prefix tests/fixtures/next
+npm run build --prefix tests/fixtures/next
+LARAVEL_BROWSER_NEXT_MODE=start cargo test --locked --test next
 ```
+
+Repeat the last line to reuse the server on port 3210. Each test still gets
+a fresh browser context and its own backend. Stop the old frontend before
+rebuilding. Across runs a changed `.next/BUILD_ID` prevents reuse of an old
+server. Use a unique build ID per build. The helper does not detect source
+changes before a rebuild.
+
+For development, `cargo test --locked --test next` keeps using `next dev`
+on port 3192. With a custom frontend, use `.command(...)` for other servers
+or output layouts.
+
+## Run the same browser scenario against PHP and Rust
+
+Use `Browse::connect(base_url).await` to open an isolated context against a running
+HTTP(S) server. The caller owns the server. No frontend bridge is required.
+
+With Chromium installed, run either backend or both:
+
+```shell
+cargo test --locked --test parity php::
+cargo test --locked --test parity rust::
+cargo test --locked --test parity
+```
+
+By default the PHP tests launch PHP CLI on a loopback port and the Rust tests
+start a Laravel Rust test server. Set `PHP_BASE_URL` or `RUST_BASE_URL` to use
+an existing instance serving the same fixture routes. The two scenarios check
+a button click and navigation to `/about`.
+
+## Local test server pools
+
+Use `Browse::connect_case(&base_url, &case_id).await` when a local fixture expects
+an `X-Laravel-Test-Case` header for the lifetime of a browser context. The caller
+owns the server and must keep the lease active until the last assertion. Each call
+opens its own context. Plain `Browse::connect` does not add a case identifier.
+Leased contexts require loopback HTTP. A per-context loopback proxy injects
+the case header only for the configured origin. Requests through the proxy
+to other origins are refused, including redirects. Use trusted local fixtures
+without external assets, WebSockets or HTTPS in this mode. Call
+`browser.close().await` before releasing the case. Closing the browser does not
+wait for requests the server already accepted: before closing, assert what the
+test's last write shows (for example with `assert_see`), or have the pool wait
+for the case's requests to finish before it resets the case. Plain
+`Browse::connect` still accepts HTTP and HTTPS and uses no case proxy.
+
+`Browse::normalize_url` validates an HTTP(S) base URL without starting a browser.
+Run `cargo test --locked --test case_context --test parity` with PHP CLI and
+Chromium installed to check header separation and both example backends.
+
+## Share Chromium across integration binaries
+
+One binary already launches Chromium lazily on its first browser test.
+For multiple browser binaries in one invocation, use the example from this
+checkout after preparing the prebuilt Next.js fixture above.
+
+```sh
+cargo build --locked --example shared-chromium
+LARAVEL_BROWSER_NEXT_MODE=start "${CARGO_TARGET_DIR:-target}/debug/examples/shared-chromium" \
+    --test next --test parity --test case_context
+```
+
+The example launches Chromium up front. It forwards arguments to
+`cargo test --locked` and returns failure if the tests fail. The server
+listens only on loopback. Each test still uses a new browser context.
+For a custom runner, create one `SharedChromium::launch()?`, call
+`attach(&mut command)?` on each test command and retain the owner until all
+children have finished. Dropping the owner requests shutdown. Use a matching
+Playwright driver in the parent and test binaries. Keep normal lazy startup
+for HTTP-only runs.

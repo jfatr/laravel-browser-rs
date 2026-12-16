@@ -55,6 +55,7 @@ pub struct Frontend {
     pub(crate) subdomain: String,
     pub(crate) routing: Routing,
     pub(crate) log: Option<PathBuf>,
+    prebuilt_next: bool,
     started: OnceCell<()>,
 }
 
@@ -79,6 +80,7 @@ impl Frontend {
                 forward_lane_host: false,
             },
             log: None,
+            prebuilt_next: false,
             started: OnceCell::new(),
         }
     }
@@ -95,9 +97,30 @@ impl Frontend {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        self.prebuilt_next = false;
         self.executable = Some(executable.into());
         self.arguments = arguments.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Serve an existing production build with the project's local Next.js CLI.
+    /// Run `next build` first. The default `.next/BUILD_ID` must be present
+    /// and match the build used by any server reused across test processes.
+    #[must_use]
+    pub fn next_prebuilt(self) -> Self {
+        let mut frontend = self.command(
+            "node",
+            [
+                "node_modules/next/dist/bin/next",
+                "start",
+                "-H",
+                "127.0.0.1",
+                "-p",
+                "{port}",
+            ],
+        );
+        frontend.prebuilt_next = true;
+        frontend
     }
 
     /// An environment variable for the command, with the same placeholders as its arguments.
@@ -207,8 +230,11 @@ impl Frontend {
     async fn start(&self, base: &Path) -> Result<(), Error> {
         let probe = self.probe_url();
         let directory = base.join(&self.directory);
+        let identity = self
+            .identity(&directory)
+            .map_err(|reason| Self::unavailable(&probe, &self.log_path(base), reason))?;
         if answers(&probe).await {
-            return self.check_ours(&directory);
+            return self.check_ours(&identity);
         }
 
         let log = self.log_path(base);
@@ -225,10 +251,10 @@ impl Frontend {
             Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
         };
         if answers(&probe).await {
-            return self.check_ours(&directory);
+            return self.check_ours(&identity);
         }
 
-        let mut child = match self.spawn(executable, &directory, &log) {
+        let mut child = match self.spawn(executable, &directory, &log, &identity) {
             Ok(child) => child,
             Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
         };
@@ -255,7 +281,13 @@ impl Frontend {
         ))
     }
 
-    fn spawn(&self, executable: &str, directory: &Path, log: &Path) -> Result<Child, String> {
+    fn spawn(
+        &self,
+        executable: &str,
+        directory: &Path,
+        log: &Path,
+        identity: &str,
+    ) -> Result<Child, String> {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("couldn't create {}: {error}", parent.display()))?;
@@ -295,7 +327,7 @@ impl Frontend {
                 directory.display()
             )
         })?;
-        let marker = format!("{}\n{}", child.id(), self.identity(directory));
+        let marker = format!("{}\n{}", child.id(), identity);
         write_private(&self.marker_path(), &marker)
             .map_err(|error| format!("couldn't record the frontend's process: {error}"))?;
         Ok(child)
@@ -303,7 +335,7 @@ impl Frontend {
 
     /// Accept a frontend already answering on the port only when this crate started it with this
     /// frontend's configuration; without a command, whatever answers is the frontend.
-    fn check_ours(&self, directory: &Path) -> Result<(), Error> {
+    fn check_ours(&self, expected: &str) -> Result<(), Error> {
         if self.executable.is_none() {
             return Ok(());
         }
@@ -314,7 +346,7 @@ impl Frontend {
         if !alive {
             let _ = std::fs::remove_file(&marker);
         }
-        if alive && identity == self.identity(directory) {
+        if alive && identity == expected {
             return Ok(());
         }
         let holder = if alive {
@@ -328,7 +360,7 @@ impl Frontend {
         })
     }
 
-    fn identity(&self, directory: &Path) -> String {
+    fn identity(&self, directory: &Path) -> Result<String, String> {
         let directory = directory
             .canonicalize()
             .unwrap_or_else(|_| directory.to_path_buf());
@@ -351,7 +383,17 @@ impl Frontend {
             env.into_iter()
                 .map(|(name, value)| format!("{name}={value}")),
         );
-        format!("{:016x}", fnv1a(lines.join("\n").as_bytes()))
+        if self.prebuilt_next {
+            let path = directory.join(".next/BUILD_ID");
+            let id = std::fs::read_to_string(&path).map_err(|e| {
+                format!("cannot read {} ({e}), run next build first", path.display())
+            })?;
+            if id.trim().is_empty() {
+                return Err("empty .next/BUILD_ID, run next build first".into());
+            }
+            lines.push(format!("next-build={}", id.trim()));
+        }
+        Ok(format!("{:016x}", fnv1a(lines.join("\n").as_bytes())))
     }
 
     fn marker_path(&self) -> PathBuf {
@@ -502,5 +544,39 @@ impl Lock {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prebuilt_identity_tracks_the_next_build() {
+        let project = tempfile::tempdir().unwrap();
+        let directory = project.path();
+        let frontend = Frontend::new(directory, 3193).next_prebuilt();
+        assert!(
+            frontend
+                .identity(directory)
+                .unwrap_err()
+                .contains("next build")
+        );
+        std::fs::create_dir(directory.join(".next")).unwrap();
+        let id = directory.join(".next/BUILD_ID");
+        std::fs::write(&id, "  ").unwrap();
+        assert!(frontend.identity(directory).is_err());
+        std::fs::write(&id, "first").unwrap();
+        let before = frontend.identity(directory).unwrap();
+        assert_eq!(before, frontend.identity(directory).unwrap());
+        std::fs::write(&id, "second").unwrap();
+        assert_ne!(before, frontend.identity(directory).unwrap());
+        std::fs::remove_file(id).unwrap();
+        assert!(
+            frontend
+                .command("node", ["server.js"])
+                .identity(directory)
+                .is_ok()
+        );
     }
 }
