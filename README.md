@@ -166,8 +166,11 @@ Leased contexts require loopback HTTP. A per-context loopback proxy injects
 the case header only for the configured origin. Requests through the proxy
 to other origins are refused, including redirects. Use trusted local fixtures
 without external assets, WebSockets or HTTPS in this mode. Call
-`browser.close().await` before releasing the case. Plain `Browse::connect`
-still accepts HTTP and HTTPS and uses no case proxy.
+`browser.close().await` before releasing the case. Closing the browser does not
+wait for requests the server already accepted: before closing, assert what the
+test's last write shows (for example with `assert_see`), or have the pool wait
+for the case's requests to finish before it resets the case. Plain
+`Browse::connect` still accepts HTTP and HTTPS and uses no case proxy.
 
 `Browse::normalize_url` validates an HTTP(S) base URL without starting a browser.
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
