@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use playwright_rs::protocol::{
-    BrowserContext, CDPSession, JSCoverageEntry, Page, StartJSCoverageOptions,
+    BrowserContext, CDPSession, JSCoverageEntry, JSFunctionCoverage, Page, StartJSCoverageOptions,
 };
 use serde_json::{Value, json};
 
@@ -186,82 +187,104 @@ fn save_istanbul(output: &Output, text: Option<&str>) {
 }
 
 async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_maps: &SourceMapUrls) {
-    let scripts: Vec<(JSCoverageEntry, String)> = entries
-        .into_iter()
-        .filter(|entry| !entry.url.is_empty())
-        .filter_map(|entry| {
-            let key = content_key(&entry.url, entry.source.as_deref()?);
-            Some((entry, key))
-        })
-        .collect();
-    let records: Vec<Value> = scripts
-        .iter()
-        .map(|(entry, key)| script_record(entry, key))
-        .collect();
+    let mut scripts = Vec::with_capacity(entries.len());
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.url.is_empty() {
+            continue;
+        }
+        // A previous visit may have saved the same script with a different map.
+        // Check the parse event before consulting the shared source cache.
+        let script = (entry.script_id, entry.url);
+        let Some(map_url) = source_maps.get(&script) else {
+            mark(
+                output,
+                &format!("V8 reported no source map URL for {}", script.1),
+            );
+            continue;
+        };
+        let url = script.1;
+        let Some(source) = entry.source else {
+            // TIA needs the generated text to convert V8 offsets to map positions.
+            if !map_url.is_empty() {
+                mark(
+                    output,
+                    &format!("V8 omitted the source of mapped script {url}"),
+                );
+            }
+            continue;
+        };
+        let key = content_key(&url, &source, map_url);
+        records.push(script_record(&url, entry.functions, &key));
+        scripts.push((url, source, key, map_url));
+    }
     if let Err(error) = write(&output.coverage, "v8", &Value::Array(records)) {
         mark(output, &format!("writing the V8 coverage failed: {error}"));
     }
-    for (entry, key) in scripts {
+    // Only external maps need an HTTP client. Share its connection pool for this page.
+    let client = OnceLock::new();
+    for (url, source, key, map_url) in scripts {
         let source_file = output.sources.join(format!("{key}.json"));
         if source_file.exists() {
             continue;
         }
-        let Some(map_url) = source_maps.get(&(entry.script_id.clone(), entry.url.clone())) else {
-            mark(
-                output,
-                &format!("V8 reported no source map URL for {}", entry.url),
-            );
-            continue;
-        };
-        let source = entry.source.unwrap_or_default();
-        let map = match source_map(&entry.url, map_url).await {
+        let map = match source_map(&url, map_url, &client).await {
             SourceMap::None => Value::Null,
             SourceMap::Fetched(map) => Value::String(map),
             SourceMap::Failed(reason) => {
                 mark(
                     output,
-                    &format!(
-                        "the source map of {} could not be read: {reason}",
-                        entry.url
-                    ),
+                    &format!("the source map of {url} could not be read: {reason}"),
                 );
                 continue;
             }
         };
-        let content = json!({ "url": entry.url, "source": source, "map": map });
+        let content = Value::Object(serde_json::Map::from_iter([
+            ("url".into(), Value::String(url.clone())),
+            ("source".into(), Value::String(source)),
+            ("map".into(), map),
+        ]));
         if let Err(error) = write_atomically(&source_file, &content) {
             mark(
                 output,
-                &format!("writing the source of {} failed: {error}", entry.url),
+                &format!("writing the source of {url} failed: {error}"),
             );
         }
     }
 }
 
-fn script_record(entry: &JSCoverageEntry, key: &str) -> Value {
-    let functions: Vec<Value> = entry
-        .functions
-        .iter()
+fn script_record(url: &str, coverage: Vec<JSFunctionCoverage>, key: &str) -> Value {
+    // Move the function names and range arrays into the record. Passing the finished
+    // functions back through json! would serialize the entire tree a second time.
+    let functions = coverage
+        .into_iter()
         .map(|function| {
-            let ranges: Vec<[i64; 3]> = function
+            let ranges = function
                 .ranges
-                .iter()
+                .into_iter()
                 .map(|range| {
-                    [
-                        range.start_offset as i64,
-                        range.end_offset as i64,
-                        range.count,
-                    ]
+                    Value::Array(vec![
+                        Value::from(range.start_offset as i64),
+                        Value::from(range.end_offset as i64),
+                        Value::from(range.count),
+                    ])
                 })
                 .collect();
-            json!({ "name": function.function_name, "ranges": ranges })
+            Value::Object(serde_json::Map::from_iter([
+                ("name".into(), Value::String(function.function_name)),
+                ("ranges".into(), Value::Array(ranges)),
+            ]))
         })
         .collect();
-    json!({ "url": entry.url, "source": key, "functions": functions })
+    Value::Object(serde_json::Map::from_iter([
+        ("url".into(), Value::from(url)),
+        ("source".into(), Value::from(key)),
+        ("functions".into(), Value::Array(functions)),
+    ]))
 }
 
 /// Resolves the source map URL V8 parsed for a script: none, an inline `data:` URL kept as is, or one fetched over HTTP.
-async fn source_map(url: &str, reference: &str) -> SourceMap {
+async fn source_map(url: &str, reference: &str, client: &OnceLock<reqwest::Client>) -> SourceMap {
     if reference.is_empty() {
         return SourceMap::None;
     }
@@ -282,7 +305,8 @@ async fn source_map(url: &str, reference: &str) -> SourceMap {
     {
         return SourceMap::Failed(format!("{map_url} has no loopback address"));
     }
-    let response = match crate::loopback::client(Some(MAP_FETCH_TIMEOUT))
+    let response = match client
+        .get_or_init(|| crate::loopback::client(Some(MAP_FETCH_TIMEOUT)))
         .get(map_url)
         .send()
         .await
@@ -299,10 +323,11 @@ async fn source_map(url: &str, reference: &str) -> SourceMap {
     }
 }
 
-fn content_key(url: &str, source: &str) -> String {
+fn content_key(url: &str, source: &str, map_url: &str) -> String {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     source.hash(&mut hasher);
+    map_url.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -339,7 +364,13 @@ fn write_atomically(file: &Path, value: &Value) -> std::io::Result<()> {
         std::process::id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = std::fs::write(&temporary, value.to_string())
+    // Stream large bundles and maps without allocating a second JSON-sized string.
+    let written = std::fs::File::create(&temporary)
+        .and_then(|file| {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()
+        })
         .and_then(|()| std::fs::rename(&temporary, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -395,10 +426,31 @@ mod tests {
             .collect()
     }
 
-    fn saved_source(output: &Output, url: &str, source: &str) -> Option<Value> {
-        let key = content_key(url, source);
+    fn saved_source(output: &Output, url: &str, source: &str, map_url: &str) -> Option<Value> {
+        let key = content_key(url, source, map_url);
         let text = std::fs::read_to_string(output.sources.join(format!("{key}.json"))).ok()?;
         Some(serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn coverage_preserves_anonymous_functions_and_unexecuted_blocks() {
+        let functions = serde_json::from_value(json!([
+            {"functionName": "", "isBlockCoverage": true, "ranges": [
+                {"startOffset": 0, "endOffset": 31, "count": 3},
+                {"startOffset": 8, "endOffset": 17, "count": 0}
+            ]},
+            {"functionName": "λ", "isBlockCoverage": false, "ranges": []}
+        ]))
+        .unwrap();
+        assert_eq!(
+            script_record("app.js", functions, "key"),
+            json!({
+                "url":"app.js", "source":"key", "functions":[
+                    {"name":"", "ranges":[[0,31,3],[8,17,0]]},
+                    {"name":"λ", "ranges":[]}
+                ]
+            })
+        );
     }
 
     #[tokio::test]
@@ -416,7 +468,7 @@ mod tests {
             &parsed(&[(webpack, inline), ("http://127.0.0.1:1/plain.js", "")]),
         )
         .await;
-        let key = content_key(webpack, "function LoginPage(){}");
+        let key = content_key(webpack, "function LoginPage(){}", inline);
         let v8 = files(&output.coverage, "v8-");
         assert_eq!(v8.len(), 1);
         assert!(v8[0].as_array().unwrap().contains(&json!({
@@ -425,16 +477,92 @@ mod tests {
             "functions": [{ "name": "LoginPage", "ranges": [[0, 20, 2]] }]
         })));
         assert_eq!(
-            saved_source(&output, webpack, "function LoginPage(){}"),
+            saved_source(&output, webpack, "function LoginPage(){}", inline),
             Some(json!({ "url": webpack, "source": "function LoginPage(){}", "map": inline }))
         );
         assert_eq!(
-            saved_source(&output, "http://127.0.0.1:1/plain.js", "function a(){}"),
+            saved_source(&output, "http://127.0.0.1:1/plain.js", "function a(){}", ""),
             Some(
                 json!({ "url": "http://127.0.0.1:1/plain.js", "source": "function a(){}", "map": null })
             )
         );
         assert!(files(&output.coverage, "incomplete-").is_empty());
+    }
+
+    #[tokio::test]
+    async fn changed_map_reference_keeps_both_versions_of_the_same_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let url = "webpack-internal:///app.js";
+        let source = "function a(){}";
+        let inline = "data:application/json;base64,e30=";
+        for reference in ["", inline] {
+            save_scripts(
+                &output,
+                vec![entry(url, source)],
+                &parsed(&[(url, reference)]),
+            )
+            .await;
+        }
+        let records = files(&output.coverage, "v8-");
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0][0]["source"], records[1][0]["source"]);
+        let sources = files(&output.sources, "");
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().any(|source| source["map"] == inline));
+        assert!(sources.iter().any(|source| source["map"].is_null()));
+    }
+
+    #[tokio::test]
+    async fn a_cached_script_does_not_hide_a_missing_parse_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let url = "webpack-internal:///app.js";
+        save_scripts(&output, vec![entry(url, "a()")], &parsed(&[(url, "")])).await;
+        save_scripts(&output, vec![entry(url, "a()")], &SourceMapUrls::new()).await;
+        assert_eq!(files(&output.coverage, "incomplete-").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_external_maps_open_a_connection_and_it_is_reused() {
+        use axum::{Router, extract::ConnectInfo, routing::get};
+        use std::net::SocketAddr;
+
+        let client = OnceLock::new();
+        assert!(matches!(
+            source_map("app.js", "", &client).await,
+            SourceMap::None
+        ));
+        assert!(matches!(
+            source_map("app.js", "data:,{}", &client).await,
+            SourceMap::Fetched(_)
+        ));
+        assert!(client.get().is_none());
+
+        // The application installs the TLS provider used by the loopback client.
+        let _app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        // The peer address includes the client's ephemeral port, unique to this connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/app.js", listener.local_addr().unwrap());
+        let app = Router::new().fallback(get(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() },
+        ));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let first = source_map(&base, "first.map", &client).await;
+        let second = source_map(&base, "second.map", &client).await;
+        server.abort();
+        assert!(
+            matches!((first, second), (SourceMap::Fetched(a), SourceMap::Fetched(b)) if a == b)
+        );
     }
 
     #[tokio::test]
@@ -448,10 +576,33 @@ mod tests {
             &parsed(&[(url, "a.js.map")]),
         )
         .await;
-        assert_eq!(saved_source(&output, url, "function a(){}"), None);
+        assert_eq!(
+            saved_source(&output, url, "function a(){}", "a.js.map"),
+            None
+        );
         let gaps = files(&output.coverage, "incomplete-");
         assert_eq!(gaps.len(), 1);
         assert!(gaps[0]["reason"].as_str().unwrap().contains("a.js"));
+    }
+
+    #[tokio::test]
+    async fn missing_source_for_a_mapped_script_marks_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let url = "webpack-internal:///./lib/absent.js";
+        let mut missing = entry(url, "ignored");
+        missing.source = None;
+        let mut plain = entry("plain.js", "ignored");
+        plain.source = None;
+        save_scripts(
+            &output,
+            vec![missing, plain],
+            &parsed(&[(url, "data:,{}"), ("plain.js", "")]),
+        )
+        .await;
+        let gaps = files(&output.coverage, "incomplete-");
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("absent.js"));
     }
 
     #[tokio::test]
@@ -467,6 +618,20 @@ mod tests {
         let gaps = files(&output.coverage, "incomplete-");
         assert_eq!(gaps.len(), 1);
         assert!(gaps[0]["reason"].as_str().unwrap().contains("late.js"));
+    }
+
+    #[test]
+    fn large_escaped_source_round_trips_and_failed_rename_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.json");
+        let value = json!({"source": "Málaga 東京\n\"\\".repeat(8192)});
+        write_atomically(&file, &value).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, value);
+        let blocked = dir.path().join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomically(&blocked, &value).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
