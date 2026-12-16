@@ -146,15 +146,43 @@ impl<S> Browse<S> {
             _case_proxy: case_proxy,
         }
     }
-    /// Close this context before releasing its test server. Coverage is flushed on drop.
+    /// Close this context, saving its coverage first, before releasing its test server.
+    ///
+    /// It awaits the browser instead of blocking the thread, so a server running on the
+    /// caller's own runtime can still answer the source map requests coverage makes.
     pub async fn close(mut self) {
-        if !coverage::enabled()
-            && let Some(context) = self.context.take()
-        {
-            driver::run(async move { context.close().await })
-                .await
-                .expect("close browser context");
+        if let Some(shutdown) = self.shutdown() {
+            driver::run(shutdown).await.expect("close browser context");
         }
+    }
+
+    /// Takes the context and returns the work that saves its coverage and closes it.
+    fn shutdown(
+        &mut self,
+    ) -> Option<impl Future<Output = Result<(), playwright_rs::Error>> + Send + 'static> {
+        let context = self.context.take()?;
+        let coverage = coverage::enabled().then(|| {
+            let pages = std::mem::take(
+                &mut *self
+                    .covered_pages
+                    .lock()
+                    .expect("the covered pages lock is never poisoned"),
+            );
+            (pages, coverage::pending())
+        });
+        Some(async move {
+            if let Some((pages, pending)) = coverage
+                && tokio::time::timeout(COVERAGE_TIMEOUT, coverage::finish(pages, pending))
+                    .await
+                    .is_err()
+            {
+                eprintln!(
+                    "laravel-browser: saving this test's JavaScript coverage took longer than {}s; it is marked incomplete",
+                    COVERAGE_TIMEOUT.as_secs()
+                );
+            }
+            context.close().await
+        })
     }
 
     /// Open `path` of the frontend in a new page, such as `/dashboard`.
@@ -197,34 +225,24 @@ impl<S> Browse<S> {
 
 impl<S> Drop for Browse<S> {
     fn drop(&mut self) {
-        let Some(context) = self.context.take() else {
+        let Some(shutdown) = self.shutdown() else {
             return;
         };
         if !coverage::enabled() {
             driver::handle().spawn(async move {
-                let _ = context.close().await;
+                let _ = shutdown.await;
             });
             return;
         }
-        let pages = std::mem::take(
-            &mut *self
-                .covered_pages
-                .lock()
-                .expect("the covered pages lock is never poisoned"),
-        );
-        let pending = coverage::pending();
+        // Drop can't await: wait here so the coverage is on disk before the test ends.
+        // The shutdown gives up on the coverage after COVERAGE_TIMEOUT and reports it; the
+        // margin leaves room for closing the context.
         let (done, finished) = std::sync::mpsc::channel();
         driver::handle().spawn(async move {
-            coverage::finish(pages, pending).await;
-            let _ = context.close().await;
+            let _ = shutdown.await;
             let _ = done.send(());
         });
-        if finished.recv_timeout(COVERAGE_TIMEOUT).is_err() {
-            eprintln!(
-                "laravel-browser: saving this test's JavaScript coverage took longer than {}s; it is marked incomplete",
-                COVERAGE_TIMEOUT.as_secs()
-            );
-        }
+        let _ = finished.recv_timeout(COVERAGE_TIMEOUT + std::time::Duration::from_secs(5));
     }
 }
 
