@@ -34,7 +34,12 @@ async fn fresh_context_per_process() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", "fresh_context_per_process"])
-            .env("SHARED_CHROMIUM_FIXTURE_URL", &url);
+            .env("SHARED_CHROMIUM_FIXTURE_URL", &url)
+            // No local browsers: a child can only browse through the shared server.
+            .env(
+                "PLAYWRIGHT_BROWSERS_PATH",
+                "/nonexistent-laravel-browser-test",
+            );
         chromium.attach(&mut child).unwrap();
         assert!(child.status().unwrap().success());
     }

@@ -57,14 +57,20 @@ async fn records_an_external_source_map_on_one_thread() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let browser = Browse::connect(&url).await;
     browser.visit("/").await.assert_see("Mapped").await;
+    let closing = std::time::Instant::now();
     browser.close().await;
+    // A close that blocks this thread waits for the 30s map fetch timeout.
+    assert!(
+        closing.elapsed() < std::time::Duration::from_secs(20),
+        "close took {:?}",
+        closing.elapsed()
+    );
     server.abort();
 }
 
 #[test]
 fn close_lets_a_same_thread_server_answer_the_source_map() {
     let dir = tempfile::tempdir().unwrap();
-    let started = std::time::Instant::now();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "records_an_external_source_map_on_one_thread",
@@ -76,11 +82,6 @@ fn close_lets_a_same_thread_server_answer_the_source_map() {
         .status()
         .unwrap();
     assert!(status.success());
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "close took {:?}",
-        started.elapsed()
-    );
 
     assert_eq!(
         json_files(dir.path(), "incomplete-"),

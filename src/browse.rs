@@ -260,8 +260,15 @@ impl Drop for CaseProxy {
         self.task.abort();
     }
 }
+/// How long the case proxy waits to connect upstream, and for each next piece of a response.
+const CASE_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl CaseProxy {
     async fn start(base: &str, id: &str) -> Self {
+        Self::start_with(base, id, CASE_PROXY_TIMEOUT).await
+    }
+
+    async fn start_with(base: &str, id: &str, timeout: std::time::Duration) -> Self {
         use axum::{
             Router,
             body::{Body, HttpBody},
@@ -283,7 +290,13 @@ impl CaseProxy {
         let origin = base.origin();
         let id = id.to_owned();
         driver::run(async move {
-            let client = crate::loopback::client(Some(std::time::Duration::from_secs(30)));
+            // Bound connecting and each silence, not the whole response: the proxy streams
+            // bodies, and a live response (server-sent events, long polls) may run longer.
+            let client = crate::loopback::builder()
+                .connect_timeout(timeout)
+                .read_timeout(timeout)
+                .build()
+                .expect("a loopback client builds");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let app = Router::new().fallback(move |request: Request| {
@@ -338,5 +351,47 @@ impl CaseProxy {
             Self { url, task }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaseProxy;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_case_proxy_keeps_a_response_that_streams_longer_than_its_timeout() {
+        use axum::{Router, body::Body, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Six chunks 200ms apart: 1.2s in all, never 500ms of silence.
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                Body::from_stream(futures_util::stream::unfold(0, |chunk| async move {
+                    if chunk == 6 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some((Ok::<_, std::io::Error>(format!("{chunk}")), chunk + 1))
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = CaseProxy::start_with(&url, "case-a", Duration::from_millis(500)).await;
+        let client = crate::loopback::builder()
+            .proxy(reqwest::Proxy::http(&proxy.url).unwrap())
+            .build()
+            .unwrap();
+        let body = client
+            .get(format!("{url}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .expect("the whole response arrives");
+        assert_eq!(body, "012345");
+        server.abort();
     }
 }
