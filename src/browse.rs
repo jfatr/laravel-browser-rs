@@ -265,16 +265,7 @@ impl CaseProxy {
         let origin = base.origin();
         let id = id.to_owned();
         driver::run(async move {
-            if rustls::crypto::CryptoProvider::get_default().is_none() {
-                #[allow(deprecated)]
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap();
+            let client = crate::loopback::client(Some(std::time::Duration::from_secs(30)));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let app = Router::new().fallback(move |request: Request| {

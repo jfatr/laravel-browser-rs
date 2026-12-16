@@ -116,3 +116,43 @@ async fn local_redirect_preserves_case_and_session() {
     browser.close().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn case_proxy_forwards_a_posted_form() {
+    use axum::routing::post;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                axum::response::Html(
+                    r#"<form method="post" action="/submit"><input name="note"><button type="submit">Send</button></form>"#,
+                )
+            }),
+        )
+        .route(
+            "/submit",
+            post(|headers: HeaderMap, body: String| async move {
+                let case = headers
+                    .get("x-laravel-test-case")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("missing case")
+                    .to_string();
+                format!("received {body} for {case}")
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let browser = Browse::connect_case(&base, "case-post").await;
+    browser
+        .visit("/")
+        .await
+        .fill("input[name=note]", "hello world")
+        .await
+        .press("Send")
+        .await
+        .assert_see("received note=hello+world for case-post")
+        .await;
+    browser.close().await;
+    server.abort();
+}
