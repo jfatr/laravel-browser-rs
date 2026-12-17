@@ -106,11 +106,11 @@ The test server runs every request to the end, even one the browser drops when i
 a query cut halfway can't close the test's connection.
 
 Add it as a dev-dependency; the library is imported as `laravel_browser`. It works with
-`laravel-rust` 0.3:
+`laravel-rust` 0.4:
 
 ```toml
 [dev-dependencies]
-laravel-browser-rs = "0.1"
+laravel-browser-rs = "0.2"
 ```
 
 ## Prebuilt Next.js
