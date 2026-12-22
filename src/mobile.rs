@@ -1,20 +1,22 @@
-use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::HeaderValue;
 use laravel::Application;
 use serde_json::Value;
+use tokio::time::{Instant, timeout_at};
 
-use self::agent::{Agent, Phone};
+use self::agent::{Agent, Phone, Turns};
 use self::api_port::{ApiPort, Backend};
 use self::emulator::Emulator;
 use self::locator::MobileLocator;
 use self::pattern::TextPattern;
 use self::screen::{By, Screen};
-use self::simulator::Simulator;
+use self::simulator::Simulators;
+use self::turn::{Turn, say};
 use crate::browse::valid_case;
-use crate::{Browse, TestServer, driver, machine};
+use crate::{Browse, TestServer, driver};
 
 mod agent;
 mod api_port;
@@ -22,16 +24,20 @@ mod emulator;
 pub(crate) mod locator;
 pub(crate) mod pattern;
 pub(crate) mod screen;
+#[cfg(all(test, unix))]
+mod script;
 mod simulator;
+mod turn;
 
 const DEFAULT_API_PORT: u16 = 9898;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const ASSERTION_TIMEOUT: Duration = Duration::from_secs(5);
 const SCROLL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TURN_INTERVAL: Duration = Duration::from_millis(50);
-/// How long a test waits for the others that use the phone.
-const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The first command on a Mac builds the program Apple requires to touch the screen.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long each of the two ways to stop the app can take.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An app that tests drive in the iOS simulator or the Android emulator, such as an Expo or React
 /// Native one. Define it once, in a `static`, and pass it to [`OpensMobileApp::mobile`]:
@@ -79,7 +85,7 @@ enum Platform {
 
 impl MobileApp {
     /// The simulator build at `path`, a `.app` directory relative to the crate running the tests,
-    /// on the simulator with this name or UDID.
+    /// on the simulator with this UDID, or with this name when it's the only one.
     pub fn ios(path: impl Into<PathBuf>, device: impl Into<String>) -> Self {
         Self::new(Platform::Ios, path.into(), device.into())
     }
@@ -157,9 +163,10 @@ impl MobileApp {
 
     async fn open<S>(&self, base: PathBuf, backend: Backend, server: S) -> Mobile<S> {
         let app = self.clone();
-        let opened = driver::run(async move { app.start(&base, backend).await })
+        let mut opened = driver::run_while_awaited(async move { app.start(&base, backend).await })
             .await
             .unwrap_or_else(|error| panic!("couldn't open the app: {error}"));
+        opened.in_test = true;
         Mobile { opened, server }
     }
 
@@ -176,77 +183,121 @@ impl MobileApp {
             .clone()
             .or_else(|| std::env::var_os(agent::VARIABLE).map(PathBuf::from))
             .unwrap_or_else(|| "agent-device".into());
-        let opened = match self.platform {
-            Platform::Ios => self.start_ios(executable, &path, backend).await?,
-            Platform::Android => self.start_android(executable, &path, backend).await?,
+        let mut opened = match self.platform {
+            Platform::Ios => self.prepare_ios(executable, &path, backend).await?,
+            Platform::Android => self.prepare_android(executable, &path, backend).await?,
         };
-        opened
-            .agent
-            .open(&opened.bundle, &opened.launch_arguments)
-            .await?;
-        Ok(opened)
+        let Err(error) = opened.launch().await else {
+            return Ok(opened);
+        };
+        Err(match opened.stop().await {
+            Ok(()) => error,
+            Err(stopping) => format!("{error}; and then the app couldn't be stopped: {stopping}"),
+        })
     }
 
-    async fn start_ios(
+    async fn prepare_ios(
         &self,
         executable: PathBuf,
         path: &Path,
         backend: Backend,
     ) -> Result<Opened, String> {
         let bundle = simulator::bundle_id(path).await?;
-        let simulator = Simulator::find(&self.device).await?;
-        // Simulators share the ports of the Mac. Always the port first, so two tests can't wait
-        // for each other.
-        let turns = vec![
-            turn(&format!("port-{}", self.api_port)).await?,
-            turn(&simulator.udid).await?,
-        ];
-        let api = ApiPort::serve(self.api_port, backend).await?;
+        // Simulators share the ports of the Mac. Always the port first, and then one simulator
+        // at a time, so two tests can't wait for each other.
+        let port = self.api_port;
+        let port_turn =
+            Turn::take(&format!("port-{port}"), &format!("port {port} for its API")).await?;
+        let simulator = Simulators::list().await?.pick(&self.device)?;
+        stop_left_on_ios(&executable, &port_turn).await?;
+        let udid = &simulator.udid;
+        let phone_turn = Turn::take(udid, &format!("the simulator {udid}")).await?;
         simulator.boot().await?;
         simulator.install_clean(path, &bundle).await?;
-        Ok(Opened {
-            agent: Agent {
-                executable,
-                phone: Phone::Simulator(simulator),
-            },
+        let api = ApiPort::serve(port, backend).await?;
+        let agent = Agent {
+            executable,
+            phone: Phone::Simulator(simulator),
             bundle,
-            launch_arguments: self.launch_arguments.clone(),
-            _api: api,
-            _turns: turns,
-        })
+            turns: Arc::new(Turns {
+                noted: port_turn,
+                _other: phone_turn,
+            }),
+        };
+        Ok(Opened::new(agent, self.launch_arguments.clone(), api))
     }
 
-    async fn start_android(
+    async fn prepare_android(
         &self,
         executable: PathBuf,
         path: &Path,
         backend: Backend,
     ) -> Result<Opened, String> {
-        let turns = vec![turn(&self.device).await?];
+        let name = &self.device;
+        let name_turn =
+            Turn::take(&format!("name-{name}"), &format!("the emulator `{name}`")).await?;
+        let serial = Agent::boot(&executable, name).await?;
+        // The same emulator can also be named by its serial number.
+        let phone_turn = Turn::take(
+            &format!("serial-{serial}"),
+            &format!("the emulator {serial}"),
+        )
+        .await?;
+        let phone = Phone::Emulator(Emulator::new(emulator::adb(), serial, self.api_port));
+        stop_left_on_android(&executable, &phone, &phone_turn).await?;
+        let mut agent = Agent {
+            executable,
+            phone,
+            bundle: String::new(),
+            turns: Arc::new(Turns {
+                noted: phone_turn,
+                _other: name_turn,
+            }),
+        };
+        agent.bundle = agent.install(path).await?;
         // Each emulator has ports of its own, so several can have the API on the same one.
         let api = ApiPort::serve(0, backend).await?;
-        let port = api.port;
-        let emulator = Emulator {
-            serial: Agent::boot(&executable, &self.device).await?,
-            api_port: self.api_port,
-        };
-        let agent = Agent {
-            executable,
-            phone: Phone::Emulator(emulator.clone()),
-        };
-        let package = agent.install(path).await?;
-        // From here on, dropping it stops the app.
-        let opened = Opened {
-            agent,
-            bundle: package,
-            launch_arguments: self.launch_arguments.clone(),
-            _api: api,
-            _turns: turns,
-        };
-        emulator.clear(&opened.bundle).await?;
-        emulator.reach(port).await?;
-        Ok(opened)
+        Ok(Opened::new(agent, self.launch_arguments.clone(), api))
     }
+}
+
+/// Stop the app that a killed test left with this port. It would keep calling its API, and reach
+/// the next test.
+async fn stop_left_on_ios(executable: &Path, port: &Turn) -> Result<(), String> {
+    let Some(note) = port.note()? else {
+        return Ok(());
+    };
+    if let Some((udid, bundle)) = note.split_once(' ') {
+        let _turn = Turn::take(udid, &format!("the simulator {udid}")).await?;
+        // A test may have used it, or someone shut it down, during the wait.
+        if Simulators::list().await?.is_booted(udid) {
+            let phone = Phone::Simulator(simulator::Simulator {
+                udid: udid.to_owned(),
+            });
+            let left = |error| {
+                format!(
+                    "an app that a test left running couldn't be stopped: {error}; run `xcrun simctl shutdown {udid}`"
+                )
+            };
+            // First what the driver may still be doing for that test, such as launching the app.
+            agent::end_session(executable, &phone).await.map_err(left)?;
+            phone.terminate(bundle).await.map_err(left)?;
+        }
+    }
+    port.erase()
+}
+
+/// Like [`stop_left_on_ios`], for the app noted with this emulator.
+async fn stop_left_on_android(executable: &Path, phone: &Phone, turn: &Turn) -> Result<(), String> {
+    let Phone::Emulator(emulator) = phone else {
+        return Ok(());
+    };
+    let Some(note) = turn.note()? else {
+        return Ok(());
+    };
+    agent::end_session(executable, phone).await?;
+    emulator.clean_up(&note).await?;
+    turn.erase()
 }
 
 /// Open a [`MobileApp`] against the test's own application.
@@ -275,7 +326,8 @@ pub trait OpensMobileApp {
     ///
     /// # Panics
     ///
-    /// Panics when the phone or the app can't start.
+    /// Panics when the phone or the app can't start. While another test has the phone it waits,
+    /// and says so after ten seconds: a test that opens the app twice must close it first.
     fn mobile(&self, app: &MobileApp) -> impl Future<Output = Mobile>;
 }
 
@@ -298,7 +350,7 @@ impl OpensMobileApp for Application {
 /// Those that need more to be told apart come from the `get_by` methods, which give a
 /// [`MobileLocator`].
 ///
-/// Dropping it, or [`close`](Self::close), stops the app and lets the next test in.
+/// Dropping it, or `close`, stops the app and lets the next test in.
 #[derive(Debug)]
 pub struct Mobile<S = TestServer> {
     // Dropped in this order: the app stops before the server it talks to.
@@ -306,22 +358,137 @@ pub struct Mobile<S = TestServer> {
     server: S,
 }
 
+/// The app on the phone, from before it's launched until it's stopped.
 #[derive(Debug)]
 struct Opened {
+    // Dropped in this order: the port is free before the next test gets its turn.
+    api: ApiPort,
     agent: Agent,
-    bundle: String,
     launch_arguments: Vec<String>,
-    _api: ApiPort,
-    _turns: Vec<File>,
+    stop_timeout: Duration,
+    /// Whether it was tried to its end, well or not.
+    stopped: bool,
+    /// Whether the test has it, to be told what fails. Until then a task does.
+    in_test: bool,
+}
+
+impl Opened {
+    const fn new(agent: Agent, launch_arguments: Vec<String>, api: ApiPort) -> Self {
+        Self {
+            api,
+            agent,
+            launch_arguments,
+            stop_timeout: STOP_TIMEOUT,
+            stopped: false,
+            in_test: false,
+        }
+    }
+
+    /// Launch the installed app for the first time.
+    async fn launch(&mut self) -> Result<(), String> {
+        let Agent {
+            phone,
+            bundle,
+            turns,
+            ..
+        } = &mut self.agent;
+        // Noted before the API's port leads anywhere.
+        match phone {
+            Phone::Simulator(simulator) => {
+                turns.noted.write(&format!("{} {bundle}", simulator.udid))?;
+            }
+            Phone::Emulator(emulator) => {
+                emulator.clear(bundle).await?;
+                emulator.plan(self.api.port).await?;
+                turns.noted.write(&emulator.note(bundle))?;
+                emulator.reach().await?;
+            }
+        }
+        self.agent.open(&self.launch_arguments).await
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        let stopping = stop(self.agent.clone(), self.stop_timeout);
+        let result = driver::run_while_awaited(stopping).await;
+        // Not before: one that is cut halfway is done again when this drops.
+        self.stopped = true;
+        result
+    }
+
+    /// Stop the app and wait for the answers to what it had sent. Tells apart what failed of
+    /// each.
+    async fn close(mut self) -> (Result<(), String>, Result<(), String>) {
+        let stopped = self.stop().await;
+        let answered = driver::run_while_awaited(self.api.close()).await;
+        (stopped, answered)
+    }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        self.agent.close();
-        match &self.agent.phone {
-            Phone::Simulator(simulator) => simulator.terminate(&self.bundle),
-            Phone::Emulator(emulator) => emulator.terminate(&self.bundle),
+        if self.stopped {
+            return;
         }
+        let stopping = stop(self.agent.clone(), self.stop_timeout);
+        let in_test = self.in_test;
+        // In a thread of its own, as one that runs tasks can't wait for others.
+        let stopping = std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(stopping));
+            if let Err(error) = &result
+                && !in_test
+            {
+                say(&format!("couldn't stop the app: {error}"));
+            }
+            result
+        });
+        if !in_test {
+            return;
+        }
+        let result = stopping
+            .join()
+            .unwrap_or_else(|_| Err("stopping it panicked".to_owned()));
+        if let Err(error) = result {
+            let error = format!("couldn't stop the app: {error}");
+            if std::thread::panicking() {
+                say(&error);
+            } else {
+                panic!("{error}");
+            }
+        }
+    }
+}
+
+/// End the driver's session, and stop the app whether that worked or not.
+async fn stop(agent: Agent, timeout: Duration) -> Result<(), String> {
+    let closed = tokio::time::timeout(timeout, agent.close())
+        .await
+        .unwrap_or_else(|_| Err(format!("agent-device close didn't end within {timeout:?}")));
+    let stopped = tokio::time::timeout(timeout, async {
+        let stopped = agent.phone.terminate(&agent.bundle).await;
+        let let_go = match &agent.phone {
+            Phone::Simulator(_) => Ok(()),
+            Phone::Emulator(emulator) => emulator.let_go().await,
+        };
+        both(stopped, let_go)
+    })
+    .await
+    .unwrap_or_else(|_| Err(format!("stopping the app didn't end within {timeout:?}")));
+    // What this test couldn't undo, the next one does: also a launch that the driver goes on with.
+    match both(closed, stopped) {
+        Ok(()) => agent.turns.noted.erase(),
+        failed => failed,
+    }
+}
+
+/// What failed of two things that are done whatever happens to the other.
+fn both(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        (first, second) => first.and(second),
     }
 }
 
@@ -329,6 +496,45 @@ impl Mobile {
     /// The application's server for this test, to read its URL or take what it reported.
     pub const fn server(&self) -> &TestServer {
         &self.server
+    }
+
+    /// Stop the app, wait for the requests it had sent, and let the next test in. Dropping it
+    /// doesn't wait for them, so what they report could be missed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the app can't be stopped, when its requests are still running after ten
+    /// seconds, such as a long poll, and as [`TestServer::shutdown`] does.
+    pub async fn close(self) {
+        let (stopped, answered) = self.opened.close().await;
+        let keeps_running = answered.is_err();
+        let closed = both(stopped, answered);
+        // The server panics with what the application reported, which would hide this.
+        if let Err(error) = &closed {
+            say(&format!("couldn't close the app: {error}"));
+        }
+        if keeps_running {
+            // Its shutdown would wait again for the same requests.
+            drop(self.server);
+        } else {
+            self.server.shutdown().await;
+        }
+        closed.unwrap_or_else(|error| panic!("couldn't close the app: {error}"));
+    }
+}
+
+impl Mobile<()> {
+    /// Stop the app, wait until the server answers the requests it had sent, and let the next
+    /// test in. The server can still be working after it answers, and the errors it has are the
+    /// caller's to look at.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the app can't be stopped, or a request has no answer after ten seconds, such
+    /// as a long poll.
+    pub async fn close(self) {
+        let (stopped, answered) = self.opened.close().await;
+        both(stopped, answered).unwrap_or_else(|error| panic!("couldn't close the app: {error}"));
     }
 }
 
@@ -455,32 +661,31 @@ impl<S> Mobile<S> {
     ///
     /// # Panics
     ///
-    /// Panics when it doesn't show up in time.
+    /// Panics when it doesn't show up in time, or `locator` comes from another phone.
     pub async fn scroll_until_visible(
         &self,
         locator: &MobileLocator<'_>,
         direction: Direction,
     ) -> &Self {
+        assert!(
+            locator.is_on(self.agent()),
+            "scroll_until_visible: {locator} comes from another phone; make it from this one"
+        );
         let agent = self.agent().clone();
         let steps = locator.steps().to_vec();
         let timeout = locator.own_timeout().unwrap_or(SCROLL_TIMEOUT);
-        let result = driver::run(async move {
-            let deadline = Instant::now() + timeout;
-            loop {
-                let screen = agent.screen().await?;
+        let result = driver::run_while_awaited(async move {
+            let found = wait_scrolling(&agent, timeout, Some(direction), |screen| {
                 match screen.find_all(&steps).len() {
-                    0 if Instant::now() < deadline => {
-                        agent.run(&["scroll", direction.name()]).await?;
-                    }
-                    1 => return Ok(()),
-                    found => {
-                        return Err(format!(
-                            "{found} elements match. On the screen:\n{}",
-                            screen.describe()
-                        ));
-                    }
+                    0 => Err("0 elements match".to_owned()),
+                    1 => Ok(Ok(())),
+                    found => Ok(Err(format!(
+                        "{found} elements match. On the screen:\n{}",
+                        screen.describe()
+                    ))),
                 }
-            }
+            });
+            found.await?
         })
         .await;
         locator.expect("scroll_until_visible", result);
@@ -494,9 +699,8 @@ impl<S> Mobile<S> {
     /// Panics when the app can't start.
     pub async fn restart(&self) -> &Self {
         let agent = self.agent().clone();
-        let bundle = self.opened.bundle.clone();
         let arguments = self.opened.launch_arguments.clone();
-        let result = driver::run(async move { agent.open(&bundle, &arguments).await }).await;
+        let result = driver::run_while_awaited(async move { agent.open(&arguments).await }).await;
         result.unwrap_or_else(|error| panic!("couldn't restart the app: {error}"));
         self
     }
@@ -510,7 +714,7 @@ impl<S> Mobile<S> {
     pub async fn agent_device(&self, command: &[&str]) -> Value {
         let agent = self.agent().clone();
         let owned: Vec<String> = command.iter().map(|&part| part.to_owned()).collect();
-        let result = driver::run(async move {
+        let result = driver::run_while_awaited(async move {
             let command: Vec<&str> = owned.iter().map(String::as_str).collect();
             agent.run(&command).await
         })
@@ -518,26 +722,16 @@ impl<S> Mobile<S> {
         result.unwrap_or_else(|error| fail("agent_device", &command.join(" "), &error))
     }
 
-    /// Stop the app and let the next test in, before releasing the test's server.
-    pub async fn close(self) {
-        let Self { opened, server } = self;
-        // Stopping the app waits for other programs. Away from the test's thread, so a server
-        // running on it can still answer the app.
-        let _ = driver::handle().spawn_blocking(move || drop(opened)).await;
-        drop(server);
-    }
-
     async fn until_shown(&self, action: &str, text: &str, shown: bool) -> &Self {
         let agent = self.agent().clone();
         let expected = TextPattern::from(text);
-        let result = driver::run(async move {
+        let result = driver::run_while_awaited(async move {
             wait(&agent, ASSERTION_TIMEOUT, |screen| {
-                if screen.shows(&expected) == shown {
-                    Ok(())
-                } else if shown {
-                    Err("the screen doesn't show it".to_owned())
-                } else {
-                    Err("the screen still shows it".to_owned())
+                match (screen.shows(&expected), shown) {
+                    (true, true) => Ok(()),
+                    (false, false) => screen.whole(),
+                    (false, true) => Err("the screen doesn't show it".to_owned()),
+                    (true, false) => Err("the screen still shows it".to_owned()),
                 }
             })
             .await
@@ -578,50 +772,332 @@ impl Direction {
 async fn wait<T>(
     agent: &Agent,
     timeout: Duration,
+    check: impl FnMut(&Screen) -> Result<T, String>,
+) -> Result<T, String> {
+    wait_scrolling(agent, timeout, None, check).await
+}
+
+/// Like [`wait`], scrolling after each reading that `check` doesn't accept.
+async fn wait_scrolling<T>(
+    agent: &Agent,
+    timeout: Duration,
+    scroll: Option<Direction>,
     mut check: impl FnMut(&Screen) -> Result<T, String>,
 ) -> Result<T, String> {
     // Reading the screen for the first time can take longer than the whole wait.
-    let mut screen = agent.screen().await?;
+    let mut read = agent.screen().await;
     let deadline = Instant::now() + timeout;
+    let mut shown = String::new();
     loop {
-        match check(&screen) {
-            Ok(found) => return Ok(found),
-            Err(reason) if Instant::now() >= deadline => {
-                return Err(format!(
-                    "{reason} after {timeout:?}. On the screen:\n{}",
-                    screen.describe()
-                ));
+        let (reason, scroll) = match read {
+            Ok(screen) => match check(&screen) {
+                Ok(found) => return Ok(found),
+                Err(reason) => {
+                    shown = format!(". On the screen:\n{}", screen.describe());
+                    (reason, scroll)
+                }
+            },
+            Err(failure) if failure.retriable => (failure.message, None),
+            Err(failure) => return Err(failure.message),
+        };
+        let next = async {
+            match scroll {
+                Some(direction) => {
+                    agent.run(&["scroll", direction.name()]).await?;
+                }
+                None => tokio::time::sleep(POLL_INTERVAL).await,
             }
-            Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
-        }
-        screen = agent.screen().await?;
-    }
-}
-
-/// Wait for this machine's other tests to be done with `name`, until the file drops.
-async fn turn(name: &str) -> Result<File, String> {
-    let name = format!("laravel-browser-mobile-{name}.lock");
-    let file = machine::open_shared(&name)
-        .map_err(|error| format!("couldn't open {name} in the temporary directory: {error}"))?;
-    let deadline = Instant::now() + TURN_TIMEOUT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                tokio::time::sleep(TURN_INTERVAL).await;
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "another test still had the phone after {TURN_TIMEOUT:?}; a test must close the app before it opens it again"
-                ));
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(format!("couldn't lock {name}: {error}"));
-            }
-        }
+            agent.screen().await
+        };
+        read = match timeout_at(deadline, next).await {
+            Ok(next) => next,
+            Err(_) => return Err(format!("{reason} after {timeout:?}{shown}")),
+        };
     }
 }
 
 fn fail(action: &str, target: &str, error: &str) -> ! {
     panic!("{action}({target:?}) failed in the app: {error}");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::script::Script;
+    use super::*;
+
+    const SHORT: Duration = Duration::from_secs(1);
+    /// A driver that closes, and that reads a screen of the app without anything in it.
+    const DRIVER: &str = r#"case "$1" in
+    snapshot) echo '{"success": true, "data": {"nodes": [{"bundleId": "com.shop", "kind": "other"}]}}' ;;
+    *) echo '{"success": true, "data": {}}' ;;
+esac"#;
+    const FAILS: &str = r#"echo "{\"success\": false, \"error\": {\"message\": \"$1 broke\"}}""#;
+
+    async fn opened(driver: &Script, adb: &Script, name: &str) -> Opened {
+        opened_on("http://127.0.0.1:9".into(), driver, adb, name).await
+    }
+
+    async fn opened_on(url: String, driver: &Script, adb: &Script, name: &str) -> Opened {
+        let turn = |of: &str| format!("test-{}-{name}-{of}", std::process::id());
+        let agent = Agent {
+            executable: driver.path(),
+            phone: Phone::Emulator(Emulator::new(adb.path(), "emulator-1".into(), 9898)),
+            bundle: "com.shop".into(),
+            turns: Arc::new(Turns {
+                noted: Turn::take(&turn("noted"), name).await.unwrap(),
+                _other: Turn::take(&turn("other"), name).await.unwrap(),
+            }),
+        };
+        // This process keeps them open.
+        turn::remove(&turn("noted"));
+        turn::remove(&turn("other"));
+        let api = ApiPort::serve(0, Backend { url, case: None })
+            .await
+            .unwrap();
+        let mut opened = Opened::new(agent, Vec::new(), api);
+        opened.in_test = true;
+        opened
+    }
+
+    fn dropped(opened: Opened) -> Result<(), String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(opened)))
+            .map_err(|panic| *panic.downcast::<String>().unwrap())
+    }
+
+    fn stops(adb: &Script) -> usize {
+        let calls = adb.calls();
+        let stops = calls.iter().filter(|call| call.contains("force-stop"));
+        stops.count()
+    }
+
+    #[tokio::test]
+    async fn an_action_nobody_waits_for_ends() {
+        let (driver, adb) = (Script::new(DRIVER), Script::new(""));
+        let mobile = Mobile {
+            opened: opened(&driver, &adb, "cancelled").await,
+            server: (),
+        };
+        let click = mobile.click("#save");
+        assert!(tokio::time::timeout(SHORT, click).await.is_err());
+        tokio::time::sleep(SHORT).await;
+        let calls = driver.calls();
+        assert!(calls[0].starts_with("snapshot"));
+        assert_eq!(Arc::strong_count(&mobile.agent().turns), 1);
+        tokio::time::sleep(SHORT).await;
+        assert_eq!(driver.calls(), calls);
+        mobile.close().await;
+        assert_eq!(stops(&adb), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_tells_its_own_error_first() {
+        let (driver, adb) = (Script::new(FAILS), Script::new(""));
+        let mut opened = opened(&driver, &adb, "start").await;
+        let error = opened.launch().await.unwrap_err();
+        assert!(error.contains("open broke"), "{error}");
+        let note = opened.agent.turns.noted.note().unwrap().unwrap();
+        assert!(note.starts_with("com.shop 9898 tcp:"), "{note}");
+        assert!(opened.stop().await.unwrap_err().contains("close broke"));
+        // The app was stopped, but the driver may still be launching it.
+        assert_eq!(opened.agent.turns.noted.note(), Ok(Some(note)));
+        assert_eq!(dropped(opened), Ok(()), "it was tried to its end");
+        assert_eq!(stops(&adb), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_by_itself_closes_well() {
+        let driver = Script::new(
+            r#"echo '{"success": false, "error": {"code": "SESSION_NOT_FOUND", "message": "It was idle."}}'"#,
+        );
+        let adb = Script::new("");
+        let mut opened = opened(&driver, &adb, "idle").await;
+        opened.agent.turns.noted.write("com.shop").unwrap();
+        opened.stop().await.unwrap();
+        assert_eq!(opened.agent.turns.noted.note(), Ok(None));
+        assert_eq!(stops(&adb), 1);
+    }
+
+    #[tokio::test]
+    async fn what_a_killed_test_left_is_stopped_after_its_session() {
+        let adb = Script::new("");
+        for (driver, ends) in [(Script::new(FAILS), false), (Script::new(DRIVER), true)] {
+            let mut next = opened(&driver, &adb, "left").await;
+            next.stopped = true;
+            let (agent, turn) = (&next.agent, &next.agent.turns.noted);
+            turn.write("com.left").unwrap();
+            let left = stop_left_on_android(&agent.executable, &agent.phone, turn).await;
+            assert_eq!(left.is_ok(), ends);
+            assert_eq!(turn.note().unwrap().is_none(), ends);
+            assert_eq!(stops(&adb), usize::from(ends));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_app_that_cant_be_stopped_fails_the_test() {
+        let (driver, adb) = (Script::new(FAILS), Script::new("echo gone >&2; exit 1"));
+        let opened = opened(&driver, &adb, "drop").await;
+        opened.agent.turns.noted.write("com.shop").unwrap();
+        let turns = Arc::clone(&opened.agent.turns);
+        let error = dropped(opened).unwrap_err();
+        assert!(
+            error.contains("close broke") && error.contains("gone"),
+            "{error}"
+        );
+        // The next test will stop it.
+        assert_eq!(turns.noted.note().unwrap().as_deref(), Some("com.shop"));
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_never_ends_fails_and_one_cut_halfway_is_done_again() {
+        let (driver, adb) = (Script::new("exec sleep 60"), Script::new(""));
+        let mut stuck = opened(&driver, &adb, "stuck").await;
+        stuck.stop_timeout = SHORT;
+        assert!(stuck.stop().await.unwrap_err().contains("didn't end"));
+        assert_eq!(stops(&adb), 1);
+
+        let mut cut = opened(&driver, &adb, "cut").await;
+        cut.stop_timeout = SHORT;
+        let halfway = tokio::time::timeout(SHORT / 5, cut.stop()).await;
+        assert!(halfway.is_err());
+        assert_eq!(stops(&adb), 1);
+        assert!(dropped(cut).unwrap_err().contains("didn't end"));
+        assert_eq!(stops(&adb), 2);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "comes from another phone")]
+    async fn scrolling_one_phone_for_an_element_of_another_is_told() {
+        let (driver, adb) = (Script::new(DRIVER), Script::new(""));
+        let one = Mobile {
+            opened: opened(&driver, &adb, "one").await,
+            server: (),
+        };
+        let other = Mobile {
+            opened: opened(&driver, &adb, "other").await,
+            server: (),
+        };
+        let locator = other.get_by_text("Save");
+        one.scroll_until_visible(&locator, Direction::Down).await;
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_takes_too_long_ends_with_the_wait() {
+        let driver = Script::new(&format!(
+            "[ -f \"$0.read\" ] && exec sleep 60\n[ \"$1\" = snapshot ] && : > \"$0.read\"\n{DRIVER}"
+        ));
+        let adb = Script::new("");
+        let mut opened = opened(&driver, &adb, "slow").await;
+        opened.stop_timeout = SHORT;
+        let started = Instant::now();
+        let agent = opened.agent.clone();
+        let error = wait(&agent, SHORT, |_| Err::<(), _>("no".to_owned())).await;
+        assert!(error.unwrap_err().starts_with("no after 1s"));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        opened.stop().await.unwrap_err();
+    }
+
+    /// A driver whose first reading fails with `error`, and the next ones work.
+    fn fails_once(error: &str) -> Script {
+        Script::new(&format!(
+            "if [ \"$1\" = snapshot ] && [ ! -f \"$0.read\" ]; then\n: > \"$0.read\"\necho '{{\"success\": false, \"error\": {error}}}'\nexit\nfi\n{DRIVER}"
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_reading_is_tried_again_when_the_driver_says_so() {
+        let adb = Script::new("");
+        let read = async |driver: Script| {
+            let mut opened = opened(&driver, &adb, "again").await;
+            let read = wait(&opened.agent, SHORT, |_| Ok(())).await;
+            opened.stop().await.unwrap();
+            read
+        };
+        let passing = r#"{"message": "The app is busy.", "retriable": true}"#;
+        assert_eq!(read(fails_once(passing)).await, Ok(()));
+        let final_one = r#"{"message": "No such device."}"#;
+        let error = read(fails_once(final_one)).await.unwrap_err();
+        assert!(error.contains("No such device.") && !error.contains("after"));
+
+        let always = format!(
+            r#"[ "$1" = snapshot ] || {{ echo '{{"success": true}}'; exit; }}
+echo '{{"success": false, "error": {passing}}}'"#
+        );
+        let error = read(Script::new(&always)).await.unwrap_err();
+        assert!(
+            error.contains("The app is busy.") && error.ends_with("after 1s"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_app_isnt_mistaken_for_what_android_shows_instead() {
+        // Another program shows the text the test looks for.
+        let driver = Script::new(
+            r#"case "$1" in
+    snapshot) echo '{"success": true, "data": {"nodes": [{"bundleId": "com.other", "kind": "text", "label": "Photos", "enabled": true, "rect": {"x": 0, "y": 0, "width": 9, "height": 9}}]}}' ;;
+    *) echo '{"success": true, "data": {}}' ;;
+esac"#,
+        );
+        let sees = async |adb: &Script| {
+            let mut opened = opened(&driver, adb, "closed").await;
+            let photos = "Photos".into();
+            let sees = wait(&opened.agent, SHORT, |screen| {
+                screen.shows(&photos).then_some(()).ok_or(String::new())
+            })
+            .await;
+            opened.stop().await.unwrap();
+            sees
+        };
+        let stopped = Script::new("");
+        assert!(sees(&stopped).await.unwrap_err().contains("isn't running"));
+        let behind_a_dialog = Script::new(r#"case "$*" in *pidof*) echo 123 ;; esac"#);
+        assert_eq!(sees(&behind_a_dialog).await, Ok(()));
+        let restarting = Script::new(
+            r#"case "$*" in *pidof*) [ -f "$0.asked" ] && echo 123; : > "$0.asked" ;; esac"#,
+        );
+        assert_eq!(sees(&restarting).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn closing_doesnt_wait_twice_for_a_request_that_never_ends() {
+        static ASKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        async fn forever() -> &'static str {
+            ASKED.notify_one();
+            std::future::pending().await
+        }
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(crate::BrowserServiceProvider);
+            })
+            .with_routing(|routing, _| {
+                routing.api(|route: &mut laravel::routing::Router| {
+                    route.get("/forever", forever);
+                });
+            })
+            .create();
+        assert!(*app.config().server.shutdown_timeout > SHORT * 5);
+
+        let (driver, adb) = (Script::new(DRIVER), Script::new(""));
+        let server = TestServer::start(&app).await;
+        let mut opened = opened_on(server.url(), &driver, &adb, "forever").await;
+        opened.api.close_timeout = SHORT;
+        let url = format!("http://127.0.0.1:{}/api/forever", opened.api.port);
+        let request = tokio::spawn(crate::loopback::client(None).get(url).send());
+        ASKED.notified().await;
+
+        let started = Instant::now();
+        let closing = Mobile { opened, server }.close();
+        let closed = tokio::task::LocalSet::new()
+            .run_until(async { tokio::task::spawn_local(closing).await })
+            .await;
+        let error = *closed
+            .unwrap_err()
+            .into_panic()
+            .downcast::<String>()
+            .unwrap();
+        assert!(error.contains("still running"), "{error}");
+        assert!(started.elapsed() < SHORT * 4);
+        request.abort();
+    }
 }

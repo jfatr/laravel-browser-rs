@@ -212,7 +212,7 @@ async fn an_invoice_is_uploaded(app: Application) -> laravel::Result<()> {
 
 It needs [agent-device](https://agent-device.dev) (Node), tested with 0.21. iOS also needs a
 Mac with Xcode, and Android the SDK, with `ANDROID_HOME` set. Name the simulator or the emulator
-the tests use; it starts by itself:
+the tests use, or give the UDID of a simulator that shares its name; it starts by itself:
 
 ```shell
 npm install -g agent-device
@@ -230,6 +230,10 @@ avdmanager create avd -n shop-tests -k "system-images;android-35;google_apis;arm
 - A simulator or emulator runs one test at a time, also across processes. All the simulators
   share the port of the API, so iOS tests run one after another. Each emulator has ports of its
   own: with a `MobileApp` for each, their tests run at the same time.
+- The app stops when `mobile` is dropped, and the test fails when it can't be stopped. End with
+  `mobile.close().await` to also wait for the requests the app had sent, so the errors they
+  report fail the test. One without an answer after ten seconds, such as a long poll, fails it
+  too. A server of your own, opened with `connect`, can still be working after it answers.
 - `click`, `fill` and `text` take a `testID` (`#invoice-name`) or a text (`text=Paid`). For
   more, `get_by_test_id`, `get_by_text`, `get_by_role` and the others give a locator, which
   can look inside, filter, count and assert: `mobile.get_by_test_id("row").with_text("INV-1")`.

@@ -9,7 +9,17 @@ pub(super) struct Screen {
     elements: Vec<Element>,
     /// The number that ties an element's reference to this reading of the screen.
     generation: Option<u64>,
+    /// Why this isn't the app's whole screen, if it isn't.
+    lacking: Option<String>,
+    /// Whether something here is of the app. On iOS the driver fails when the app is stopped.
+    pub(super) has_app: bool,
 }
+
+/// The package of Android's own bars.
+const ANDROID_SYSTEM: &str = "com.android.systemui";
+/// What agent-device 0.21 warns of when a sheet of iOS, such as Safari's or Apple Pay's, is what
+/// it read.
+const SYSTEM_SHEET: &str = "presented over the app";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Element {
@@ -90,8 +100,9 @@ impl By {
 }
 
 impl Screen {
-    /// Reads the `data` of an `agent-device snapshot --json`.
-    pub(super) fn read(data: &Value) -> Result<Self, String> {
+    /// Reads the `data` of an `agent-device snapshot --json`, of an app with this `package` on
+    /// Android.
+    pub(super) fn read(data: &Value, package: Option<&str>) -> Result<Self, String> {
         let nodes = data["nodes"]
             .as_array()
             .ok_or("agent-device answered without the screen's elements")?;
@@ -112,7 +123,19 @@ impl Screen {
         Ok(Self {
             elements,
             generation: data["refsGeneration"].as_u64(),
+            lacking: lacking(data, nodes, package),
+            has_app: package
+                .is_none_or(|package| nodes.iter().any(|node| node["bundleId"] == package)),
         })
+    }
+
+    /// Whether this is the app's whole screen, so that what isn't here isn't there. Without it,
+    /// an app that closed or is behind something else would seem to have lost its content.
+    pub(super) fn whole(&self) -> Result<(), String> {
+        match &self.lacking {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
     }
 
     /// The elements `steps` lead to, in the order of the screen.
@@ -274,6 +297,45 @@ impl Screen {
     }
 }
 
+/// Why these nodes aren't the app's whole screen, if they aren't.
+fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<String> {
+    let quality = &data["snapshotQuality"];
+    let cut = data["truncated"] == true || quality["state"] == "sparse";
+    if nodes.is_empty() || cut {
+        let what = if nodes.is_empty() {
+            "agent-device read an empty screen"
+        } else {
+            "agent-device couldn't read the whole screen"
+        };
+        let why = quality["reason"].as_str();
+        let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+        return Some(format!(
+            "{what}{why}; if it always does here, check it on a screen with fewer elements, or assert what this one should show instead"
+        ));
+    }
+    // Android tells the program each element is of.
+    if let Some(package) = package {
+        let mut programs = nodes.iter().filter_map(|node| node["bundleId"].as_str());
+        if programs.clone().any(|program| program == package) {
+            return None;
+        }
+        let front = programs.find(|program| *program != ANDROID_SYSTEM);
+        return Some(format!(
+            "the app isn't in front: {} is",
+            front.unwrap_or("something else")
+        ));
+    }
+    // On iOS a stopped app is an error of agent-device's, and what covers the app is read alone.
+    let alert = nodes
+        .iter()
+        .any(|node| node["parentIndex"].is_null() && node["kind"] == "alert");
+    let sheet = data["warnings"].as_array().is_some_and(|warnings| {
+        let mut warnings = warnings.iter().filter_map(Value::as_str);
+        warnings.any(|warning| warning.contains(SYSTEM_SHEET))
+    });
+    (alert || sheet).then(|| "the app is behind a window of the system".to_owned())
+}
+
 impl Element {
     fn read(node: &Value, position: usize, parent: Option<usize>, whole: Option<Frame>) -> Self {
         let text = |name: &str| node[name].as_str().unwrap_or_default().to_owned();
@@ -300,7 +362,7 @@ impl Element {
             .as_bool()
             .unwrap_or_else(|| whole.is_none_or(|whole| frame.overlaps(whole)));
         // The keyboard's keys and Android's status bar aren't of the app.
-        let of_the_app = kind != "key" && node["bundleId"] != "com.android.systemui";
+        let of_the_app = kind != "key" && node["bundleId"] != ANDROID_SYSTEM;
         Self {
             position,
             parent,
@@ -418,7 +480,7 @@ mod tests {
             "rect": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 800.0},
         })];
         all.extend_from_slice(nodes);
-        Screen::read(&json!({"nodes": all, "refsGeneration": 7})).unwrap()
+        Screen::read(&json!({"nodes": all, "refsGeneration": 7}), None).unwrap()
     }
 
     fn found(screen: &Screen, by: By) -> Result<String, String> {
@@ -544,7 +606,7 @@ mod tests {
         let below = android(node(3, None, "text", "", "Below", 900.0), "Below", false);
         let list = android(node(4, None, "scroll-area", "", "", 90.0), "", true);
         let nodes = [clock, empty, filled, below, list];
-        let screen = Screen::read(&json!({"nodes": nodes})).unwrap();
+        let screen = Screen::read(&json!({"nodes": nodes}), Some("com.shop")).unwrap();
 
         assert!(!screen.shows(&"9:41".into()) && !screen.shows(&"Below".into()));
         let read = |by: By| {
@@ -568,5 +630,49 @@ mod tests {
         let name = [Step::Find(By::Role("textbox".into()))];
         assert_eq!(field("Your name").find(&name).unwrap().text(), "");
         assert_eq!(field("Ana").find(&name).unwrap().text(), "Ana");
+    }
+
+    #[test]
+    fn only_the_apps_whole_screen_proves_that_something_isnt_there() {
+        let whole = |data: Value, package: Option<&str>| {
+            Screen::read(&data, package).is_ok_and(|screen| screen.whole().is_ok())
+        };
+        let root = |kind: &str| json!([node(0, None, kind, "", "", 0.0)]);
+        // The root of an app made with SwiftUI is of kind `other` in a fast reading.
+        for kind in ["application", "other"] {
+            assert!(whole(
+                json!({"nodes": root(kind), "warnings": ["slow"]}),
+                None
+            ));
+        }
+        let sheet = "This snapshot shows Safari presented over the app, not app content.";
+        for data in [
+            json!({"nodes": []}),
+            json!({"nodes": root("alert")}),
+            json!({"nodes": root("other"), "truncated": true}),
+            json!({"nodes": root("other"), "snapshotQuality": {"state": "sparse"}}),
+            json!({"nodes": root("other"), "warnings": [sheet]}),
+        ] {
+            assert!(!whole(data.clone(), None), "{data}");
+        }
+
+        let android = |programs: &[&str]| {
+            let nodes = programs.iter().map(|program| {
+                let mut node = node(0, None, "text", "", "", 0.0);
+                node["bundleId"] = (*program).into();
+                node
+            });
+            json!({"nodes": nodes.collect::<Vec<_>>()})
+        };
+        let shop = Some("com.shop");
+        assert!(whole(android(&[ANDROID_SYSTEM, "com.shop"]), shop));
+        assert!(!whole(android(&[ANDROID_SYSTEM]), shop));
+        let cut = json!({"nodes": root("other"), "truncated": true,
+            "snapshotQuality": {"reason": "too deep"}});
+        let cut = Screen::read(&cut, None).unwrap().whole().unwrap_err();
+        assert!(cut.contains("(too deep)") && cut.contains("fewer elements"));
+        let launcher = Screen::read(&android(&[ANDROID_SYSTEM, "com.launcher"]), shop).unwrap();
+        assert!(launcher.whole().unwrap_err().contains("com.launcher"));
+        assert!(!launcher.has_app);
     }
 }

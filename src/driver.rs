@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use playwright_rs::protocol::{Browser, Playwright};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::OnceCell;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::Error;
 
@@ -31,7 +32,23 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match handle().spawn(future).await {
+    finished(handle().spawn(future).await)
+}
+
+/// Like [`run`], but `future` ends when nobody waits for it any more.
+pub(crate) async fn run_while_awaited<F>(future: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Dropping the set ends its task.
+    let mut tasks = JoinSet::new();
+    tasks.spawn_on(future, handle());
+    finished(tasks.join_next().await.expect("the set has a task"))
+}
+
+fn finished<T>(joined: Result<T, JoinError>) -> T {
+    match joined {
         Ok(output) => output,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => panic!("the browser runtime stopped: {error}"),

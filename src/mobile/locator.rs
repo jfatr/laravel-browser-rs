@@ -98,7 +98,9 @@ impl<'a> MobileLocator<'a> {
         self.then(Step::Nth(position))
     }
 
-    /// Wait up to `timeout` instead of ten seconds for an action and five for an assertion.
+    /// Wait up to `timeout` instead of ten seconds for an action and five for an assertion. The
+    /// first reading of the screen isn't counted, as it can take longer than the rest. An action
+    /// needs a second one, to know that the element is still.
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -140,7 +142,7 @@ impl<'a> MobileLocator<'a> {
         self.click().await;
         let agent = self.agent.clone();
         let typed = text.to_owned();
-        let result = driver::run(async move { agent.type_text(&typed).await }).await;
+        let result = driver::run_while_awaited(async move { agent.type_text(&typed).await }).await;
         self.expect("type_text", result);
         self
     }
@@ -163,25 +165,35 @@ impl<'a> MobileLocator<'a> {
         self.read("frame", |element| element.frame).await
     }
 
-    /// Whether the screen shows it now, without waiting.
+    /// Whether the screen shows it now. It waits only while the app isn't in front or its screen
+    /// can't be read whole.
     ///
     /// # Panics
     ///
-    /// Panics when the screen can't be read.
+    /// Panics when the app's screen can't be read in time.
     pub async fn is_visible(&self) -> bool {
-        self.count().await > 0
+        self.wait_for("is_visible", ASSERTION_TIMEOUT, |screen, steps| {
+            let visible = !screen.find_all(steps).is_empty();
+            if !visible {
+                screen.whole()?;
+            }
+            Ok(visible)
+        })
+        .await
     }
 
-    /// How many there are now on the screen, without waiting.
+    /// How many there are now on the screen. It waits only while the app isn't in front or its
+    /// screen can't be read whole.
     ///
     /// # Panics
     ///
-    /// Panics when the screen can't be read.
+    /// Panics when the app's screen can't be read in time.
     pub async fn count(&self) -> usize {
-        let (agent, steps) = (self.agent.clone(), self.steps.clone());
-        let result =
-            driver::run(async move { Ok(agent.screen().await?.find_all(&steps).len()) }).await;
-        self.expect("count", result)
+        self.wait_for("count", ASSERTION_TIMEOUT, |screen, steps| {
+            screen.whole()?;
+            Ok(screen.find_all(steps).len())
+        })
+        .await
     }
 
     /// Wait until the screen shows it.
@@ -287,7 +299,8 @@ impl<'a> MobileLocator<'a> {
         self.assert("assert_dont_see", move |screen, element| {
             check(!screen.shows_in(element, &text), || {
                 format!("it still shows {text}")
-            })
+            })?;
+            screen.whole()
         })
         .await
     }
@@ -296,7 +309,7 @@ impl<'a> MobileLocator<'a> {
         let (agent, steps) = (self.agent.clone(), self.steps.clone());
         let timeout = self.timeout.unwrap_or(ACTION_TIMEOUT);
         let value = value.map(str::to_owned);
-        let result = driver::run(async move {
+        let result = driver::run_while_awaited(async move {
             let mut before: Option<Element> = None;
             let reference = wait(&agent, timeout, |screen| {
                 let element = screen.find(&steps)?;
@@ -348,6 +361,7 @@ impl<'a> MobileLocator<'a> {
 
     async fn until_count(&self, assertion: &str, count: usize) -> &Self {
         self.wait_for(assertion, ASSERTION_TIMEOUT, move |screen, steps| {
+            screen.whole()?;
             let found = screen.find_all(steps).len();
             check(found == count, || format!("{found} elements match"))
         })
@@ -363,12 +377,15 @@ impl<'a> MobileLocator<'a> {
     ) -> T {
         let (agent, steps) = (self.agent.clone(), self.steps.clone());
         let timeout = self.timeout.unwrap_or(timeout);
-        let result =
-            driver::run(
-                async move { wait(&agent, timeout, move |screen| check(screen, &steps)).await },
-            )
-            .await;
+        let result = driver::run_while_awaited(async move {
+            wait(&agent, timeout, move |screen| check(screen, &steps)).await
+        })
+        .await;
         self.expect(action, result)
+    }
+
+    pub(super) fn is_on(&self, agent: &Agent) -> bool {
+        std::ptr::eq(self.agent, agent)
     }
 
     pub(super) fn steps(&self) -> &[Step] {

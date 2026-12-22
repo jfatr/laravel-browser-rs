@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 
 use crate::{Error, driver, lane, loopback, machine};
 
@@ -264,6 +265,10 @@ async fn forward(
         headers.insert(header::HOST, value);
     }
 
+    let body = match read_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused.into_response(),
+    };
     let url = format!("http://127.0.0.1:{port}{path}");
     relay(client, parts.method, &url, headers, body)
         .await
@@ -276,6 +281,16 @@ async fn forward(
         })
 }
 
+/// The whole body of a request, or the answer when it can't be read.
+pub(crate) async fn read_body(body: Body) -> Result<Bytes, (StatusCode, &'static str)> {
+    axum::body::to_bytes(body, usize::MAX).await.map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "laravel-browser: the request body couldn't be read",
+        )
+    })
+}
+
 /// Send a request on to `url` and stream back its response. Without `Host` in `headers`, the
 /// request carries the one of `url`.
 pub(crate) async fn relay(
@@ -283,15 +298,8 @@ pub(crate) async fn relay(
     method: Method,
     url: &str,
     mut headers: HeaderMap,
-    body: Body,
+    body: Bytes,
 ) -> Result<Response, reqwest::Error> {
-    let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            "laravel-browser: the request body couldn't be read",
-        )
-            .into_response());
-    };
     strip_hop_by_hop(&mut headers);
     headers.remove(header::CONTENT_LENGTH);
 
