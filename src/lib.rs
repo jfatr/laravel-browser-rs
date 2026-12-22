@@ -12,6 +12,7 @@ mod coverage;
 mod driver;
 mod error;
 mod frontend;
+mod idle;
 mod lane;
 mod loopback;
 mod machine;

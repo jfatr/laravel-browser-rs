@@ -51,6 +51,9 @@ async fn users_sign_up_through_the_frontend(app: Application) -> laravel::Result
   configuration. A server this crate didn't start on that port fails the test, unless the
   frontend has no `command`. While the command starts, the first server answering on the port is
   taken for it, so keep the port free.
+- On Unix the frontend stops by itself five minutes after the last test process that used it
+  ends, or 30 seconds after when the `CI` variable is set. Change it with
+  `.idle_timeout(Duration::from_secs(600))`. Elsewhere it runs until you stop it.
 - The browser is Chromium through [playwright-rs](https://github.com/padamson/playwright-rust),
   launched once per process. Actions and assertions wait as Playwright's do.
 
