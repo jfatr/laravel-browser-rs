@@ -11,6 +11,8 @@ use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 use laravel::http::{Middleware, Next, Request, Response};
 
+use crate::fake_disk;
+
 /// The application served on a real port during a test, for the browser and the frontend.
 ///
 /// The application must register [`BrowserServiceProvider`], which hands the server what the
@@ -185,6 +187,7 @@ pub struct BrowserServiceProvider;
 
 impl ServiceProvider for BrowserServiceProvider {
     fn register(&self, app: &mut Registrar) {
+        app.middleware().prepend(fake_disk::ServeFakeDisks);
         app.middleware().prepend(MarkServedRequests);
         app.errors().report_all(|error| {
             if let Some(reports) = serving_reports() {
@@ -247,7 +250,7 @@ impl Middleware for MarkServedRequests {
 }
 
 /// The reports of the server the current request came through, if it came through one.
-fn serving_reports() -> Option<Reports> {
+pub(crate) fn serving_reports() -> Option<Reports> {
     let server = match SERVED_BY.try_with(|server| *server) {
         Ok(server) => server,
         Err(_) => {

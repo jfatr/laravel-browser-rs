@@ -5,17 +5,21 @@
 //! frontend on `<subdomain>-w<port>.localhost`, and the frontend reaches the backend through one
 //! bridge, which sends each request to the lane it came from. One frontend serves every test,
 //! including tests that run at the same time.
+//!
+//! A [`MobileApp`] in the iOS simulator is driven against the same applications.
 
 mod bridge;
 mod browse;
 mod coverage;
 mod driver;
 mod error;
+mod fake_disk;
 mod frontend;
 mod idle;
 mod lane;
 mod loopback;
 mod machine;
+mod mobile;
 mod page;
 mod server;
 mod shared;
@@ -25,6 +29,7 @@ pub use self::browse::{Browse, BrowsesFrontend};
 pub use self::error::Error;
 pub use self::frontend::Frontend;
 pub use self::lane::HEADER as LANE_HEADER;
+pub use self::mobile::{Mobile, MobileApp, OpensMobileApp};
 pub use self::page::Page;
 pub use self::server::{BrowserServiceProvider, MarkServedRequests, TestServer};
 pub use playwright_rs;
