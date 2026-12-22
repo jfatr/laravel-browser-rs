@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// The header a frontend may forward to name the lane explicitly, as the port of the test's server.
 pub const HEADER: &str = "x-laravel-lane";
 
@@ -34,6 +36,22 @@ pub(crate) fn host_in(value: &str) -> Option<String> {
     (!port.is_empty() && port.chars().all(|character| character.is_ascii_digit())).then_some(host)
 }
 
+/// The URL without the lane its host names, the same for every test: `http://app.localhost:3101/x`
+/// for `http://app-w52811.localhost:3101/x`. Any other URL comes back as it is.
+pub(crate) fn without_lane(url: &str) -> Cow<'_, str> {
+    let lane = || {
+        let start = url.find("://")? + 3;
+        let host = url[start..].split(['/', '?', '#', ':']).next()?;
+        let (subdomain, port) = host.strip_suffix(".localhost")?.rsplit_once("-w")?;
+        port.parse::<u16>().ok()?;
+        Some((start + subdomain.len(), "-w".len() + port.len()))
+    };
+    match lane() {
+        Some((at, length)) => Cow::Owned(format!("{}{}", &url[..at], &url[at + length..])),
+        None => Cow::Borrowed(url),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,6 +65,22 @@ mod tests {
             Some(52811)
         );
         assert_eq!(port_in("http://my-app-w7.localhost/"), Some(7));
+    }
+
+    #[test]
+    fn only_the_lane_of_a_frontend_url_is_left_out() {
+        assert_eq!(
+            without_lane("http://my-app-w52811.localhost:3101/a-w1.js?x=1"),
+            "http://my-app.localhost:3101/a-w1.js?x=1"
+        );
+        for url in [
+            "http://127.0.0.1:3101/app-w1.localhost/a.js",
+            "http://app-w1.example.com/a.js",
+            "http://app-w99999.localhost/a.js",
+            "webpack-internal:///./app-w1.localhost/a.js",
+        ] {
+            assert_eq!(without_lane(url), url);
+        }
     }
 
     #[test]

@@ -176,6 +176,25 @@ for the case's requests to finish before it resets the case. Plain
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
 Chromium installed to check header separation and both example backends.
 
+## JavaScript coverage for test impact analysis
+
+When `LARAVEL_TIA_JS_COVERAGE_DIR` is set, as `laravel-testing-rs` does while it
+records a test impact map, every page saves the JavaScript it ran when its
+browser closes. Each page has 60 seconds to do it. A page that fails or takes
+longer leaves an `incomplete-*.json` file with the reason.
+
+Most of that time goes to decoding what Chromium returns, in dependencies that
+Cargo compiles without optimizations by default. Optimize them in your
+application's `Cargo.toml`:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 1
+```
+
+The first build takes longer. On the bundled Next.js fixture, closing the
+browser went from 55 ms to 26 ms (medians on one Mac).
+
 ## Share Chromium across integration binaries
 
 One binary already launches Chromium lazily on its first browser test.
