@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::{File, TryLockError};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -17,8 +17,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+/// More than a frontend has to end once it is asked to.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const LOG_TAIL_BYTES: u64 = 4_000;
-const INHERITED_VARIABLES: [&str; 6] = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG"];
 
 /// A frontend app that browser tests drive, such as a Next.js app beside the Laravel for Rust
 /// backend. Define it once, in a `static`, and pass it to
@@ -61,7 +62,7 @@ pub struct Frontend {
     pub(crate) log: Option<PathBuf>,
     idle_timeout: Duration,
     prebuilt_next: bool,
-    started: OnceCell<Option<Arc<idle::InUse>>>,
+    started: OnceCell<Running>,
 }
 
 impl Frontend {
@@ -153,8 +154,8 @@ impl Frontend {
 
     /// How long the frontend keeps running after the last test process that used it ends, for the
     /// next one to reuse it. Defaults to five minutes, or 30 seconds when the `CI` variable is
-    /// set. It applies to a frontend this process starts, not to one already running, and only
-    /// on Unix: elsewhere the frontend runs until you stop it.
+    /// set, and is 24 days at most. It applies to a frontend this process starts, not to one
+    /// already running, and only on Unix: elsewhere the frontend runs until you stop it.
     #[must_use]
     pub const fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
@@ -237,102 +238,163 @@ impl Frontend {
     pub(crate) async fn ensure(&'static self, base: PathBuf) -> Result<(), Error> {
         bridge::ensure(self.bridge_port, self.routing.clone()).await?;
         driver::run(async move {
-            self.started.get_or_try_init(|| self.start(&base)).await?;
+            self.started.get_or_try_init(|| self.serve(&base)).await?;
             Ok(())
         })
         .await
     }
 
     /// Starts the frontend or takes the one running, and keeps it from being stopped as idle.
-    async fn start(&self, base: &Path) -> Result<Option<Arc<idle::InUse>>, Error> {
-        // From before the first probe, so the frontend isn't stopped between answering and use.
-        let in_use = self
-            .executable
-            .is_some()
-            .then(|| Arc::new(idle::InUse::start(self.port)));
-        self.serve(base).await?;
-        Ok(in_use)
-    }
-
-    async fn serve(&self, base: &Path) -> Result<(), Error> {
+    async fn serve(&self, base: &Path) -> Result<Running, Error> {
         let probe = self.probe_url();
+        let log = self.log_path(base);
+        let unavailable = |reason| Self::unavailable(&probe, &log, reason);
         let directory = base.join(&self.directory);
-        let identity = self
-            .identity(&directory)
-            .map_err(|reason| Self::unavailable(&probe, &self.log_path(base), reason))?;
-        if answers(&probe).await {
-            return self.check_ours(&identity);
+        let identity = self.identity(&directory).map_err(unavailable)?;
+
+        // In use first, so it isn't stopped between answering and use.
+        if let idle::Lease::Held(in_use) = self.lease().await
+            && answers(&probe).await
+        {
+            self.check_ours(&identity)?;
+            return Ok(Running::new(Some(in_use)));
         }
 
-        let log = self.log_path(base);
+        // Nobody else starts one from here on, so what is recorded is about the one that answers.
+        let _lock = Lock::acquire(self.port, self.timeout)
+            .await
+            .map_err(unavailable)?;
+        if let Some(running) = self.reuse(&probe, &log, &identity).await? {
+            return Ok(running);
+        }
+
         let Some(executable) = &self.executable else {
-            return Err(Self::unavailable(
-                &probe,
-                &log,
+            return Err(unavailable(
                 "it isn't running and no command was set".to_owned(),
             ));
         };
-
-        let _lock = match Lock::acquire(self.port, self.timeout).await {
-            Ok(lock) => lock,
-            Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
-        };
-        if answers(&probe).await {
-            return self.check_ours(&identity);
-        }
-
-        let mut child = match self.spawn(executable, &directory, &log, &identity) {
-            Ok(child) => child,
-            Err(reason) => return Err(Self::unavailable(&probe, &log, reason)),
-        };
-
+        let mut started = self
+            .spawn(executable, &directory, &log, &identity)
+            .await
+            .map_err(unavailable)?;
         let deadline = Instant::now() + self.timeout;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                let _ = std::fs::remove_file(self.marker_path());
-                return Err(Self::unavailable(
-                    &probe,
-                    &log,
-                    format!("the command exited with {status}"),
-                ));
+            if let Some(reason) = started.ended() {
+                return Err(unavailable(format!(
+                    "{reason} (`{executable}` in {})",
+                    directory.display()
+                )));
             }
             if answers(&probe).await {
-                return Ok(());
+                return Ok(Running::new(started.in_use()));
             }
             tokio::time::sleep(PROBE_INTERVAL).await;
         }
-        Err(Self::unavailable(
-            &probe,
-            &log,
-            format!("it didn't answer within {:?}", self.timeout),
-        ))
+        Err(self.gave_up(&probe, &log, started.in_use()).await)
     }
 
-    fn spawn(
+    /// The frontend already running, once it answers; `None` when one has to be started.
+    async fn reuse(
+        &self,
+        probe: &str,
+        log: &Path,
+        identity: &str,
+    ) -> Result<Option<Running>, Error> {
+        let unavailable = |reason: &str| Self::unavailable(probe, log, reason.to_owned());
+        let deadline = Instant::now() + self.timeout;
+        'look: loop {
+            let in_use = match self.lease().await {
+                idle::Lease::Held(in_use) => Some(in_use),
+                idle::Lease::Unwatched => None,
+                idle::Lease::Silent if Instant::now() < deadline => continue,
+                idle::Lease::Silent => {
+                    return Err(unavailable(
+                        "the process that stops it when idle doesn't answer",
+                    ));
+                }
+                idle::Lease::Stopping(stopping) => {
+                    tokio::time::timeout(STOP_TIMEOUT, stopping.ended())
+                        .await
+                        .map_err(|_| unavailable("the last one is still stopping"))?;
+                    continue;
+                }
+            };
+            if answers(probe).await {
+                self.check_ours(identity)?;
+                return Ok(Some(Running::new(in_use)));
+            }
+            let Some(in_use) = in_use else {
+                return Ok(None);
+            };
+
+            // Whoever started it was cut short, or nobody could use it. With another
+            // configuration it isn't worth the wait.
+            if self.executable.is_some() && self.marker().identity != identity {
+                match in_use.stop().await {
+                    Some(stopping) => {
+                        let _ = tokio::time::timeout(STOP_TIMEOUT, stopping.ended()).await;
+                    }
+                    None => self.check_ours(identity)?,
+                }
+                continue;
+            }
+            while Instant::now() < deadline {
+                if in_use.ended().is_some() {
+                    continue 'look;
+                }
+                if answers(probe).await {
+                    self.check_ours(identity)?;
+                    return Ok(Some(Running::new(Some(in_use))));
+                }
+                tokio::time::sleep(PROBE_INTERVAL).await;
+            }
+            return Err(self.gave_up(probe, log, Some(in_use)).await);
+        }
+    }
+
+    /// The frontend never answered. Stop it, so the next run starts another.
+    async fn gave_up(&self, probe: &str, log: &Path, in_use: Option<idle::InUse>) -> Error {
+        if let Some(in_use) = in_use {
+            let _ = in_use.stop().await;
+        }
+        Self::unavailable(
+            probe,
+            log,
+            format!("it didn't answer within {:?}", self.timeout),
+        )
+    }
+
+    /// Tell the running frontend's watcher, if there is one, that this process uses it.
+    async fn lease(&self) -> idle::Lease {
+        let Marker { pid, watcher, .. } = self.marker();
+        let Some(watcher) = watcher else {
+            return idle::Lease::Unwatched;
+        };
+        match idle::lease(&watcher).await {
+            // Left by a frontend that ended, and the port is somebody else's now.
+            idle::Lease::Silent if !is_alive(&pid) => idle::Lease::Unwatched,
+            lease => lease,
+        }
+    }
+
+    async fn spawn(
         &self,
         executable: &str,
         directory: &Path,
         log: &Path,
         identity: &str,
-    ) -> Result<Child, String> {
+    ) -> Result<Started, String> {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("couldn't create {}: {error}", parent.display()))?;
         }
         let output = File::create(log)
             .map_err(|error| format!("couldn't create {}: {error}", log.display()))?;
-        let errors = output.try_clone().map_err(|error| error.to_string())?;
 
-        let mut command = Command::new(executable);
+        let mut command = machine::detached(executable);
         command
             .args(self.arguments.iter().map(|argument| self.fill(argument)))
             .current_dir(directory)
-            .env_clear()
-            .envs(
-                INHERITED_VARIABLES
-                    .iter()
-                    .filter_map(|name| Some((*name, std::env::var(name).ok()?))),
-            )
             .envs(
                 self.backend_url_env
                     .iter()
@@ -342,28 +404,49 @@ impl Frontend {
                 self.env
                     .iter()
                     .map(|(name, value)| (name.clone(), self.fill(value))),
-            )
+            );
+
+        if cfg!(unix) {
+            let marker = self.marker_path();
+            let (watcher, in_use) =
+                idle::start(self.idle_timeout, marker, identity.to_owned(), output)
+                    .await
+                    .map_err(|error| format!("couldn't start the process that runs it: {error}"))?;
+            return watcher
+                .launch(&command)
+                .map(|()| Started::Watched(in_use))
+                .map_err(|error| format!("couldn't ask for `{executable}`: {error}"));
+        }
+
+        let errors = output.try_clone().map_err(|error| error.to_string())?;
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(output)
-            .stderr(errors);
-        detach(&mut command);
-
-        let mut child = command.spawn().map_err(|error| {
-            format!(
-                "couldn't run `{executable}` in {}: {error}",
-                directory.display()
-            )
-        })?;
-        let marker = format!("{}\n{}", child.id(), identity);
-        write_private(&self.marker_path(), &marker)
-            .map_err(|error| format!("couldn't record the frontend's process: {error}"))?;
-        if let Err(error) = idle::watch(child.id(), self.port, self.idle_timeout) {
+            .stderr(errors)
+            .spawn()
+            .map_err(|error| {
+                format!(
+                    "couldn't run `{executable}` in {}: {error}",
+                    directory.display()
+                )
+            })?;
+        if let Err(error) =
+            std::fs::write(self.marker_path(), format!("{}\n{identity}", child.id()))
+        {
             let _ = child.kill();
-            return Err(format!(
-                "couldn't start the process that stops the frontend when idle: {error}"
-            ));
+            return Err(format!("couldn't record the frontend's process: {error}"));
         }
-        Ok(child)
+        Ok(Started::Unwatched(child))
+    }
+
+    fn marker(&self) -> Marker {
+        let recorded = std::fs::read_to_string(self.marker_path()).unwrap_or_default();
+        let mut lines = recorded.lines().map(str::to_owned);
+        Marker {
+            pid: lines.next().unwrap_or_default(),
+            identity: lines.next().unwrap_or_default(),
+            watcher: lines.next().and_then(|line| idle::Address::parse(&line)),
+        }
     }
 
     /// Accept a frontend already answering on the port only when this crate started it with this
@@ -372,12 +455,15 @@ impl Frontend {
         if self.executable.is_none() {
             return Ok(());
         }
-        let marker = self.marker_path();
-        let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
-        let (pid, identity) = recorded.split_once('\n').unwrap_or(("", ""));
-        let alive = is_alive(pid);
-        if !alive {
-            let _ = std::fs::remove_file(&marker);
+        let Marker {
+            pid,
+            identity,
+            watcher,
+        } = self.marker();
+        let alive = is_alive(&pid);
+        // A watcher removes its own when what the frontend started has ended too.
+        if !alive && watcher.is_none() {
+            let _ = std::fs::remove_file(self.marker_path());
         }
         if alive && identity == expected {
             return Ok(());
@@ -465,14 +551,58 @@ impl Frontend {
     }
 }
 
-#[cfg(unix)]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
+/// A frontend this process uses. It isn't stopped as idle while this exists.
+#[derive(Debug, Clone)]
+struct Running {
+    _in_use: Option<Arc<idle::InUse>>,
 }
 
-#[cfg(not(unix))]
-fn detach(_command: &mut Command) {}
+impl Running {
+    fn new(in_use: Option<idle::InUse>) -> Self {
+        Self {
+            _in_use: in_use.map(Arc::new),
+        }
+    }
+}
+
+/// A frontend this process has just started.
+enum Started {
+    Watched(idle::InUse),
+    /// Off Unix, where nothing stops it when idle.
+    Unwatched(Child),
+}
+
+impl Started {
+    /// Why it ended; `None` while it runs.
+    fn ended(&mut self) -> Option<String> {
+        match self {
+            Self::Watched(in_use) => in_use.ended(),
+            Self::Unwatched(child) => {
+                let status = child.try_wait().ok()??;
+                Some(format!("the command ended with {status}"))
+            }
+        }
+    }
+
+    fn in_use(self) -> Option<idle::InUse> {
+        match self {
+            Self::Watched(in_use) => Some(in_use),
+            Self::Unwatched(child) => {
+                machine::reap(child);
+                None
+            }
+        }
+    }
+}
+
+/// What is recorded about the frontend on a port.
+struct Marker {
+    /// Empty until its process has started.
+    pid: String,
+    identity: String,
+    /// Missing off Unix, and when an earlier release started the frontend.
+    watcher: Option<idle::Address>,
+}
 
 /// A 64-bit FNV-1a digest, stable across builds and processes.
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -482,24 +612,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(contents.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    std::fs::write(path, contents)
-}
-
-#[cfg(unix)]
-fn is_alive(pid: &str) -> bool {
+pub(crate) fn is_alive(pid: &str) -> bool {
     pid.parse::<u32>().is_ok()
         && Command::new("kill")
             .args(["-0", pid])
@@ -509,7 +622,7 @@ fn is_alive(pid: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_alive(pid: &str) -> bool {
+pub(crate) fn is_alive(pid: &str) -> bool {
     pid.parse::<u32>().is_ok()
         && Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
