@@ -194,5 +194,34 @@ listens only on loopback. Each test still uses a new browser context.
 For a custom runner, create one `SharedChromium::launch()?`, call
 `attach(&mut command)?` on each test command and retain the owner until all
 children have finished. Dropping the owner requests shutdown. Use a matching
-Playwright driver in the parent and test binaries. Keep normal lazy startup
-for HTTP-only runs.
+Playwright driver in the parent and test binaries.
+
+Test processes that run one after another use the same Chromium. When several
+are connected at the same time, `SharedChromium` starts another Chromium for
+each, up to one per four cores and four in total, and spreads the rest over
+those. One Chromium opens contexts and pages mostly on a single thread, so it
+can't keep up with several busy processes.
+
+| Processes at once, 8 tests each | One Chromium for all | `SharedChromium` | One Chromium per process |
+|---|---|---|---|
+| 2 | 30 tests/s | 40 tests/s | 36 tests/s |
+| 4 | 24 tests/s | 36 tests/s | 35 tests/s |
+| 8 | 22 tests/s | 23 tests/s | 26 tests/s |
+
+These are medians of six alternated runs on an 18-core Mac that was also
+running other work, so differences of a few tests per second mean nothing.
+
+Share when:
+
+- several browser binaries run one after another, as `cargo test` does. Each
+  further binary skips starting Chromium: its first test took about 0.1 s
+  instead of 0.3 s;
+- a runner starts several test processes at once and the machine has at least
+  eight cores.
+
+Keep the normal lazy startup when:
+
+- there is a single browser binary, or the run may be HTTP-only;
+- a runner starts several busy processes at once on fewer than eight cores,
+  where `SharedChromium` stays at one Chromium. If memory allows, let each
+  process launch its own, and measure both.

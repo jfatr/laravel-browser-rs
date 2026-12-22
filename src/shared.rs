@@ -5,23 +5,15 @@ use std::time::{Duration, Instant};
 
 pub(crate) const KEY: &str = "LARAVEL_BROWSER_SHARED_WS";
 
-// Use the exact Playwright package shipped with the Rust driver. Closing
-// stdin requests shutdown, including when the runner exits unexpectedly.
-const SERVER: &str = r#"
-const { chromium } = require(require('node:path').dirname(process.argv[1]));
-(async () => {
-    const done = new Promise(resolve => process.stdin.once('end', resolve));
-    process.stdin.resume();
-    const browser = await chromium.launchServer({ host: '127.0.0.1', port: 0, timeout: 20000 });
-    browser.once('close', () => process.stdin.destroy());
-    console.log(browser.wsEndpoint());
-    await done;
-    await browser.close();
-})().catch(err => { console.error(err); process.exit(1); });
-"#;
+// Uses the exact Playwright package shipped with the Rust driver.
+const SERVER: &str = include_str!("shared.js");
 
 /// A local Playwright server shared by test processes. Each test opens its
 /// own browser context. Drop the owner after the last child has exited.
+///
+/// Processes that run one after another share one Chromium. When several are
+/// connected at the same time it starts more, up to one per four cores and
+/// four in total, since one Chromium can't keep up with all of them.
 pub struct SharedChromium {
     child: Child,
     endpoint: String,
@@ -38,12 +30,18 @@ impl std::fmt::Debug for SharedChromium {
 impl SharedChromium {
     /// Start Chromium on a dynamic loopback port using the configured driver.
     pub fn launch() -> io::Result<Self> {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::launch_up_to((cores / 4).clamp(1, 4))
+    }
+
+    fn launch_up_to(browsers: usize) -> io::Result<Self> {
         let (node, cli) =
             playwright_rs::server::driver::get_driver_executable().map_err(io::Error::other)?;
         let mut child = Command::new(node)
             .arg("-e")
             .arg(SERVER)
             .arg(cli.canonicalize()?)
+            .arg(browsers.to_string())
             .env_remove(KEY)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -115,5 +113,67 @@ mod tests {
         assert!(std::net::TcpStream::connect(addr).is_ok());
         drop(browser);
         assert!(std::net::TcpStream::connect(addr).is_err());
+    }
+
+    /// The Node processes serving each further Chromium.
+    #[cfg(unix)]
+    fn workers(server: u32) -> Vec<String> {
+        let ps = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,args="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|line| line.contains(" worker /"))
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?;
+                (fields.next()? == server.to_string()).then(|| pid.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_simultaneous_clients_start_another_chromium() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let browser = SharedChromium::launch_up_to(2).unwrap();
+        let server = browser.child.id();
+        let endpoint = reqwest::Url::parse(&browser.endpoint).unwrap();
+        // Returns once a Chromium's server accepted the WebSocket.
+        let connect = || {
+            let mut client = TcpStream::connect(("127.0.0.1", endpoint.port().unwrap())).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(25)))
+                .unwrap();
+            write!(
+                client,
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                endpoint.path()
+            )
+            .unwrap();
+            let mut status = [0; 12];
+            client.read_exact(&mut status).unwrap();
+            assert_eq!(&status, b"HTTP/1.1 101");
+            client
+        };
+
+        for _ in 0..2 {
+            drop(connect());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(workers(server).is_empty(), "one after another");
+
+        let clients = [connect(), connect(), connect()];
+        let started = workers(server);
+        assert_eq!(started.len(), 1, "never more than the limit");
+        drop(clients);
+
+        drop(browser);
+        let alive = Command::new("ps").args(["-p", &started[0]]).output();
+        assert!(!alive.unwrap().status.success(), "stops with its owner");
     }
 }
