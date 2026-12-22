@@ -30,7 +30,7 @@ async fn fresh_context_per_process() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut chromium = SharedChromium::launch().unwrap();
-    for _ in 0..2 {
+    let mut start = || {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", "fresh_context_per_process"])
@@ -41,7 +41,15 @@ async fn fresh_context_per_process() {
                 "/nonexistent-laravel-browser-test",
             );
         chromium.attach(&mut child).unwrap();
-        assert!(child.status().unwrap().success());
+        child.spawn().unwrap()
+    };
+    for _ in 0..2 {
+        assert!(start().wait().unwrap().success());
+    }
+    // At the same time, which may take more than one Chromium.
+    let children = [start(), start(), start()];
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
     }
     server.abort();
 }

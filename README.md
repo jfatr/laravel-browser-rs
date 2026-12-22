@@ -179,6 +179,25 @@ for the case's requests to finish before it resets the case. Plain
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
 Chromium installed to check header separation and both example backends.
 
+## JavaScript coverage for test impact analysis
+
+When `LARAVEL_TIA_JS_COVERAGE_DIR` is set, as `laravel-testing-rs` does while it
+records a test impact map, every page saves the JavaScript it ran when its
+browser closes. Each page has 60 seconds to do it. A page that fails or takes
+longer leaves an `incomplete-*.json` file with the reason.
+
+Most of that time goes to decoding what Chromium returns, in dependencies that
+Cargo compiles without optimizations by default. Optimize them in your
+application's `Cargo.toml`:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 1
+```
+
+The first build takes longer. On the bundled Next.js fixture, closing the
+browser went from 55 ms to 26 ms (medians on one Mac).
+
 ## Share Chromium across integration binaries
 
 One binary already launches Chromium lazily on its first browser test.
@@ -197,5 +216,34 @@ listens only on loopback. Each test still uses a new browser context.
 For a custom runner, create one `SharedChromium::launch()?`, call
 `attach(&mut command)?` on each test command and retain the owner until all
 children have finished. Dropping the owner requests shutdown. Use a matching
-Playwright driver in the parent and test binaries. Keep normal lazy startup
-for HTTP-only runs.
+Playwright driver in the parent and test binaries.
+
+Test processes that run one after another use the same Chromium. When several
+are connected at the same time, `SharedChromium` starts another Chromium for
+each, up to one per four cores and four in total, and spreads the rest over
+those. One Chromium opens contexts and pages mostly on a single thread, so it
+can't keep up with several busy processes.
+
+| Processes at once, 8 tests each | One Chromium for all | `SharedChromium` | One Chromium per process |
+|---|---|---|---|
+| 2 | 44 tests/s | 55 tests/s | 58 tests/s |
+| 4 | 32 tests/s | 41 tests/s | 41 tests/s |
+| 8 | 27 tests/s | 29 tests/s | 28 tests/s |
+
+These are medians of at least six alternated runs on an 18-core Mac that was
+also running other work, so differences of a few tests per second mean nothing.
+
+Share when:
+
+- several browser binaries run one after another, as `cargo test` does. Each
+  further binary skips starting Chromium: its first test took about 0.1 s
+  instead of 0.3 s;
+- a runner starts several test processes at once and the machine has at least
+  eight cores.
+
+Keep the normal lazy startup when:
+
+- there is a single browser binary, or the run may be HTTP-only;
+- a runner starts several busy processes at once on fewer than eight cores,
+  where `SharedChromium` stays at one Chromium. If memory allows, let each
+  process launch its own, and measure both.
