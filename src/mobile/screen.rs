@@ -20,6 +20,8 @@ pub(super) struct Element {
     reference: String,
     identifier: String,
     label: String,
+    /// What a screen reader calls it, when that isn't its text.
+    name: String,
     value: String,
     placeholder: String,
     pub(super) enabled: bool,
@@ -30,7 +32,7 @@ pub(super) struct Element {
     pub(super) frame: Frame,
 }
 
-/// Where an element is, in points from the top left of the screen.
+/// Where an element is, from the top left of the screen: in points on iOS, in pixels on Android.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     /// The distance to the left of the screen.
@@ -93,6 +95,7 @@ impl Screen {
         let nodes = data["nodes"]
             .as_array()
             .ok_or("agent-device answered without the screen's elements")?;
+        // Android tells whether each element is visible; on iOS the first one is the screen.
         let whole = nodes.first().map(Frame::read);
         let elements = nodes
             .iter()
@@ -129,7 +132,7 @@ impl Screen {
                 }
                 Step::Named(name) => {
                     let mut found = before.unwrap_or_default();
-                    found.retain(|element| name.is(&element.label));
+                    found.retain(|element| name.is(element.name()));
                     found
                 }
                 Step::WithText(text) => {
@@ -174,8 +177,12 @@ impl Screen {
                 // A native field can repeat the testID of the view it's in.
                 self.innermost(&found, |outer, inner| outer.identifier == inner.identifier)
             }
-            By::Text(text) | By::Label(text) => {
+            By::Text(text) => {
                 let found = those(&|element| !element.label.is_empty() && text.is(&element.label));
+                self.innermost(&found, |_, _| true)
+            }
+            By::Label(text) => {
+                let found = those(&|element| !element.name().is_empty() && text.is(element.name()));
                 self.innermost(&found, |_, _| true)
             }
             By::Placeholder(text) => {
@@ -271,21 +278,38 @@ impl Element {
     fn read(node: &Value, position: usize, parent: Option<usize>, whole: Option<Frame>) -> Self {
         let text = |name: &str| node[name].as_str().unwrap_or_default().to_owned();
         let frame = Frame::read(node);
-        let kind = text("kind");
+        let kind = match node["kind"].as_str().unwrap_or_default() {
+            "scroll-area" => "scroll-view".to_owned(),
+            kind => kind.to_owned(),
+        };
         let placeholder = text("placeholder");
-        let mut value = text("value");
-        // iOS gives the placeholder of an empty field as its content.
+        let (mut label, mut value) = (text("label"), text("value"));
+        // Android gives a field's content as its text too, and that of a text as its value.
+        if label == value {
+            if is_field(&kind) {
+                label.clear();
+            } else {
+                value.clear();
+            }
+        }
+        // The placeholder of an empty field comes as its content.
         if value == placeholder {
             value.clear();
         }
+        let visible = node["visibleToUser"]
+            .as_bool()
+            .unwrap_or_else(|| whole.is_none_or(|whole| frame.overlaps(whole)));
+        // The keyboard's keys and Android's status bar aren't of the app.
+        let of_the_app = kind != "key" && node["bundleId"] != "com.android.systemui";
         Self {
             position,
             parent,
-            shown: kind != "key" && whole.is_none_or(|whole| frame.overlaps(whole)),
+            shown: visible && of_the_app,
             kind,
             reference: text("ref"),
             identifier: text("identifier"),
-            label: text("label"),
+            label,
+            name: text("contentDescription"),
             value,
             placeholder,
             enabled: node["enabled"] != false,
@@ -295,15 +319,16 @@ impl Element {
         }
     }
 
-    fn is_field(&self) -> bool {
-        matches!(
-            self.kind.as_str(),
-            "text-field" | "secure-text-field" | "search-field" | "text-view"
-        )
+    fn name(&self) -> &str {
+        if self.name.is_empty() {
+            &self.label
+        } else {
+            &self.name
+        }
     }
 
     fn role(&self) -> &str {
-        if self.is_field() {
+        if is_field(&self.kind) {
             "textbox"
         } else {
             &self.kind
@@ -317,7 +342,7 @@ impl Element {
 
     /// What it shows: a field's content, or its text.
     pub(super) fn text(&self) -> &str {
-        if self.is_field() || self.label.is_empty() {
+        if is_field(&self.kind) || self.label.is_empty() {
             &self.value
         } else {
             &self.label
@@ -330,6 +355,13 @@ impl Element {
             && self.label == before.label
             && self.frame == before.frame
     }
+}
+
+fn is_field(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text-field" | "secure-text-field" | "search-field" | "text-view"
+    )
 }
 
 impl Frame {
@@ -485,6 +517,44 @@ mod tests {
         let tea = Step::Find(By::Text("Tea".into()));
         assert_eq!(labels(&screen, std::slice::from_ref(&tea)).len(), 2);
         assert_eq!(labels(&screen, &[list, tea]).len(), 1);
+    }
+
+    #[test]
+    fn an_android_screen_reads_as_one_of_ios() {
+        let android = |mut node: Value, value: &str, visible: bool| {
+            node["value"] = value.into();
+            node["visibleToUser"] = visible.into();
+            node
+        };
+        // The clock comes first, so it isn't the whole screen.
+        let mut clock = android(node(0, None, "text", "", "9:41", 0.0), "9:41", true);
+        clock["bundleId"] = "com.android.systemui".into();
+        let mut empty = android(
+            node(1, None, "text-field", "name", "Name", 40.0),
+            "Name",
+            true,
+        );
+        empty["placeholder"] = "Name".into();
+        empty["contentDescription"] = "Your name".into();
+        let filled = android(
+            node(2, None, "text-field", "city", "Rome", 80.0),
+            "Rome",
+            true,
+        );
+        let below = android(node(3, None, "text", "", "Below", 900.0), "Below", false);
+        let list = android(node(4, None, "scroll-area", "", "", 90.0), "", true);
+        let nodes = [clock, empty, filled, below, list];
+        let screen = Screen::read(&json!({"nodes": nodes})).unwrap();
+
+        assert!(!screen.shows(&"9:41".into()) && !screen.shows(&"Below".into()));
+        let read = |by: By| {
+            let found = screen.find(&[Step::Find(by)]);
+            found.map(|element| element.text().to_owned())
+        };
+        assert_eq!(read(By::Label("Your name".into())).as_deref(), Ok(""));
+        assert_eq!(read(By::Value("Rome".into())).as_deref(), Ok("Rome"));
+        assert!(read(By::Text("Rome".into())).is_err());
+        assert!(read(By::Role("scroll-view".into())).is_ok());
     }
 
     #[test]

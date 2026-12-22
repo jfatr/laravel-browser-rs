@@ -1,40 +1,113 @@
-//! One scenario in an iOS app, run against a Rust and a PHP backend.
+//! One scenario in an app, run on iOS and Android against a Rust and a PHP backend.
 //!
-//! It needs a Mac with Xcode, `agent-device` and a simulator of its own, as it erases the whole
-//! keychain: `LARAVEL_BROWSER_SIMULATOR` names it, `laravel-browser` by default.
+//! It needs `agent-device`. iOS needs a Mac with Xcode and a simulator of its own, as it erases
+//! the whole keychain; Android the SDK, a JDK and an emulator. `LARAVEL_BROWSER_SIMULATOR` and
+//! `LARAVEL_BROWSER_EMULATOR` name them, both `laravel-browser` by default.
 //!
 //! ```shell
 //! xcrun simctl create laravel-browser "iPhone 17"
-//! cargo test --test mobile -- --ignored
+//! cargo test --test mobile ios:: -- --ignored
+//! avdmanager create avd -n laravel-browser -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7
+//! cargo test --test mobile android:: -- --ignored
 //! ```
-#![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
 
 use laravel_browser::{Direction, Mobile, MobileApp, Regex};
 
-static APP: LazyLock<MobileApp> = LazyLock::new(|| {
-    let simulator =
-        std::env::var("LARAVEL_BROWSER_SIMULATOR").unwrap_or_else(|_| "laravel-browser".to_owned());
-    MobileApp::ios(build(), simulator)
-});
+fn device(variable: &str) -> String {
+    std::env::var(variable).unwrap_or_else(|_| "laravel-browser".to_owned())
+}
 
-/// The fixture app, built for the simulator with the compiler that comes with Xcode.
-fn build() -> PathBuf {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mobile");
-    let app = Path::new(env!("CARGO_TARGET_TMPDIR")).join("Fixture.app");
+/// Where to build the app for `device`, apart from a run on another at the same time.
+fn output(platform: &str, device: &str) -> PathBuf {
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{platform}-{device}"));
+    std::fs::create_dir_all(&output).unwrap();
+    output
+}
+
+fn fixture(file: &str) -> PathBuf {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mobile");
+    fixtures.join(file)
+}
+
+/// The iOS app, built with the compiler that comes with Xcode.
+fn ios() -> MobileApp {
+    let simulator = device("LARAVEL_BROWSER_SIMULATOR");
+    let app = output("ios", &simulator).join("Fixture.app");
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::copy(fixture.join("Info.plist"), app.join("Info.plist")).unwrap();
+    std::fs::copy(fixture("ios/Info.plist"), app.join("Info.plist")).unwrap();
     let target = format!("{}-apple-ios17.0-simulator", std::env::consts::ARCH);
     run(Command::new("xcrun")
         .args(["-sdk", "iphonesimulator", "swiftc", "-parse-as-library"])
         .args(["-target", &target.replace("aarch64", "arm64"), "-o"])
-        .args([app.join("Fixture"), fixture.join("App.swift")]));
+        .args([app.join("Fixture"), fixture("ios/App.swift")]));
     // Without a signature the simulator doesn't let it use the keychain.
     run(Command::new("codesign").args(["-f", "-s", "-"]).arg(&app));
-    app
+    MobileApp::ios(app, simulator)
+}
+
+/// The Android app, built with the tools of the SDK.
+fn android() -> MobileApp {
+    let sdk = PathBuf::from(std::env::var_os("ANDROID_HOME").expect("set ANDROID_HOME"));
+    let tools = newest(&sdk.join("build-tools"));
+    let library = newest(&sdk.join("platforms")).join("android.jar");
+    let emulator = device("LARAVEL_BROWSER_EMULATOR");
+    let out = output("android", &emulator);
+    let [apk, key] = ["fixture.apk", "key.jks"].map(|file| out.join(file));
+
+    run(Command::new(tools.join("aapt2"))
+        .args(["link", "-o"])
+        .arg(&apk)
+        .arg("-I")
+        .arg(&library)
+        .arg("--manifest")
+        .arg(fixture("android/AndroidManifest.xml")));
+    run(Command::new("javac")
+        .args(["-source", "11", "-target", "11", "-classpath"])
+        .arg(&library)
+        .arg("-d")
+        .arg(&out)
+        .arg(fixture("android/MainActivity.java")));
+    let package = out.join("dev/laravelbrowser/fixture");
+    let classes = std::fs::read_dir(package).unwrap();
+    run(Command::new(tools.join("d8"))
+        .args(["--min-api", "26", "--lib"])
+        .arg(&library)
+        .arg("--output")
+        .arg(&out)
+        .args(classes.map(|class| class.unwrap().path())));
+    run(Command::new("jar")
+        .arg("uf")
+        .arg(&apk)
+        .arg("-C")
+        .arg(&out)
+        .arg("classes.dex"));
+    if !key.exists() {
+        run(Command::new("keytool")
+            .args(["-genkeypair", "-storepass", "android", "-alias", "key"])
+            .args(["-keyalg", "RSA", "-dname", "CN=Fixture", "-keystore"])
+            .arg(&key));
+    }
+    run(Command::new(tools.join("apksigner"))
+        .args(["sign", "--ks-pass", "pass:android", "--ks"])
+        .args([&key, &apk]));
+    MobileApp::android(apk, emulator)
+}
+
+fn newest(directory: &Path) -> PathBuf {
+    let versions = std::fs::read_dir(directory).unwrap();
+    let version = |path: &PathBuf| -> Vec<u32> {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        name.split(|digit: char| !digit.is_ascii_digit())
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    };
+    versions
+        .map(|entry| entry.unwrap().path())
+        .max_by_key(version)
+        .expect("the Android SDK has a version installed")
 }
 
 fn run(command: &mut Command) {
@@ -81,6 +154,10 @@ async fn browse_invoices<S>(mobile: &Mobile<S>) {
     first.get_by_text("1,50 €").assert_visible().await;
     assert!(first.frame().await.y < invoices.last().frame().await.y);
 
+    let list = mobile.get_by_role("scroll-view");
+    assert!(list.get_by_text("INV-1").is_visible().await);
+    assert!(!list.get_by_text("Invoices").is_visible().await);
+
     let third = invoices.with_text("INV-3");
     third.get_by_role("button").click().await;
     third.assert_hidden().await;
@@ -103,7 +180,7 @@ mod rust {
     use laravel::routing::Router;
     use laravel::storage;
     use laravel::testing::prelude::*;
-    use laravel_browser::{BrowserServiceProvider, OpensMobileApp};
+    use laravel_browser::{BrowserServiceProvider, MobileApp, OpensMobileApp};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -126,7 +203,7 @@ mod rust {
         Ok((StatusCode::CREATED, "Invoice received"))
     }
 
-    fn application() -> Application {
+    pub(crate) fn application() -> Application {
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_providers(|providers| {
@@ -141,37 +218,16 @@ mod rust {
             .create()
     }
 
-    async fn uploads_to_the_fake(app: Application, name: &str) -> laravel::Result<()> {
-        let disk = storage::fake("s3")?;
+    pub(crate) async fn upload(app: Application, phone: &MobileApp, name: &str) {
+        let disk = storage::fake("s3").unwrap();
         let events = laravel::event::fake();
 
-        let mobile = app.mobile(&super::APP).await;
+        let mobile = app.mobile(phone).await;
         super::upload_invoice(&mobile, name).await;
 
         disk.assert_contents(&format!("invoices/{name}"), format!("invoice {name}"))
             .await;
         events.assert_dispatched::<InvoiceReceived>();
-        Ok(())
-    }
-
-    #[laravel::test(app = application)]
-    #[ignore = "needs an iOS simulator"]
-    async fn a_file_from_the_app_lands_in_the_fake_disk(app: Application) -> laravel::Result<()> {
-        uploads_to_the_fake(app, "january.pdf").await
-    }
-
-    #[laravel::test(app = application)]
-    #[ignore = "needs an iOS simulator"]
-    async fn elements_are_told_apart_in_many_ways(app: Application) {
-        super::browse_invoices(&app.mobile(&super::APP).await).await;
-    }
-
-    #[laravel::test(app = application)]
-    #[ignore = "needs an iOS simulator"]
-    async fn the_next_test_starts_clean_with_a_fake_of_its_own(
-        app: Application,
-    ) -> laravel::Result<()> {
-        uploads_to_the_fake(app, "february.pdf").await
     }
 }
 
@@ -206,13 +262,11 @@ mod php {
         (child, url)
     }
 
-    #[tokio::test]
-    #[ignore = "needs an iOS simulator"]
-    async fn the_same_scenario_runs_against_php() {
+    pub(crate) async fn upload(phone: &laravel_browser::MobileApp) {
         let disk = tempfile::tempdir().unwrap();
         let (_php, url) = serve(disk.path()).await;
 
-        let mobile = super::APP.connect_case(&url, "case-7").await;
+        let mobile = phone.connect_case(&url, "case-7").await;
         super::upload_invoice(&mobile, "march.pdf").await;
         mobile.close().await;
 
@@ -221,3 +275,45 @@ mod php {
         assert_eq!(read("cases.log"), "case-7\n".repeat(3));
     }
 }
+
+macro_rules! on {
+    ($platform:ident, $needs:literal) => {
+        mod $platform {
+            use std::sync::LazyLock;
+
+            use laravel::testing::prelude::*;
+            use laravel_browser::{MobileApp, OpensMobileApp};
+
+            use super::rust::application;
+
+            static APP: LazyLock<MobileApp> = LazyLock::new(super::$platform);
+
+            #[laravel::test(app = application)]
+            #[ignore = $needs]
+            async fn a_file_from_the_app_lands_in_the_fake_disk(app: Application) {
+                super::rust::upload(app, &APP, "january.pdf").await;
+            }
+
+            #[laravel::test(app = application)]
+            #[ignore = $needs]
+            async fn the_next_test_starts_clean_with_a_fake_of_its_own(app: Application) {
+                super::rust::upload(app, &APP, "february.pdf").await;
+            }
+
+            #[laravel::test(app = application)]
+            #[ignore = $needs]
+            async fn elements_are_told_apart_in_many_ways(app: Application) {
+                super::browse_invoices(&app.mobile(&APP).await).await;
+            }
+
+            #[tokio::test]
+            #[ignore = $needs]
+            async fn the_same_scenario_runs_against_php() {
+                super::php::upload(&APP).await;
+            }
+        }
+    };
+}
+
+on!(ios, "needs an iOS simulator");
+on!(android, "needs an Android emulator");

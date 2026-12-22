@@ -23,11 +23,13 @@ pub(super) struct Backend {
 /// The port the app has its API on, for as long as one test holds it.
 #[derive(Debug)]
 pub(super) struct ApiPort {
+    /// The port of this machine it listens on.
+    pub(super) port: u16,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl ApiPort {
-    /// Send what arrives at `port` to `backend` until this drops.
+    /// Send what arrives at `port`, or at a free one for 0, to `backend` until this drops.
     pub(super) async fn serve(port: u16, backend: Backend) -> Result<Self, String> {
         let deadline = Instant::now() + BIND_TIMEOUT;
         let listener = loop {
@@ -41,6 +43,10 @@ impl ApiPort {
                 Err(_) => tokio::time::sleep(BIND_INTERVAL).await,
             }
         };
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("couldn't read the port listened on: {error}"))?
+            .port();
         let client = loopback::client(None);
         let router = axum::Router::new().fallback(move |request: Request| {
             let (client, backend) = (client.clone(), backend.clone());
@@ -49,7 +55,7 @@ impl ApiPort {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        Ok(Self { task })
+        Ok(Self { port, task })
     }
 }
 

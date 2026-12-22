@@ -6,7 +6,7 @@
 //! bridge, which sends each request to the lane it came from. One frontend serves every test,
 //! including tests that run at the same time.
 //!
-//! A [`MobileApp`] in the iOS simulator is driven against the same applications.
+//! A [`MobileApp`] in the iOS simulator or the Android emulator is driven against the same applications.
 
 mod bridge;
 mod browse;

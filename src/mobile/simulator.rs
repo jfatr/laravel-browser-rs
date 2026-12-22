@@ -94,7 +94,7 @@ async fn simctl(arguments: &[&str]) -> Result<Output, String> {
     run("xcrun", &[&["simctl"], arguments].concat()).await
 }
 
-async fn run(program: &str, arguments: &[&str]) -> Result<Output, String> {
+pub(super) async fn run(program: &str, arguments: &[&str]) -> Result<Output, String> {
     let command = || format!("`{program} {}`", arguments.join(" "));
     let output = tokio::process::Command::new(program)
         .args(arguments)

@@ -6,8 +6,9 @@ use axum::http::HeaderValue;
 use laravel::Application;
 use serde_json::Value;
 
-use self::agent::Agent;
+use self::agent::{Agent, Phone};
 use self::api_port::{ApiPort, Backend};
+use self::emulator::Emulator;
 use self::locator::MobileLocator;
 use self::pattern::TextPattern;
 use self::screen::{By, Screen};
@@ -17,6 +18,7 @@ use crate::{Browse, TestServer, driver, machine};
 
 mod agent;
 mod api_port;
+mod emulator;
 pub(crate) mod locator;
 pub(crate) mod pattern;
 pub(crate) mod screen;
@@ -28,37 +30,40 @@ const ASSERTION_TIMEOUT: Duration = Duration::from_secs(5);
 const SCROLL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TURN_INTERVAL: Duration = Duration::from_millis(50);
-/// How long a test waits for the others that use the simulator.
+/// How long a test waits for the others that use the phone.
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// An app in the iOS simulator that tests drive, such as an Expo or React Native one. Define it
-/// once, in a `static`, and pass it to [`OpensMobileApp::mobile`]:
+/// An app that tests drive in the iOS simulator or the Android emulator, such as an Expo or React
+/// Native one. Define it once, in a `static`, and pass it to [`OpensMobileApp::mobile`]:
 ///
 /// ```no_run
 /// use std::sync::LazyLock;
 /// use laravel_browser::MobileApp;
 ///
-/// pub static APP: LazyLock<MobileApp> = LazyLock::new(|| {
-///     MobileApp::ios("../app/build/Shop.app", "shop-tests")
-/// });
+/// pub static IPHONE: LazyLock<MobileApp> =
+///     LazyLock::new(|| MobileApp::ios("../app/build/Shop.app", "shop-tests"));
+/// pub static ANDROID: LazyLock<MobileApp> =
+///     LazyLock::new(|| MobileApp::android("../app/build/shop.apk", "shop-tests"));
 /// ```
 ///
-/// Build the app for the simulator with `http://localhost:9898` as the URL of its API, or with
-/// the port set in [`api_port`](Self::api_port). While a test has the app open, that port leads
-/// to the test's own application, so the app needs no change.
+/// Build the app with `http://localhost:9898` as the URL of its API, or with the port set in
+/// [`api_port`](Self::api_port). While a test has the app open, that port leads to the test's own
+/// application, so the app needs no change.
 ///
-/// One test uses the simulator at a time, also across processes: the others wait for it. Each
-/// starts with the app newly installed. **This erases the app's data and the whole keychain of
-/// the simulator**, with the sessions of its other apps, so give the tests one of their own:
+/// One test uses a phone at a time, also across processes: the others wait for it. Each starts
+/// with the app as newly installed. **On iOS this erases the whole keychain of the simulator**,
+/// with the sessions of its other apps, so give the tests one of their own:
 ///
 /// ```shell
 /// xcrun simctl create shop-tests "iPhone 17"
 /// ```
 ///
-/// It needs a Mac with Xcode, and [`agent-device`](https://agent-device.dev) on the `PATH`, at
-/// [`agent_device`](Self::agent_device) or in the `LARAVEL_BROWSER_AGENT_DEVICE` variable.
+/// It needs [`agent-device`](https://agent-device.dev) on the `PATH`, at
+/// [`agent_device`](Self::agent_device) or in the `LARAVEL_BROWSER_AGENT_DEVICE` variable; for
+/// iOS a Mac with Xcode, and for Android the SDK, with `ANDROID_HOME` set.
 #[derive(Debug, Clone)]
 pub struct MobileApp {
+    platform: Platform,
     path: PathBuf,
     device: String,
     api_port: u16,
@@ -66,13 +71,30 @@ pub struct MobileApp {
     launch_arguments: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Platform {
+    Ios,
+    Android,
+}
+
 impl MobileApp {
     /// The simulator build at `path`, a `.app` directory relative to the crate running the tests,
     /// on the simulator with this name or UDID.
     pub fn ios(path: impl Into<PathBuf>, device: impl Into<String>) -> Self {
+        Self::new(Platform::Ios, path.into(), device.into())
+    }
+
+    /// The build at `path`, an `.apk` relative to the crate running the tests, on the emulator
+    /// with this name. It starts without a window when it isn't running, and is left running.
+    pub fn android(path: impl Into<PathBuf>, emulator: impl Into<String>) -> Self {
+        Self::new(Platform::Android, path.into(), emulator.into())
+    }
+
+    const fn new(platform: Platform, path: PathBuf, device: String) -> Self {
         Self {
-            path: path.into(),
-            device: device.into(),
+            platform,
+            path,
+            device,
             api_port: DEFAULT_API_PORT,
             agent_device: None,
             launch_arguments: Vec::new(),
@@ -94,7 +116,7 @@ impl MobileApp {
         self
     }
 
-    /// Arguments the app is launched with. Call it again for more.
+    /// Arguments the app is launched with, on Android those of `am start`. Call it again for more.
     #[must_use]
     pub fn launch_arguments<I, S>(mut self, arguments: I) -> Self
     where
@@ -111,7 +133,7 @@ impl MobileApp {
     ///
     /// # Panics
     ///
-    /// Panics when the URL isn't HTTP(S), or the simulator or the app can't start.
+    /// Panics when the URL isn't HTTP(S), or the phone or the app can't start.
     pub async fn connect(&self, base_url: &str) -> Mobile<()> {
         self.connect_to(base_url, None).await
     }
@@ -137,43 +159,92 @@ impl MobileApp {
         let app = self.clone();
         let opened = driver::run(async move { app.start(&base, backend).await })
             .await
-            .unwrap_or_else(|error| panic!("couldn't open the app in the simulator: {error}"));
+            .unwrap_or_else(|error| panic!("couldn't open the app: {error}"));
         Mobile { opened, server }
     }
 
     async fn start(&self, base: &Path, backend: Backend) -> Result<Opened, String> {
         let path = base.join(&self.path);
-        let bundle = simulator::bundle_id(&path).await?;
-        let simulator = Simulator::find(&self.device).await?;
-        // Always the port first, so two tests can't wait for each other.
-        let turn = [
-            turn(&format!("port-{}", self.api_port)).await?,
-            turn(&simulator.udid).await?,
-        ];
-        let agent = Agent {
-            executable: self
-                .agent_device
-                .clone()
-                .or_else(|| std::env::var_os(agent::VARIABLE).map(PathBuf::from))
-                .unwrap_or_else(|| "agent-device".into()),
-            udid: simulator.udid.clone(),
-        };
-        let api = ApiPort::serve(self.api_port, backend).await?;
-        simulator.boot().await?;
-        simulator.install_clean(&path, &bundle).await?;
-        // From here on, dropping it stops the app.
-        let opened = Opened {
-            agent,
-            simulator,
-            bundle,
-            launch_arguments: self.launch_arguments.clone(),
-            _api: api,
-            _turn: turn,
+        if !path.exists() {
+            return Err(format!(
+                "there's no app at {}; build it first",
+                path.display()
+            ));
+        }
+        let executable = self
+            .agent_device
+            .clone()
+            .or_else(|| std::env::var_os(agent::VARIABLE).map(PathBuf::from))
+            .unwrap_or_else(|| "agent-device".into());
+        let opened = match self.platform {
+            Platform::Ios => self.start_ios(executable, &path, backend).await?,
+            Platform::Android => self.start_android(executable, &path, backend).await?,
         };
         opened
             .agent
             .open(&opened.bundle, &opened.launch_arguments)
             .await?;
+        Ok(opened)
+    }
+
+    async fn start_ios(
+        &self,
+        executable: PathBuf,
+        path: &Path,
+        backend: Backend,
+    ) -> Result<Opened, String> {
+        let bundle = simulator::bundle_id(path).await?;
+        let simulator = Simulator::find(&self.device).await?;
+        // Simulators share the ports of the Mac. Always the port first, so two tests can't wait
+        // for each other.
+        let turns = vec![
+            turn(&format!("port-{}", self.api_port)).await?,
+            turn(&simulator.udid).await?,
+        ];
+        let api = ApiPort::serve(self.api_port, backend).await?;
+        simulator.boot().await?;
+        simulator.install_clean(path, &bundle).await?;
+        Ok(Opened {
+            agent: Agent {
+                executable,
+                phone: Phone::Simulator(simulator),
+            },
+            bundle,
+            launch_arguments: self.launch_arguments.clone(),
+            _api: api,
+            _turns: turns,
+        })
+    }
+
+    async fn start_android(
+        &self,
+        executable: PathBuf,
+        path: &Path,
+        backend: Backend,
+    ) -> Result<Opened, String> {
+        let turns = vec![turn(&self.device).await?];
+        // Each emulator has ports of its own, so several can have the API on the same one.
+        let api = ApiPort::serve(0, backend).await?;
+        let port = api.port;
+        let emulator = Emulator {
+            serial: Agent::boot(&executable, &self.device).await?,
+            api_port: self.api_port,
+        };
+        let agent = Agent {
+            executable,
+            phone: Phone::Emulator(emulator.clone()),
+        };
+        let package = agent.install(path).await?;
+        // From here on, dropping it stops the app.
+        let opened = Opened {
+            agent,
+            bundle: package,
+            launch_arguments: self.launch_arguments.clone(),
+            _api: api,
+            _turns: turns,
+        };
+        emulator.clear(&opened.bundle).await?;
+        emulator.reach(port).await?;
         Ok(opened)
     }
 }
@@ -204,7 +275,7 @@ pub trait OpensMobileApp {
     ///
     /// # Panics
     ///
-    /// Panics when the simulator or the app can't start.
+    /// Panics when the phone or the app can't start.
     fn mobile(&self, app: &MobileApp) -> impl Future<Output = Mobile>;
 }
 
@@ -238,17 +309,19 @@ pub struct Mobile<S = TestServer> {
 #[derive(Debug)]
 struct Opened {
     agent: Agent,
-    simulator: Simulator,
     bundle: String,
     launch_arguments: Vec<String>,
     _api: ApiPort,
-    _turn: [File; 2],
+    _turns: Vec<File>,
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
         self.agent.close();
-        self.simulator.terminate(&self.bundle);
+        match &self.agent.phone {
+            Phone::Simulator(simulator) => simulator.terminate(&self.bundle),
+            Phone::Emulator(emulator) => emulator.terminate(&self.bundle),
+        }
     }
 }
 
@@ -539,7 +612,7 @@ async fn turn(name: &str) -> Result<File, String> {
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(format!(
-                    "another test still had the simulator after {TURN_TIMEOUT:?}; a test must close the app before it opens it again"
+                    "another test still had the phone after {TURN_TIMEOUT:?}; a test must close the app before it opens it again"
                 ));
             }
             Err(TryLockError::Error(error)) => {

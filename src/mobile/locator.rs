@@ -140,7 +140,7 @@ impl<'a> MobileLocator<'a> {
         self.click().await;
         let agent = self.agent.clone();
         let typed = text.to_owned();
-        let result = driver::run(async move { agent.input(&["type"], &typed).await }).await;
+        let result = driver::run(async move { agent.type_text(&typed).await }).await;
         self.expect("type_text", result);
         self
     }
