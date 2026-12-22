@@ -1,13 +1,40 @@
 // Uploads a file as mobile apps on Laravel do: it asks the backend for a temporary URL, sends the
 // file straight to it and then tells the backend. It keeps the last upload in its preferences and
-// in the keychain, to check that each test starts without them.
+// in the keychain, to check that each test starts without them. Another tab has a list longer than
+// the screen.
 import Security
 import SwiftUI
 
 let api = "http://localhost:9898"
 
 @main struct Fixture: App {
-  var body: some Scene { WindowGroup { UploadScreen() } }
+  var body: some Scene {
+    WindowGroup {
+      TabView {
+        UploadScreen().tabItem { Text("New") }
+        InvoicesScreen().tabItem { Text("Invoices") }
+      }
+    }
+  }
+}
+
+struct InvoicesScreen: View {
+  @State private var invoices = Array(1...40)
+
+  var body: some View {
+    ScrollView {
+      ForEach(invoices, id: \.self) { number in
+        HStack {
+          Text("INV-\(number)")
+          Text("\(number),50\u{a0}€")
+          Button("Delete") { invoices.removeAll { $0 == number } }
+        }
+        .frame(height: 60)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("invoice-\(number)")
+      }
+    }
+  }
 }
 
 struct Upload: Decodable {
@@ -29,6 +56,7 @@ struct UploadScreen: View {
         .textFieldStyle(.roundedBorder)
         .accessibilityIdentifier("name")
       Button("Upload invoice") { Task { await upload() } }
+        .disabled(name.isEmpty)
         .accessibilityIdentifier("upload")
       Text(status).accessibilityIdentifier("status")
       Text("Last: \(last)").accessibilityIdentifier("last")

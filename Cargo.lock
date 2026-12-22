@@ -1572,6 +1572,7 @@ dependencies = [
  "futures-util",
  "laravel-rust",
  "playwright-rs",
+ "regex",
  "reqwest",
  "rustls",
  "serde_json",

@@ -1,9 +1,10 @@
 //! One scenario in an iOS app, run against a Rust and a PHP backend.
 //!
-//! It needs a Mac with Xcode, `agent-device` and a simulator whose keychain can be erased:
-//! `LARAVEL_BROWSER_SIMULATOR` names it, `iPhone 17` by default.
+//! It needs a Mac with Xcode, `agent-device` and a simulator of its own, as it erases the whole
+//! keychain: `LARAVEL_BROWSER_SIMULATOR` names it, `laravel-browser` by default.
 //!
 //! ```shell
+//! xcrun simctl create laravel-browser "iPhone 17"
 //! cargo test --test mobile -- --ignored
 //! ```
 #![cfg(target_os = "macos")]
@@ -12,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
-use laravel_browser::{Mobile, MobileApp};
+use laravel_browser::{Direction, Mobile, MobileApp, Regex};
 
 static APP: LazyLock<MobileApp> = LazyLock::new(|| {
     let simulator =
-        std::env::var("LARAVEL_BROWSER_SIMULATOR").unwrap_or_else(|_| "iPhone 17".to_owned());
+        std::env::var("LARAVEL_BROWSER_SIMULATOR").unwrap_or_else(|_| "laravel-browser".to_owned());
     MobileApp::ios(build(), simulator)
 });
 
@@ -53,6 +54,48 @@ async fn upload_invoice<S>(mobile: &Mobile<S>, name: &str) {
 
     mobile.assert_see("Invoice received").await;
     mobile.assert_dont_see("Uploading").await;
+}
+
+/// Everything a locator does, on a list longer than the screen.
+async fn browse_invoices<S>(mobile: &Mobile<S>) {
+    let name = mobile.get_by_placeholder("File name");
+    let upload = mobile.get_by_role("button").named("Upload invoice");
+    name.assert_text("").await;
+    upload.assert_disabled().await;
+    // The driver takes what starts with a hyphen for an option, unless it's told otherwise.
+    name.fill("-5 --json").await.assert_text("-5 --json").await;
+    upload.assert_enabled().await;
+    name.type_text("\u{8}!")
+        .await
+        .assert_text("-5 --jso!")
+        .await;
+    assert!(mobile.get_by_value("-5 --jso!").is_visible().await);
+    name.clear().await.assert_text("").await;
+    mobile.press_enter().await;
+
+    let tab = mobile.get_by_role("button").named("Invoices");
+    tab.click().await.assert_selected().await;
+    let invoices = mobile.get_by_test_id(Regex::new(r"^invoice-\d+$").unwrap());
+    let first = invoices.first();
+    first.assert_see("INV-1").await;
+    first.get_by_text("1,50 €").assert_visible().await;
+    assert!(first.frame().await.y < invoices.last().frame().await.y);
+
+    let third = invoices.with_text("INV-3");
+    third.get_by_role("button").click().await;
+    third.assert_hidden().await;
+    invoices.nth(2).assert_dont_see("INV-3").await;
+    invoices
+        .with_text(Regex::new("^INV-[12]$").unwrap())
+        .assert_count(2)
+        .await;
+
+    let last = mobile.get_by_text("INV-40");
+    assert!(!last.is_visible().await);
+    mobile.scroll_until_visible(&last, Direction::Down).await;
+    last.assert_visible().await;
+    mobile.restart().await;
+    name.assert_visible().await;
 }
 
 mod rust {
@@ -115,6 +158,12 @@ mod rust {
     #[ignore = "needs an iOS simulator"]
     async fn a_file_from_the_app_lands_in_the_fake_disk(app: Application) -> laravel::Result<()> {
         uploads_to_the_fake(app, "january.pdf").await
+    }
+
+    #[laravel::test(app = application)]
+    #[ignore = "needs an iOS simulator"]
+    async fn elements_are_told_apart_in_many_ways(app: Application) {
+        super::browse_invoices(&app.mobile(&super::APP).await).await;
     }
 
     #[laravel::test(app = application)]

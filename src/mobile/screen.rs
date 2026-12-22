@@ -1,8 +1,11 @@
 use serde_json::Value;
 
+use super::pattern::TextPattern;
+
 /// What the app shows, read from the accessibility tree.
 #[derive(Debug)]
 pub(super) struct Screen {
+    /// Parents come before what they contain.
     elements: Vec<Element>,
     /// The number that ties an element's reference to this reading of the screen.
     generation: Option<u64>,
@@ -10,41 +13,75 @@ pub(super) struct Screen {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Element {
-    index: u64,
-    parent: Option<u64>,
+    position: usize,
+    /// The position of the element that contains it.
+    parent: Option<usize>,
     kind: String,
     reference: String,
     identifier: String,
     label: String,
     value: String,
-    ready: bool,
-    /// Left, top, width and height.
-    frame: [f64; 4],
+    placeholder: String,
+    pub(super) enabled: bool,
+    uncovered: bool,
+    pub(super) selected: bool,
+    /// Whether some of it is inside the screen and it's of the app, not of its keyboard.
+    shown: bool,
+    pub(super) frame: Frame,
 }
 
-/// Which element an action is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Target {
-    /// The element with this `testID`.
-    Id(String),
-    /// The element that shows this text.
-    Text(String),
-    /// The button or link with this text.
+/// Where an element is, in points from the top left of the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// The distance to the left of the screen.
+    pub x: f64,
+    /// The distance to the top of the screen.
+    pub y: f64,
+    /// The width.
+    pub width: f64,
+    /// The height.
+    pub height: f64,
+}
+
+/// How to get to an element, one step after another. The first ones look at the whole screen.
+#[derive(Debug, Clone)]
+pub(super) enum Step {
+    /// What's inside the elements found so far and is like this.
+    Find(By),
+    /// Those of them that have this name.
+    Named(TextPattern),
+    /// Those of them that show this text, or contain something that does.
+    WithText(TextPattern),
+    Nth(usize),
+    Last,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum By {
+    TestId(TextPattern),
+    Text(TextPattern),
+    Label(TextPattern),
+    Placeholder(TextPattern),
+    Value(TextPattern),
+    Role(String),
+    /// The text of `text=…`: part of it is enough, in any case.
+    SomeText(String),
+    /// The text of a button or link, or else of anything.
     Button(String),
 }
 
-impl Target {
+impl By {
     /// `#login-button` for a `testID`, or `text=Log in`.
     pub(super) fn parse(selector: &str) -> Result<Self, String> {
         if let Some(id) = selector.strip_prefix('#')
             && !id.is_empty()
         {
-            return Ok(Self::Id(id.to_owned()));
+            return Ok(Self::TestId(id.into()));
         }
         if let Some(text) = selector.strip_prefix("text=")
             && !text.is_empty()
         {
-            return Ok(Self::Text(text.to_owned()));
+            return Ok(Self::SomeText(text.to_owned()));
         }
         Err("in an app, name an element by its testID (`#login-button`) or by its text (`text=Log in`)".to_owned())
     }
@@ -56,13 +93,18 @@ impl Screen {
         let nodes = data["nodes"]
             .as_array()
             .ok_or("agent-device answered without the screen's elements")?;
-        let whole = nodes.first().map(frame);
+        let whole = nodes.first().map(Frame::read);
         let elements = nodes
             .iter()
-            .map(Element::read)
-            // The keyboard's keys aren't text of the app.
-            .filter(|element| element.kind != "key")
-            .filter(|element| whole.is_none_or(|whole| overlap(element.frame, whole)))
+            .enumerate()
+            .map(|(position, node)| {
+                let parent = node["parentIndex"].as_u64().and_then(|parent| {
+                    nodes[..position]
+                        .iter()
+                        .rposition(|node| node["index"].as_u64() == Some(parent))
+                });
+                Element::read(node, position, parent, whole)
+            })
             .collect();
         Ok(Self {
             elements,
@@ -70,65 +112,134 @@ impl Screen {
         })
     }
 
-    /// The only element `target` names.
-    pub(super) fn find(&self, target: &Target) -> Result<&Element, String> {
-        let found: Vec<&Element> = match target {
-            Target::Id(id) => self
-                .elements
-                .iter()
-                .filter(|element| element.identifier == *id)
-                .collect(),
-            Target::Text(text) => showing(self.elements.iter(), text),
-            Target::Button(text) => {
-                let buttons = self
-                    .elements
-                    .iter()
-                    .filter(|element| matches!(element.kind.as_str(), "button" | "link"));
-                let named = showing(buttons, text);
-                // In React Native, something that takes a press has no role unless it's given one.
-                if named.is_empty() {
-                    showing(self.elements.iter(), text)
-                } else {
-                    named
+    /// The elements `steps` lead to, in the order of the screen.
+    pub(super) fn find_all(&self, steps: &[Step]) -> Vec<&Element> {
+        let mut found: Option<Vec<&Element>> = None;
+        for step in steps {
+            let before = found.take();
+            found = Some(match step {
+                Step::Find(by) => {
+                    let within = self.elements.iter().filter(|element| {
+                        element.shown
+                            && before.as_ref().is_none_or(|outers| {
+                                outers.iter().any(|outer| self.contains(outer, element))
+                            })
+                    });
+                    self.matching(&within.collect::<Vec<_>>(), by)
                 }
-            }
-        };
-        match *self.innermost(&found) {
+                Step::Named(name) => {
+                    let mut found = before.unwrap_or_default();
+                    found.retain(|element| name.is(&element.label));
+                    found
+                }
+                Step::WithText(text) => {
+                    let mut found = before.unwrap_or_default();
+                    found.retain(|element| self.has_text(element, |shown| text.is(shown)));
+                    found
+                }
+                Step::Nth(position) => before
+                    .and_then(|found| found.get(*position).copied())
+                    .into_iter()
+                    .collect(),
+                Step::Last => before
+                    .and_then(|found| found.last().copied())
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        found.unwrap_or_default()
+    }
+
+    /// The only element `steps` lead to.
+    pub(super) fn find(&self, steps: &[Step]) -> Result<&Element, String> {
+        match *self.find_all(steps) {
             [] => Err("nothing on the screen matches".to_owned()),
             [element] => Ok(element),
             ref several => Err(format!("{} elements match", several.len())),
         }
     }
 
-    /// `found` without the elements that contain another of them: a container repeats the text
-    /// of what's inside.
-    fn innermost<'a>(&self, found: &[&'a Element]) -> Vec<&'a Element> {
+    fn matching<'a>(&self, elements: &[&'a Element], by: &By) -> Vec<&'a Element> {
+        let those = |matches: &dyn Fn(&Element) -> bool| -> Vec<&'a Element> {
+            elements
+                .iter()
+                .filter(|element| matches(element))
+                .copied()
+                .collect()
+        };
+        match by {
+            By::TestId(id) => {
+                let found =
+                    those(&|element| !element.identifier.is_empty() && id.is(&element.identifier));
+                // A native field can repeat the testID of the view it's in.
+                self.innermost(&found, |outer, inner| outer.identifier == inner.identifier)
+            }
+            By::Text(text) | By::Label(text) => {
+                let found = those(&|element| !element.label.is_empty() && text.is(&element.label));
+                self.innermost(&found, |_, _| true)
+            }
+            By::Placeholder(text) => {
+                those(&|element| !element.placeholder.is_empty() && text.is(&element.placeholder))
+            }
+            By::Value(text) => {
+                those(&|element| !element.value.is_empty() && text.is(&element.value))
+            }
+            By::Role(role) => those(&|element| element.kind == *role || element.role() == role),
+            By::SomeText(text) => self.innermost(&showing(elements, text), |_, _| true),
+            By::Button(text) => {
+                let buttons = those(&|element| matches!(element.kind.as_str(), "button" | "link"));
+                let named = self.innermost(&showing(&buttons, text), |_, _| true);
+                // In React Native, something that takes a press has no role unless it's given one.
+                if named.is_empty() {
+                    self.innermost(&showing(elements, text), |_, _| true)
+                } else {
+                    named
+                }
+            }
+        }
+    }
+
+    /// `found` without the elements that contain another of them that's the `same`: a container
+    /// repeats the text of what's inside.
+    fn innermost<'a>(
+        &self,
+        found: &[&'a Element],
+        same: impl Fn(&Element, &Element) -> bool,
+    ) -> Vec<&'a Element> {
         found
             .iter()
-            .filter(|outer| !found.iter().any(|inner| self.contains(outer, inner)))
+            .filter(|outer| {
+                !found
+                    .iter()
+                    .any(|inner| self.contains(outer, inner) && same(outer, inner))
+            })
             .copied()
             .collect()
     }
 
     fn contains(&self, outer: &Element, inner: &Element) -> bool {
-        let mut parent = inner.parent;
-        while let Some(index) = parent {
-            if index == outer.index {
-                return true;
-            }
-            parent = self
-                .elements
-                .iter()
-                .find(|element| element.index == index)
-                .and_then(|element| element.parent);
-        }
-        false
+        std::iter::successors(inner.parent, |&parent| self.elements[parent].parent)
+            .any(|parent| parent == outer.position)
     }
 
-    pub(super) fn shows(&self, text: &str) -> bool {
+    fn has_text(&self, element: &Element, matches: impl Fn(&str) -> bool) -> bool {
         self.elements
             .iter()
-            .any(|element| element.label.contains(text) || element.value.contains(text))
+            .filter(|inner| {
+                inner.shown && (inner.position == element.position || self.contains(element, inner))
+            })
+            .any(|inner| matches(&inner.label) || matches(&inner.value))
+    }
+
+    /// Whether `element`, or something inside it, shows `text` among others.
+    pub(super) fn shows_in(&self, element: &Element, text: &TextPattern) -> bool {
+        self.has_text(element, |shown| text.is_in(shown))
+    }
+
+    pub(super) fn shows(&self, text: &TextPattern) -> bool {
+        self.elements.iter().any(|element| {
+            element.shown && (text.is_in(&element.label) || text.is_in(&element.value))
+        })
     }
 
     /// How `agent-device` names the element, valid only while the screen stays as it was read.
@@ -142,7 +253,7 @@ impl Screen {
     /// The texts on the screen, to tell what a failed test was looking at.
     pub(super) fn describe(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
-        for element in &self.elements {
+        for element in self.elements.iter().filter(|element| element.shown) {
             let id = match element.identifier.as_str() {
                 "" => String::new(),
                 id => format!(" #{id}"),
@@ -157,32 +268,59 @@ impl Screen {
 }
 
 impl Element {
-    fn read(node: &Value) -> Self {
+    fn read(node: &Value, position: usize, parent: Option<usize>, whole: Option<Frame>) -> Self {
         let text = |name: &str| node[name].as_str().unwrap_or_default().to_owned();
+        let frame = Frame::read(node);
+        let kind = text("kind");
+        let placeholder = text("placeholder");
+        let mut value = text("value");
+        // iOS gives the placeholder of an empty field as its content.
+        if value == placeholder {
+            value.clear();
+        }
         Self {
-            index: node["index"].as_u64().unwrap_or(u64::MAX),
-            parent: node["parentIndex"].as_u64(),
-            kind: text("kind"),
+            position,
+            parent,
+            shown: kind != "key" && whole.is_none_or(|whole| frame.overlaps(whole)),
+            kind,
             reference: text("ref"),
             identifier: text("identifier"),
             label: text("label"),
-            value: text("value"),
-            ready: node["enabled"] != false && node["hittable"] != false,
-            frame: frame(node),
+            value,
+            placeholder,
+            enabled: node["enabled"] != false,
+            uncovered: node["hittable"] != false,
+            selected: node["selected"] == true,
+            frame,
+        }
+    }
+
+    fn is_field(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "text-field" | "secure-text-field" | "search-field" | "text-view"
+        )
+    }
+
+    fn role(&self) -> &str {
+        if self.is_field() {
+            "textbox"
+        } else {
+            &self.kind
         }
     }
 
     /// Whether it's enabled and nothing covers it.
     pub(super) const fn is_ready(&self) -> bool {
-        self.ready
+        self.enabled && self.uncovered
     }
 
     /// What it shows: a field's content, or its text.
     pub(super) fn text(&self) -> &str {
-        if self.value.is_empty() {
-            &self.label
-        } else {
+        if self.is_field() || self.label.is_empty() {
             &self.value
+        } else {
+            &self.label
         }
     }
 
@@ -194,11 +332,32 @@ impl Element {
     }
 }
 
+impl Frame {
+    fn read(node: &Value) -> Self {
+        let side = |name: &str| node["rect"][name].as_f64().unwrap_or_default();
+        Self {
+            x: side("x"),
+            y: side("y"),
+            width: side("width"),
+            height: side("height"),
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+}
+
 /// The elements with `text`; when some have only that text, those.
-fn showing<'a>(elements: impl Iterator<Item = &'a Element>, text: &str) -> Vec<&'a Element> {
+fn showing<'a>(elements: &[&'a Element], text: &str) -> Vec<&'a Element> {
     let text = text.to_lowercase();
     let found: Vec<_> = elements
+        .iter()
         .filter(|element| element.label.to_lowercase().contains(&text))
+        .copied()
         .collect();
     let exact: Vec<_> = found
         .iter()
@@ -206,14 +365,6 @@ fn showing<'a>(elements: impl Iterator<Item = &'a Element>, text: &str) -> Vec<&
         .copied()
         .collect();
     if exact.is_empty() { found } else { exact }
-}
-
-fn frame(node: &Value) -> [f64; 4] {
-    ["x", "y", "width", "height"].map(|side| node["rect"][side].as_f64().unwrap_or_default())
-}
-
-fn overlap(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
 #[cfg(test)]
@@ -238,16 +389,23 @@ mod tests {
         Screen::read(&json!({"nodes": all, "refsGeneration": 7})).unwrap()
     }
 
-    fn found(screen: &Screen, target: &Target) -> Result<String, String> {
-        screen.find(target).map(|element| screen.reference(element))
+    fn found(screen: &Screen, by: By) -> Result<String, String> {
+        screen
+            .find(&[Step::Find(by)])
+            .map(|element| screen.reference(element))
+    }
+
+    fn labels<'a>(screen: &'a Screen, steps: &[Step]) -> Vec<&'a str> {
+        let found = screen.find_all(steps).into_iter();
+        found.map(|element| element.label.as_str()).collect()
     }
 
     #[test]
     fn elements_are_named_by_test_id_or_text() {
-        assert_eq!(Target::parse("#save"), Ok(Target::Id("save".into())));
-        assert_eq!(Target::parse("text=Save"), Ok(Target::Text("Save".into())));
+        assert!(matches!(By::parse("#save"), Ok(By::TestId(id)) if id.is("save")));
+        assert!(matches!(By::parse("text=Save"), Ok(By::SomeText(text)) if text == "Save"));
         for selector in ["button.save", "#", "text=", ""] {
-            assert!(Target::parse(selector).is_err(), "{selector}");
+            assert!(By::parse(selector).is_err(), "{selector}");
         }
     }
 
@@ -258,8 +416,8 @@ mod tests {
             node(2, Some(1), "other", "", "", 0.0),
             node(3, Some(2), "text", "", "Save invoice", 0.0),
         ]);
-        let button = Target::Button("save".into());
-        assert_eq!(found(&screen, &button).as_deref(), Ok("@e4~s7"));
+        let button = By::Button("save".into());
+        assert_eq!(found(&screen, button).as_deref(), Ok("@e4~s7"));
     }
 
     #[test]
@@ -269,8 +427,8 @@ mod tests {
             node(2, Some(0), "button", "", "Save as draft", 40.0),
             node(3, Some(0), "button", "", "Save", 80.0),
         ]);
-        let button = Target::Button("Save".into());
-        assert_eq!(found(&screen, &button).as_deref(), Ok("@e4~s7"));
+        let button = By::Button("Save".into());
+        assert_eq!(found(&screen, button).as_deref(), Ok("@e4~s7"));
     }
 
     #[test]
@@ -279,10 +437,10 @@ mod tests {
             node(1, Some(0), "button", "row", "Delete", 0.0),
             node(2, Some(0), "button", "row", "Delete", 40.0),
         ]);
-        for target in [Target::Button("Delete".into()), Target::Id("row".into())] {
-            assert_eq!(found(&screen, &target), Err("2 elements match".to_owned()));
+        for by in [By::Button("Delete".into()), By::TestId("row".into())] {
+            assert_eq!(found(&screen, by), Err("2 elements match".to_owned()));
         }
-        assert!(found(&screen, &Target::Text("Edit".into())).is_err());
+        assert!(found(&screen, By::Text("Edit".into())).is_err());
     }
 
     #[test]
@@ -292,8 +450,53 @@ mod tests {
             node(2, Some(0), "key", "", "intro", 0.0),
             node(3, Some(0), "text", "", "Inside", 0.0),
         ]);
-        assert!(screen.shows("Inside"));
-        assert!(!screen.shows("Above"));
-        assert!(!screen.shows("intro"));
+        assert!(screen.shows(&"Inside".into()));
+        assert!(!screen.shows(&"Above".into()));
+        assert!(!screen.shows(&"intro".into()));
+    }
+
+    #[test]
+    fn steps_narrow_what_was_found() {
+        let screen = screen(&[
+            node(1, Some(0), "scroll-view", "list", "", 0.0),
+            node(2, Some(1), "other", "row-1", "Coffee, Paid", 0.0),
+            node(3, Some(2), "text", "row-1-name", "Coffee", 0.0),
+            node(4, Some(1), "other", "row-2", "Tea, Due", 40.0),
+            node(5, Some(4), "text", "row-2-name", "Tea", 40.0),
+            node(6, Some(0), "text", "", "Tea", 80.0),
+        ]);
+        let list = Step::Find(By::Role("scroll-view".into()));
+        let rows = || {
+            let id = regex::Regex::new(r"^row-\d$").unwrap();
+            Step::Find(By::TestId(id.into()))
+        };
+        assert_eq!(labels(&screen, &[rows()]), ["Coffee, Paid", "Tea, Due"]);
+        assert_eq!(
+            labels(&screen, &[rows(), Step::WithText("Tea".into())]),
+            ["Tea, Due"]
+        );
+        assert_eq!(
+            labels(&screen, &[rows(), Step::Named("Tea, Due".into())]),
+            ["Tea, Due"]
+        );
+        assert_eq!(labels(&screen, &[rows(), Step::Nth(0)]), ["Coffee, Paid"]);
+        assert_eq!(labels(&screen, &[rows(), Step::Last]), ["Tea, Due"]);
+        assert!(labels(&screen, &[rows(), Step::Nth(2)]).is_empty());
+        let tea = Step::Find(By::Text("Tea".into()));
+        assert_eq!(labels(&screen, std::slice::from_ref(&tea)).len(), 2);
+        assert_eq!(labels(&screen, &[list, tea]).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_field_doesnt_have_its_placeholder_as_content() {
+        let field = |value: &str| {
+            let mut field = node(1, Some(0), "text-field", "name", "Name", 0.0);
+            field["placeholder"] = "Your name".into();
+            field["value"] = value.into();
+            screen(&[field])
+        };
+        let name = [Step::Find(By::Role("textbox".into()))];
+        assert_eq!(field("Your name").find(&name).unwrap().text(), "");
+        assert_eq!(field("Ana").find(&name).unwrap().text(), "Ana");
     }
 }

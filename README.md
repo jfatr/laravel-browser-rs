@@ -179,6 +179,71 @@ for the case's requests to finish before it resets the case. Plain
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
 Chromium installed to check header separation and both example backends.
 
+## Mobile apps
+
+A test can drive an iOS app, such as an Expo or React Native one, in the simulator. The app
+talks to the test's own application, so its rows, its fakes and its clock apply as they do in
+the browser. A file the app uploads to S3 through a temporary URL lands in the fake disk:
+
+```rust
+use std::sync::LazyLock;
+use laravel::testing::prelude::*;
+use laravel_browser::{MobileApp, OpensMobileApp};
+
+static APP: LazyLock<MobileApp> =
+    LazyLock::new(|| MobileApp::ios("../app/build/Shop.app", "shop-tests"));
+
+#[laravel::test]
+async fn an_invoice_is_uploaded(app: Application) -> laravel::Result<()> {
+    let disk = laravel::storage::fake("s3")?;
+
+    let mobile = app.mobile(&APP).await;
+    mobile.fill("#invoice-name", "january.pdf").await;
+    mobile.press("Upload").await;
+    mobile.assert_see("Invoice received").await;
+
+    disk.assert_exists("invoices/january.pdf").await;
+    Ok(())
+}
+```
+
+It needs a Mac with Xcode, and [agent-device](https://agent-device.dev) (Node), tested with
+0.21:
+
+```shell
+npm install -g agent-device
+xcrun simctl create shop-tests "iPhone 17"
+```
+
+- **Give the tests a simulator of their own.** Each test starts with the app newly installed,
+  and that erases the whole keychain of the simulator, with the sessions of its other apps.
+- Build the app for the simulator, with its JavaScript inside, and with `http://localhost:9898`
+  as the URL of its API. Another port goes in `.api_port(port)`. The app must allow local
+  networking (`NSAllowsLocalNetworking`), as Expo's do.
+- That port leads to one test at a time, so tests with the app run one after another, also
+  across processes. Other tests still run at the same time.
+- `click`, `fill` and `text` take a `testID` (`#invoice-name`) or a text (`text=Paid`). For
+  more, `get_by_test_id`, `get_by_text`, `get_by_role` and the others give a locator, which
+  can look inside, filter, count and assert: `mobile.get_by_test_id("row").with_text("INV-1")`.
+  Texts can be a `Regex`.
+- `mobile.agent_device(&["back"])` runs any other command of the driver.
+
+To run the same steps against PHP and Rust, write them in a function that takes a
+`&Mobile<S>`, and open the app with `APP.connect(&url)` or, for a pool of servers,
+`APP.connect_case(&url, &case_id)`. PHP's own fakes have to answer uploads there: only a Rust
+application served by the test has its fake disks reachable by the app.
+
+What it doesn't do: Android; WebSockets through the port; push notifications; the clock of the
+phone, which stays real when the test travels in time; signing the app in, as `acting_as`
+doesn't reach it. What the app sends to other services, such as analytics, still goes to them.
+
+The crate's own check builds a small app and runs one scenario against both backends:
+
+```shell
+xcrun simctl create laravel-browser "iPhone 17"
+cargo test --locked --test mobile -- --ignored
+```
+
 ## JavaScript coverage for test impact analysis
 
 When `LARAVEL_TIA_JS_COVERAGE_DIR` is set, as `laravel-testing-rs` does while it

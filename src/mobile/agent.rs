@@ -50,9 +50,20 @@ impl Agent {
 
     /// Run one command and return the `data` of its answer.
     pub(super) async fn run(&self, command: &[&str]) -> Result<Value, String> {
+        self.answer(command, self.arguments(command)).await
+    }
+
+    /// Run a command that ends with `text`, which can start with a hyphen.
+    pub(super) async fn input(&self, command: &[&str], text: &str) -> Result<(), String> {
+        let mut arguments = self.arguments(command);
+        arguments.extend(["--".to_owned(), text.to_owned()]);
+        self.answer(command, arguments).await.map(drop)
+    }
+
+    async fn answer(&self, command: &[&str], arguments: Vec<String>) -> Result<Value, String> {
         let name = command.first().copied().unwrap_or_default();
         let running = tokio::process::Command::new(&self.executable)
-            .args(self.arguments(command))
+            .args(arguments)
             .env(
                 "AGENT_DEVICE_SESSION_IDLE_TIMEOUT_MS",
                 SESSION_IDLE_TIMEOUT_MS,
