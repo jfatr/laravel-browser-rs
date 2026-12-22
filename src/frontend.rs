@@ -3,13 +3,14 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderName;
 use tokio::sync::OnceCell;
 
 use crate::bridge::{self, Routing};
-use crate::{Error, driver, loopback, machine};
+use crate::{Error, driver, idle, loopback, machine};
 
 const DEFAULT_BRIDGE_PORT: u16 = 9899;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -38,9 +39,12 @@ const INHERITED_VARIABLES: [&str; 6] = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP",
 ///
 /// The first test that browses starts the command, detached, with only `PATH`, `HOME`, the temp
 /// and locale variables and the ones set here, then waits until `ready_path` answers. Later
-/// tests and later runs reuse it while the port answers. The frontend reaches each test's own
-/// application through a bridge on [`bridge_port`](Self::bridge_port), which reads the test's
-/// lane from the host the browser opened, `<subdomain>-w<port>.localhost`.
+/// tests and later runs reuse it while the port answers. On Unix it stops by itself once no test
+/// process has used it for the [`idle_timeout`](Self::idle_timeout).
+///
+/// The frontend reaches each test's own application through a bridge on
+/// [`bridge_port`](Self::bridge_port), which reads the test's lane from the host the browser
+/// opened, `<subdomain>-w<port>.localhost`.
 #[derive(Debug, Clone)]
 pub struct Frontend {
     pub(crate) directory: PathBuf,
@@ -55,8 +59,9 @@ pub struct Frontend {
     pub(crate) subdomain: String,
     pub(crate) routing: Routing,
     pub(crate) log: Option<PathBuf>,
+    idle_timeout: Duration,
     prebuilt_next: bool,
-    started: OnceCell<()>,
+    started: OnceCell<Option<Arc<idle::InUse>>>,
 }
 
 impl Frontend {
@@ -80,6 +85,7 @@ impl Frontend {
                 forward_lane_host: false,
             },
             log: None,
+            idle_timeout: idle::default_timeout(),
             prebuilt_next: false,
             started: OnceCell::new(),
         }
@@ -142,6 +148,16 @@ impl Frontend {
     #[must_use]
     pub fn ready_path(mut self, path: impl Into<String>) -> Self {
         self.ready_path = path.into();
+        self
+    }
+
+    /// How long the frontend keeps running after the last test process that used it ends, for the
+    /// next one to reuse it. Defaults to five minutes, or 30 seconds when the `CI` variable is
+    /// set. It applies to a frontend this process starts, not to one already running, and only
+    /// on Unix: elsewhere the frontend runs until you stop it.
+    #[must_use]
+    pub const fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
         self
     }
 
@@ -227,7 +243,18 @@ impl Frontend {
         .await
     }
 
-    async fn start(&self, base: &Path) -> Result<(), Error> {
+    /// Starts the frontend or takes the one running, and keeps it from being stopped as idle.
+    async fn start(&self, base: &Path) -> Result<Option<Arc<idle::InUse>>, Error> {
+        // From before the first probe, so the frontend isn't stopped between answering and use.
+        let in_use = self
+            .executable
+            .is_some()
+            .then(|| Arc::new(idle::InUse::start(self.port)));
+        self.serve(base).await?;
+        Ok(in_use)
+    }
+
+    async fn serve(&self, base: &Path) -> Result<(), Error> {
         let probe = self.probe_url();
         let directory = base.join(&self.directory);
         let identity = self
@@ -321,7 +348,7 @@ impl Frontend {
             .stderr(errors);
         detach(&mut command);
 
-        let child = command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             format!(
                 "couldn't run `{executable}` in {}: {error}",
                 directory.display()
@@ -330,6 +357,12 @@ impl Frontend {
         let marker = format!("{}\n{}", child.id(), identity);
         write_private(&self.marker_path(), &marker)
             .map_err(|error| format!("couldn't record the frontend's process: {error}"))?;
+        if let Err(error) = idle::watch(child.id(), self.port, self.idle_timeout) {
+            let _ = child.kill();
+            return Err(format!(
+                "couldn't start the process that stops the frontend when idle: {error}"
+            ));
+        }
         Ok(child)
     }
 
