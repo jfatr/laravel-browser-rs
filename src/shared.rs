@@ -120,6 +120,14 @@ mod tests {
         use super::*;
         use std::io::{ErrorKind, Read, Write};
         use std::net::TcpStream;
+        use std::sync::{Mutex, MutexGuard, PoisonError};
+
+        /// Each test here runs two Chromium processes. On a small machine, all of them at once
+        /// would slow the crate's other tests past their time limits.
+        fn one_at_a_time() -> MutexGuard<'static, ()> {
+            static TURN: Mutex<()> = Mutex::new(());
+            TURN.lock().unwrap_or_else(PoisonError::into_inner)
+        }
 
         fn ps(columns: &str) -> String {
             let output = Command::new("ps").args(["-axo", columns]).output().unwrap();
@@ -175,6 +183,7 @@ mod tests {
                     return found;
                 }
                 assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
 
@@ -216,6 +225,7 @@ mod tests {
 
         #[test]
         fn only_simultaneous_clients_start_another_chromium() {
+            let _turn = one_at_a_time();
             let browser = SharedChromium::launch_up_to(2).unwrap();
             for _ in 0..2 {
                 drop(connected(request(&browser)));
@@ -235,6 +245,7 @@ mod tests {
 
         #[test]
         fn a_chromium_slow_to_start_leaves_its_client_to_the_first_and_serves_later_ones() {
+            let _turn = one_at_a_time();
             let browser = SharedChromium::launch_up_to(2).unwrap();
             let _first = connected(request(&browser));
             let second = request(&browser);
@@ -261,6 +272,7 @@ mod tests {
 
         #[test]
         fn a_client_is_not_left_waiting_when_its_chromium_stops() {
+            let _turn = one_at_a_time();
             let browser = SharedChromium::launch_up_to(2).unwrap();
             let _first = connected(request(&browser));
             drop(connected(request(&browser)));
@@ -278,6 +290,7 @@ mod tests {
 
         #[test]
         fn the_process_list_never_shows_the_endpoint() {
+            let _turn = one_at_a_time();
             let browser = SharedChromium::launch_up_to(2).unwrap();
             let _clients = [(); 2].map(|()| connected(request(&browser)));
             assert_eq!(workers(&browser).len(), 1);
@@ -288,6 +301,7 @@ mod tests {
 
         #[test]
         fn every_chromium_stops_with_the_owner() {
+            let _turn = one_at_a_time();
             let browser = SharedChromium::launch_up_to(2).unwrap();
             let _clients = [(); 2].map(|()| connected(request(&browser)));
             let worker = workers(&browser).pop().unwrap();
