@@ -21,6 +21,8 @@ const ISTANBUL_ON_PAGEHIDE: &str = "addEventListener('pagehide', () => { \
     } \
 });";
 const MAP_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long one page may take to hand over its coverage and save it.
+pub(crate) const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How many sources one page saves at once, from fetching the map to writing the file.
 const SOURCES_AT_ONCE: usize = 8;
 
@@ -143,11 +145,28 @@ pub(crate) async fn finish(pages: Vec<CoveredPage>, pending: Option<PathBuf>) {
     let Some(output) = output() else {
         return;
     };
-    // One page at a time: each holds every script it ran in memory until it is saved.
-    for covered in pages {
-        save(output, collect(covered).await).await;
-    }
+    save_each(output, pages.into_iter().map(collect), PAGE_TIMEOUT).await;
     settle(pending);
+}
+
+/// Saves the pages one at a time, because each holds every script it ran in memory until it is saved.
+///
+/// Each has `limit` for itself: a page that hangs loses its own coverage, never that of the others.
+async fn save_each<F>(output: &Output, pages: impl Iterator<Item = F>, limit: std::time::Duration)
+where
+    F: Future<Output = Collected>,
+{
+    for page in pages {
+        let saved = tokio::time::timeout(limit, async { save(output, page.await).await }).await;
+        if saved.is_err() {
+            let reason = format!(
+                "saving a page's JavaScript coverage took longer than {}s",
+                limit.as_secs()
+            );
+            eprintln!("laravel-browser: {reason}; this test is marked incomplete");
+            mark(output, &reason);
+        }
+    }
 }
 
 /// Reads everything `covered` recorded out of the browser.
@@ -729,6 +748,47 @@ mod tests {
         assert_eq!(highest.load(Ordering::SeqCst), SOURCES_AT_ONCE);
         assert_eq!(files(&output.sources, "").len(), urls.len());
         assert!(files(&output.coverage, "incomplete-").is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_page_has_the_whole_time_limit_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let limit = std::time::Duration::from_millis(1000);
+        // Each page takes more than half the limit, so together they go over it.
+        let (port, server) = serve(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            "{}".to_string()
+        })
+        .await;
+        let urls: Vec<String> = (0..3)
+            .map(|script| format!("http://127.0.0.1:{port}/{script}.js"))
+            .collect();
+        let pages = urls.iter().map(|url| {
+            std::future::ready(page(vec![entry(url, "a()")], &[(url.as_str(), "a.map")]))
+        });
+        save_each(&output, pages, limit).await;
+        server.abort();
+        assert_eq!(files(&output.sources, "").len(), 3);
+        assert!(files(&output.coverage, "incomplete-").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_that_hangs_marks_the_gap_and_the_next_one_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let pages = [true, false].into_iter().map(|hangs| async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            page(vec![entry("app.js", "a()")], &[("app.js", "")])
+        });
+        save_each(&output, pages, std::time::Duration::from_millis(500)).await;
+        let gaps = files(&output.coverage, "incomplete-");
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("longer than"));
+        assert_eq!(files(&output.coverage, "v8-").len(), 1);
+        assert_eq!(files(&output.sources, "").len(), 1);
     }
 
     #[tokio::test]
