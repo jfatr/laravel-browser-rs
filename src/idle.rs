@@ -38,26 +38,29 @@ pub(crate) fn default_timeout() -> Duration {
     }
 }
 
-/// Where a watcher listens, and the token that tells it from another server on that port.
+/// Where a watcher listens, the token that tells it from another server on that port, and its
+/// process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Address {
     port: u16,
     token: String,
+    pid: u32,
 }
 
 impl Address {
     pub(crate) fn parse(line: &str) -> Option<Self> {
-        let (port, token) = line.trim_end().split_once(' ')?;
+        let mut parts = line.trim_end().split(' ');
         Some(Self {
-            port: port.parse().ok()?,
-            token: token.to_owned(),
+            port: parts.next()?.parse().ok()?,
+            token: parts.next()?.to_owned(),
+            pid: parts.next()?.parse().ok()?,
         })
     }
 }
 
 impl std::fmt::Display for Address {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.port, self.token)
+        write!(f, "{} {} {}", self.port, self.token, self.pid)
     }
 }
 
@@ -102,8 +105,8 @@ impl Stopping {
 pub(crate) enum Lease {
     Held(InUse),
     Stopping(Stopping),
-    /// Something listens there and doesn't answer.
-    Silent,
+    /// The watcher, the process with this pid, is there and doesn't answer.
+    Silent(u32),
     /// Nothing will stop the frontend: its watcher isn't there.
     Unwatched,
 }
@@ -118,7 +121,9 @@ pub(crate) async fn lease(address: &Address) -> Lease {
         Ok::<_, io::Error>((answer, connection))
     };
     match tokio::time::timeout(ANSWER_TIMEOUT, exchange).await {
-        Err(_) => Lease::Silent,
+        Err(_) if machine::is_alive(&address.pid.to_string()) => Lease::Silent(address.pid),
+        // The watcher is gone, and the port is somebody else's now.
+        Err(_) => Lease::Unwatched,
         Ok(Ok((answer, connection))) if answer == "held" => Lease::Held(InUse(connection)),
         Ok(Ok((answer, connection))) if answer == "stopping" => {
             Lease::Stopping(Stopping(connection))
@@ -302,7 +307,7 @@ mod tests {
         /// Whether the script's first process is there.
         fn runs(&self) -> bool {
             self.marker()
-                .is_some_and(|marker| crate::frontend::is_alive(&marker[0]))
+                .is_some_and(|marker| machine::is_alive(&marker[0]))
         }
     }
 
@@ -475,17 +480,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_suspended_watcher_is_not_taken_for_a_gone_one() {
+        /// Resumes the process when this drops, also when the test fails.
+        struct Suspended(String);
+
+        impl Drop for Suspended {
+            fn drop(&mut self) {
+                signal("-CONT", &self.0);
+            }
+        }
+
+        fn signal(name: &str, pid: &str) {
+            let mut kill = Command::new("kill");
+            assert!(kill.args([name, pid]).status().unwrap().success());
+        }
+
+        let site = Site::new();
+        // Not asked for a frontend yet, so only its own process tells that it is there.
+        let (_watcher, _in_use) = site.watcher(Duration::MAX).await;
+        let address = site.address();
+        let suspended = Suspended(address.pid.to_string());
+        signal("-STOP", &suspended.0);
+        assert!(matches!(lease(&address).await, Lease::Silent(_)));
+        drop(suspended);
+        held(&address).await;
+    }
+
+    #[tokio::test]
     async fn another_server_on_the_port_is_no_watcher() {
+        let mut ended = Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let address = Address::parse(&format!("{port} token")).unwrap();
+        let address = Address::parse(&format!("{port} token {}", ended.id())).unwrap();
         // The system accepts the connection, and nobody answers it.
-        assert!(matches!(lease(&address).await, Lease::Silent));
+        assert!(matches!(lease(&address).await, Lease::Unwatched));
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
+        let asked = Instant::now();
         assert!(matches!(lease(&address).await, Lease::Unwatched));
+        assert!(asked.elapsed() < ANSWER_TIMEOUT, "it waited for an answer");
     }
 }

@@ -2,7 +2,7 @@
 // no test process has used it for that long. It is the only one that does either, so there is
 // never a frontend without somebody to stop it.
 //
-// It prints `<port> <token>`, then reads from stdin one line of JSON with the command to run and
+// It prints its address, `<port> <token> <its pid>`, then reads from stdin one line of JSON with the command to run and
 // the frontend's identity. The marker is the file where other processes find it.
 //
 // Each process using the frontend keeps a connection open here. The system closes it when the
@@ -21,6 +21,7 @@ const GRACE_MS = 5000;
 
 // Each user's connection, and whether it asked for the stop.
 const users = new Map();
+let address;
 let frontend;
 let idle;
 let stopping = false;
@@ -48,7 +49,7 @@ const end = async reason => {
     for (const socket of users.keys()) socket.write(`${reason}\n`);
     if (!(await ends('SIGTERM', GRACE_MS))) await ends('SIGKILL', 1000);
     try {
-        if (fs.readFileSync(marker, 'utf8').endsWith(token)) fs.unlinkSync(marker);
+        if (fs.readFileSync(marker, 'utf8').endsWith(address)) fs.unlinkSync(marker);
     } catch {
         // It is gone, or it stays and leads nowhere.
     }
@@ -86,7 +87,10 @@ const listener = net.createServer(socket => {
         if (users.delete(socket)) update();
     });
 });
-listener.listen(0, '127.0.0.1', () => console.log(`${listener.address().port} ${token}`));
+listener.listen(0, '127.0.0.1', () => {
+    address = `${listener.address().port} ${token} ${process.pid}`;
+    console.log(address);
+});
 // Its reader goes away after the first line.
 process.stdout.on('error', () => {});
 
@@ -103,8 +107,7 @@ const launch = ({ command, args, cwd, env, identity }) => {
         if (!frontend.pid) return;
         // The process that asked for this may be gone, so nobody may see the marker half written.
         const beside = `${marker}.${token}`;
-        const record = `${frontend.pid}\n${identity}\n${listener.address().port} ${token}`;
-        fs.writeFileSync(beside, record, { mode: 0o600, flag: 'wx' });
+        fs.writeFileSync(beside, `${frontend.pid}\n${identity}\n${address}`, { mode: 0o600, flag: 'wx' });
         fs.renameSync(beside, marker);
     } catch (error) {
         failed(error);

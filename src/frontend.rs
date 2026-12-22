@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -255,6 +255,8 @@ impl Frontend {
         // In use first, so it isn't stopped between answering and use.
         if let idle::Lease::Held(in_use) = self.lease().await
             && answers(&probe).await
+            // Otherwise what answers may be another one, started since.
+            && in_use.ended().is_none()
         {
             self.check_ours(&identity)?;
             return Ok(Running::new(Some(in_use)));
@@ -279,13 +281,14 @@ impl Frontend {
             .map_err(unavailable)?;
         let deadline = Instant::now() + self.timeout;
         while Instant::now() < deadline {
+            let answered = answers(&probe).await;
             if let Some(reason) = started.ended() {
                 return Err(unavailable(format!(
                     "{reason} (`{executable}` in {})",
                     directory.display()
                 )));
             }
-            if answers(&probe).await {
+            if answered {
                 return Ok(Running::new(started.in_use()));
             }
             tokio::time::sleep(PROBE_INTERVAL).await;
@@ -306,11 +309,11 @@ impl Frontend {
             let in_use = match self.lease().await {
                 idle::Lease::Held(in_use) => Some(in_use),
                 idle::Lease::Unwatched => None,
-                idle::Lease::Silent if Instant::now() < deadline => continue,
-                idle::Lease::Silent => {
-                    return Err(unavailable(
-                        "the process that stops it when idle doesn't answer",
-                    ));
+                idle::Lease::Silent(_) if Instant::now() < deadline => continue,
+                idle::Lease::Silent(pid) => {
+                    return Err(unavailable(&format!(
+                        "process {pid}, which stops it when idle, doesn't answer"
+                    )));
                 }
                 idle::Lease::Stopping(stopping) => {
                     tokio::time::timeout(STOP_TIMEOUT, stopping.ended())
@@ -319,7 +322,14 @@ impl Frontend {
                     continue;
                 }
             };
-            if answers(probe).await {
+            let answered = answers(probe).await;
+            if in_use
+                .as_ref()
+                .is_some_and(|in_use| in_use.ended().is_some())
+            {
+                continue;
+            }
+            if answered {
                 self.check_ours(identity)?;
                 return Ok(Some(Running::new(in_use)));
             }
@@ -339,10 +349,11 @@ impl Frontend {
                 continue;
             }
             while Instant::now() < deadline {
+                let answered = answers(probe).await;
                 if in_use.ended().is_some() {
                     continue 'look;
                 }
-                if answers(probe).await {
+                if answered {
                     self.check_ours(identity)?;
                     return Ok(Some(Running::new(Some(in_use))));
                 }
@@ -366,14 +377,9 @@ impl Frontend {
 
     /// Tell the running frontend's watcher, if there is one, that this process uses it.
     async fn lease(&self) -> idle::Lease {
-        let Marker { pid, watcher, .. } = self.marker();
-        let Some(watcher) = watcher else {
-            return idle::Lease::Unwatched;
-        };
-        match idle::lease(&watcher).await {
-            // Left by a frontend that ended, and the port is somebody else's now.
-            idle::Lease::Silent if !is_alive(&pid) => idle::Lease::Unwatched,
-            lease => lease,
+        match self.marker().watcher {
+            Some(watcher) => idle::lease(&watcher).await,
+            None => idle::Lease::Unwatched,
         }
     }
 
@@ -460,7 +466,7 @@ impl Frontend {
             identity,
             watcher,
         } = self.marker();
-        let alive = is_alive(&pid);
+        let alive = machine::is_alive(&pid);
         // A watcher removes its own when what the frontend started has ended too.
         if !alive && watcher.is_none() {
             let _ = std::fs::remove_file(self.marker_path());
@@ -609,30 +615,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })
-}
-
-#[cfg(unix)]
-pub(crate) fn is_alive(pid: &str) -> bool {
-    pid.parse::<u32>().is_ok()
-        && Command::new("kill")
-            .args(["-0", pid])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_alive(pid: &str) -> bool {
-    pid.parse::<u32>().is_ok()
-        && Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .split_whitespace()
-                    .any(|word| word == pid)
-            })
 }
 
 async fn answers(url: &str) -> bool {

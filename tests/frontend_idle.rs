@@ -181,4 +181,7 @@ fn a_frontend_that_never_answers_does_not_get_in_the_way() {
     FAILING.cut_short("never answers");
     let together = [run("corrected", false), run("corrected", false)];
     assert_eq!(together.map(passes), [true; 2]);
+    eventually("the frontend still runs with nobody using it", || {
+        !FAILING.answers()
+    });
 }
