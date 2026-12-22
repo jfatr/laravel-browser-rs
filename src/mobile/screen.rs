@@ -108,18 +108,24 @@ impl Screen {
             .ok_or("agent-device answered without the screen's elements")?;
         // Android tells whether each element is visible; on iOS the first one is the screen.
         let whole = nodes.first().map(Frame::read);
-        let elements = nodes
-            .iter()
-            .enumerate()
-            .map(|(position, node)| {
-                let parent = node["parentIndex"].as_u64().and_then(|parent| {
-                    nodes[..position]
-                        .iter()
-                        .rposition(|node| node["index"].as_u64() == Some(parent))
-                });
-                Element::read(node, position, parent, whole)
-            })
-            .collect();
+        let mut elements: Vec<Element> = Vec::with_capacity(nodes.len());
+        for (position, node) in nodes.iter().enumerate() {
+            let parent = node["parentIndex"].as_u64().and_then(|parent| {
+                nodes[..position]
+                    .iter()
+                    .rposition(|node| node["index"].as_u64() == Some(parent))
+            });
+            let mut element = Element::read(node, position, parent, whole);
+            // agent-device leaves out a text that repeats the one around it: the only card of a list
+            // has that of the whole list.
+            if node["inheritsLabel"] == true {
+                let outer = std::iter::successors(parent, |&parent| elements[parent].parent)
+                    .map(|parent| &elements[parent].label)
+                    .find(|label| !label.is_empty());
+                element.label = outer.cloned().unwrap_or_default();
+            }
+            elements.push(element);
+        }
         Ok(Self {
             elements,
             generation: data["refsGeneration"].as_u64(),
@@ -512,6 +518,28 @@ mod tests {
         ]);
         let button = By::Button("save".into());
         assert_eq!(found(&screen, button).as_deref(), Ok("@e4~s7"));
+    }
+
+    #[test]
+    fn the_only_card_of_a_list_has_the_text_of_the_list() {
+        let mut card = node(3, Some(2), "other", "card", "", 0.0);
+        card["inheritsLabel"] = true.into();
+        let screen = screen(&[
+            node(1, Some(0), "other", "", "Tea, 1.20 €, Due tomorrow", 0.0),
+            node(2, Some(1), "scroll-view", "", "", 0.0),
+            card,
+        ]);
+        let text = "Tea, 1.20 €, Due tomorrow";
+        let steps = [
+            Step::Find(By::TestId("card".into())),
+            Step::WithText(text.into()),
+        ];
+        assert_eq!(labels(&screen, &steps), [text]);
+        // A press goes to the card and not to the middle of the list.
+        assert_eq!(
+            found(&screen, By::Text(text.into())).as_deref(),
+            Ok("@e4~s7")
+        );
     }
 
     #[test]
