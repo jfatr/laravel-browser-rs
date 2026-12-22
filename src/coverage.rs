@@ -21,8 +21,8 @@ const ISTANBUL_ON_PAGEHIDE: &str = "addEventListener('pagehide', () => { \
     } \
 });";
 const MAP_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How many source maps one test fetches at once.
-const MAP_FETCHES: usize = 8;
+/// How many sources one page saves at once, from fetching the map to writing the file.
+const SOURCES_AT_ONCE: usize = 8;
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 static UNWRITTEN_MARKERS: AtomicUsize = AtomicUsize::new(0);
@@ -143,12 +143,10 @@ pub(crate) async fn finish(pages: Vec<CoveredPage>, pending: Option<PathBuf>) {
     let Some(output) = output() else {
         return;
     };
-    let mut collecting: JoinSet<Collected> = pages.into_iter().map(collect).collect();
-    let mut collected = Vec::with_capacity(collecting.len());
-    while let Some(page) = collecting.join_next().await {
-        collected.push(finished(page));
+    // One page at a time: each holds every script it ran in memory until it is saved.
+    for covered in pages {
+        save(output, collect(covered).await).await;
     }
-    save(output, collected).await;
     settle(pending);
 }
 
@@ -174,32 +172,29 @@ async fn collect(covered: CoveredPage) -> Collected {
     }
 }
 
-/// Writes what the pages of one test ran, away from the threads that drive the browser.
-async fn save(output: &Output, pages: Vec<Collected>) {
+/// Writes what one page ran, away from the threads that drive the browser.
+async fn save(output: &Output, page: Collected) {
     let target = output.clone();
     let unsaved = tokio::task::spawn_blocking(move || {
-        let mut unsaved = HashMap::new();
-        for page in pages {
-            match page.istanbul {
-                Ok(text) => save_istanbul(&target, Some(&text)),
-                Err(error) => {
-                    mark(
-                        &target,
-                        &format!("reading the Istanbul counters failed: {error}"),
-                    );
-                }
-            }
-            match page.scripts {
-                Ok(entries) => save_scripts(&target, entries, &page.source_maps, &mut unsaved),
-                Err(error) => {
-                    mark(
-                        &target,
-                        &format!("stopping the V8 coverage failed: {error}"),
-                    );
-                }
+        match page.istanbul {
+            Ok(text) => save_istanbul(&target, Some(&text)),
+            Err(error) => {
+                mark(
+                    &target,
+                    &format!("reading the Istanbul counters failed: {error}"),
+                );
             }
         }
-        unsaved
+        match page.scripts {
+            Ok(entries) => save_scripts(&target, entries, &page.source_maps),
+            Err(error) => {
+                mark(
+                    &target,
+                    &format!("stopping the V8 coverage failed: {error}"),
+                );
+                HashMap::new()
+            }
+        }
     })
     .await;
     save_sources(output, finished(unsaved)).await;
@@ -245,13 +240,13 @@ fn save_istanbul(output: &Output, text: Option<&str>) {
     }
 }
 
-/// Writes the V8 coverage of one page and adds to `unsaved` the scripts no test has saved yet, by key.
+/// Writes the V8 coverage of one page and returns the scripts nobody has saved yet, by key.
 fn save_scripts(
     output: &Output,
     entries: Vec<JSCoverageEntry>,
     source_maps: &SourceMapUrls,
-    unsaved: &mut HashMap<String, UnsavedSource>,
-) {
+) -> HashMap<String, UnsavedSource> {
+    let mut unsaved = HashMap::new();
     let mut records = String::from("[");
     for entry in entries {
         if entry.url.is_empty() {
@@ -297,26 +292,25 @@ fn save_scripts(
     if let Err(error) = write_text(&output.coverage, "v8", &records) {
         mark(output, &format!("writing the V8 coverage failed: {error}"));
     }
+    unsaved
 }
 
 /// Writes the source and the source map of every script in `unsaved`.
 async fn save_sources(output: &Output, unsaved: HashMap<String, UnsavedSource>) {
-    // Only external maps need an HTTP client. Share its connection pool for this test.
+    // Only external maps need an HTTP client. Share its connection pool for this page.
     let client = Arc::new(OnceLock::new());
-    let fetches = Arc::new(tokio::sync::Semaphore::new(MAP_FETCHES));
+    let turns = Arc::new(tokio::sync::Semaphore::new(SOURCES_AT_ONCE));
     let mut saving: JoinSet<()> = unsaved
         .into_values()
         .map(|script| {
-            let (output, client, fetches) =
-                (output.clone(), Arc::clone(&client), Arc::clone(&fetches));
+            let (output, client, turns) = (output.clone(), Arc::clone(&client), Arc::clone(&turns));
             async move {
-                let map = {
-                    let _turn = fetches
-                        .acquire()
-                        .await
-                        .expect("the semaphore is never closed");
-                    source_map(&script.url, &script.map_url, &client).await
-                };
+                // Held until the file is written, so the maps waiting for the disk are bounded too.
+                let _turn = turns
+                    .acquire()
+                    .await
+                    .expect("the semaphore is never closed");
+                let map = source_map(&script.url, &script.map_url, &client).await;
                 finished(
                     tokio::task::spawn_blocking(move || save_source(&output, script, map)).await,
                 );
@@ -567,7 +561,7 @@ mod tests {
         entries: Vec<JSCoverageEntry>,
         source_maps: &[(&str, &str)],
     ) {
-        save(output, vec![page(entries, source_maps)]).await;
+        save(output, page(entries, source_maps)).await;
     }
 
     /// Serves every path with `respond` on a port of its own.
@@ -701,20 +695,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_maps_of_one_test_are_fetched_at_once() {
+    async fn sources_are_saved_at_once_up_to_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let output = output(dir.path());
-        // No map arrives until every script's map was requested.
-        let every = Arc::new(tokio::sync::Barrier::new(MAP_FETCHES));
+        // No map arrives until as many as the limit were requested, and each then waits long
+        // enough for a request over the limit to arrive too.
+        let full = Arc::new(tokio::sync::Barrier::new(SOURCES_AT_ONCE));
+        let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let highest = Arc::clone(&peak);
         let (port, server) = serve(move || {
-            let every = Arc::clone(&every);
+            let (full, active, peak) = (Arc::clone(&full), Arc::clone(&active), Arc::clone(&peak));
             async move {
-                every.wait().await;
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                full.wait().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
                 "{}".to_string()
             }
         })
         .await;
-        let urls: Vec<String> = (0..MAP_FETCHES)
+        let urls: Vec<String> = (0..2 * SOURCES_AT_ONCE)
             .map(|script| format!("http://127.0.0.1:{port}/{script}.js"))
             .collect();
         let entries = urls.iter().map(|url| entry(url, "a()")).collect();
@@ -726,7 +726,8 @@ mod tests {
         .await
         .expect("the maps are not fetched one after another");
         server.abort();
-        assert_eq!(files(&output.sources, "").len(), MAP_FETCHES);
+        assert_eq!(highest.load(Ordering::SeqCst), SOURCES_AT_ONCE);
+        assert_eq!(files(&output.sources, "").len(), urls.len());
         assert!(files(&output.coverage, "incomplete-").is_empty());
     }
 
@@ -743,7 +744,9 @@ mod tests {
         let mut counted = page(vec![entry("app.js", "a()")], &[("app.js", "")]);
         counted.istanbul = Ok(r#"{"app.js":{}}"#.to_string());
         let other = page(vec![entry("app.js", "a()")], &[("app.js", "")]);
-        save(&output, vec![failed, counted, other]).await;
+        for page in [failed, counted, other] {
+            save(&output, page).await;
+        }
         assert_eq!(files(&output.coverage, "incomplete-").len(), 2);
         assert_eq!(files(&output.coverage, "istanbul-").len(), 1);
         assert_eq!(files(&output.coverage, "v8-").len(), 2);
