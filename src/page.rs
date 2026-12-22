@@ -1,11 +1,14 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use playwright_rs::protocol::locator::{AriaRole, GetByRoleOptions};
-use playwright_rs::{expect, expect_page};
+use playwright_rs::{Error, expect};
 
 use crate::driver;
 
 const ASSERTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often an assertion looks at the page again. Playwright's client waits 100 ms, which
+/// adds up over the assertions of a test.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A page of the frontend. Actions and assertions wait, as Playwright's do, until the element
 /// can take the action or the page shows what's expected, then fail with the page's URL.
@@ -99,6 +102,7 @@ impl Page {
         let result = driver::run(async move {
             expect(page.locator("body"))
                 .with_timeout(ASSERTION_TIMEOUT)
+                .with_poll_interval(POLL_INTERVAL)
                 .to_contain_text(&expected)
                 .await
         })
@@ -118,6 +122,7 @@ impl Page {
         let result = driver::run(async move {
             expect(page.locator("body"))
                 .with_timeout(ASSERTION_TIMEOUT)
+                .with_poll_interval(POLL_INTERVAL)
                 .not()
                 .to_contain_text(&expected)
                 .await
@@ -134,12 +139,23 @@ impl Page {
     /// Panics when the page doesn't reach it within five seconds.
     pub async fn assert_path(&self, path: &str) -> &Self {
         let page = self.page.clone();
-        let pattern = format!("^https?://[^/]+{}([?#].*)?$", escape(path));
+        let expected = path.to_owned();
         let result = driver::run(async move {
-            expect_page(&page)
-                .with_timeout(ASSERTION_TIMEOUT)
-                .to_have_url_regex(&pattern)
-                .await
+            // `expect_page` has no setting for its interval. `Page::url` reads what the
+            // navigation events left here, without asking the browser.
+            let deadline = Instant::now() + ASSERTION_TIMEOUT;
+            loop {
+                let url = page.url();
+                if is_at(&url, &expected) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::AssertionTimeout(format!(
+                        "Expected page path to be '{expected}', but the URL was '{url}' after {ASSERTION_TIMEOUT:?}"
+                    )));
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
         })
         .await;
         self.check("assert_path", path, result);
@@ -186,14 +202,43 @@ impl Page {
     }
 }
 
-fn escape(path: &str) -> String {
-    path.chars()
-        .flat_map(|character| {
-            let special = ".+*?^$()[]{}|\\".contains(character);
-            special
-                .then_some('\\')
-                .into_iter()
-                .chain(std::iter::once(character))
-        })
-        .collect()
+/// Whether an HTTP(S) URL is at `path`, whatever query string or fragment follows it.
+fn is_at(url: &str, path: &str) -> bool {
+    url.strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .and_then(|rest| rest[rest.find('/')?..].strip_prefix(path))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#']))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_at;
+
+    #[test]
+    fn a_url_is_at_its_path_whatever_follows_it() {
+        for url in [
+            "http://app-w1.localhost:3101/login",
+            "https://localhost/login?next=/home#top",
+            "http://localhost/login#a?b",
+        ] {
+            assert!(is_at(url, "/login"), "{url}");
+        }
+        assert!(is_at("http://localhost/", "/"));
+        assert!(is_at("http://localhost/a.b?tab=1&x=2", "/a.b"));
+        assert!(is_at("http://localhost/posts?tab=1", "/posts?tab=1"));
+    }
+
+    #[test]
+    fn a_url_is_not_at_another_path() {
+        for url in [
+            "http://localhost/",
+            "http://localhost/login/",
+            "http://localhost/logins",
+            "http://localhost/en/login",
+            "http://localhost/home?next=/login",
+            "about:blank",
+        ] {
+            assert!(!is_at(url, "/login"), "{url}");
+        }
+    }
 }
