@@ -1107,4 +1107,58 @@ esac"#,
         assert!(started.elapsed() < SHORT * 4);
         request.abort();
     }
+
+    #[tokio::test]
+    async fn scrolling_goes_on_while_only_the_edge_of_the_element_is_in_sight() {
+        // Each scroll shows more of the element, from nothing on.
+        let driver = Script::new(
+            r#"scrolls=$(grep -c ^scroll "$(dirname "$0")/calls")
+case "$1:$scrolls" in
+    snapshot:0) node='{"bundleId": "com.shop", "kind": "other"}' ;;
+    snapshot:*) node='{"bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {"x": 0, "y": 0, "width": 90, "height": '$((scrolls * 5))'}}' ;;
+esac
+echo '{"success": true, "data": {"nodes": ['"$node"']}}'"#,
+        );
+        let adb = Script::new("");
+        let mobile = Mobile {
+            opened: opened(&driver, &adb, "edge").await,
+            server: (),
+        };
+        let paid = mobile.get_by_text("Paid");
+        mobile.scroll_until_visible(&paid, Direction::Down).await;
+        let calls = driver.calls();
+        let scrolls = calls.iter().filter(|call| call.starts_with("scroll"));
+        assert_eq!(scrolls.count(), 2);
+        mobile.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_tap_counts_when_it_took_the_element_away() {
+        // It leads to another screen of the app, stays where it was, or closes the app.
+        for (after, arrives) in [
+            ("com.shop:Paid", true),
+            ("com.shop:Pay", false),
+            ("com.home:Photos", false),
+        ] {
+            let (program, label) = after.split_once(':').unwrap();
+            let driver = Script::new(&format!(
+                r#"node() {{ echo '{{"success": true, "data": {{"nodes": [{{"bundleId": "'"$1"'", "kind": "button", "label": "'"$2"'", "enabled": true, "hittable": true, "rect": {{"x": 0, "y": 0, "width": 90, "height": 40}}}}]}}}}'; }}
+case "$1" in
+    press) : > "$0.pressed"; echo '{{"success": false, "error": {{"message": "XCTest recorded a failure while executing tap"}}}}' ;;
+    snapshot) if [ -f "$0.pressed" ]; then node {program} {label}; else node com.shop Pay; fi ;;
+    *) echo '{{"success": true}}' ;;
+esac"#
+            ));
+            let adb = Script::new("");
+            let mobile = Mobile {
+                opened: opened(&driver, &adb, "tap").await,
+                server: (),
+            };
+            let pay = mobile.get_by_text("Pay");
+            let click = std::panic::AssertUnwindSafe(pay.click());
+            let clicked = futures_util::FutureExt::catch_unwind(click).await;
+            assert_eq!(clicked.is_ok(), arrives, "{after}");
+            mobile.close().await;
+        }
+    }
 }

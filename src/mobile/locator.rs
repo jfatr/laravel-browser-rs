@@ -343,7 +343,8 @@ impl<'a> MobileLocator<'a> {
                     // It did arrive when it took the element away.
                     Err(error) if error.contains(UNCERTAIN_TAP) => {
                         wait(&agent, UNCERTAIN_TAP_TIMEOUT, |screen| {
-                            check(screen.find_all(&steps).is_empty(), || error.clone())
+                            check(screen.find_all(&steps).is_empty(), || error.clone())?;
+                            screen.whole()
                         })
                         .await
                         .map_err(|_| error)
