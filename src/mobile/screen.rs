@@ -452,6 +452,11 @@ impl Frame {
         }
     }
 
+    /// Whether it's thinner than anything one can touch, as what the edge of a list cuts.
+    pub(super) fn is_sliver(self) -> bool {
+        self.width.min(self.height) < 8.0
+    }
+
     fn overlaps(self, other: Self) -> bool {
         self.x < other.x + other.width
             && other.x < self.x + self.width

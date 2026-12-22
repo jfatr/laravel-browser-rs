@@ -675,12 +675,19 @@ impl<S> Mobile<S> {
         let steps = locator.steps().to_vec();
         let timeout = locator.own_timeout().unwrap_or(SCROLL_TIMEOUT);
         let result = driver::run_while_awaited(async move {
+            let mut peeked = false;
             let found = wait_scrolling(&agent, timeout, Some(direction), |screen| {
-                match screen.find_all(&steps).len() {
-                    0 => Err("0 elements match".to_owned()),
-                    1 => Ok(Ok(())),
-                    found => Ok(Err(format!(
-                        "{found} elements match. On the screen:\n{}",
+                match screen.find_all(&steps)[..] {
+                    [] => Err("0 elements match".to_owned()),
+                    // Too little to use it. One that is still so after scrolling is that thin.
+                    [element] if !peeked && element.frame.is_sliver() => {
+                        peeked = true;
+                        Err("only the edge of the element is in sight".to_owned())
+                    }
+                    [_] => Ok(Ok(())),
+                    ref found => Ok(Err(format!(
+                        "{} elements match. On the screen:\n{}",
+                        found.len(),
                         screen.describe()
                     ))),
                 }
