@@ -1,21 +1,46 @@
 name: Browser parity
 on:
+  # Fills the caches every pull request can read; one saved by a pull request stays in it.
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   parity:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # Each playwright-rs release pins one driver, and that driver pins its browser builds.
+      # The image is in the key because Playwright records in the browser directory that it
+      # has checked the system libraries, which come from the image and are not cached.
+      - name: Read the playwright-rs version
+        id: playwright
+        run: |
+          version=$(sed -n '/^name = "playwright-rs"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
+          test -n "$version"
+          echo "key=$ImageOS-$version" >> "$GITHUB_OUTPUT"
+      # Without its driver, the playwright-rs build script runs again and recompiles the crate.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/playwright-rust
+            ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.key }}
       - run: php -v && cargo run --locked --example install-browsers
       - run: cargo test --locked --lib --test parity --test case_context --test shared_chromium
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: tests/fixtures/next/package-lock.json
       - name: Build the Next.js fixture once and run the browser suite
         env:
           NEXT_TELEMETRY_DISABLED: '1'
