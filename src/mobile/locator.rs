@@ -5,6 +5,11 @@ use super::screen::{By, Element, Frame, Screen, Step};
 use super::{ACTION_TIMEOUT, ASSERTION_TIMEOUT, TextPattern, wait};
 use crate::driver;
 
+/// What agent-device answers when it couldn't look at the focused field after tapping, which also
+/// happens when the tap opened another screen at once.
+const UNCERTAIN_TAP: &str = "XCTest recorded a failure while executing tap";
+const UNCERTAIN_TAP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// An element of the app, or several, found anew on the screen each time it's used. It comes
 /// from [`Mobile`](crate::Mobile), and from another locator to look inside it.
 ///
@@ -334,7 +339,17 @@ impl<'a> MobileLocator<'a> {
             .await?;
             match value {
                 Some(value) => agent.input(&[command, &reference], &value).await,
-                None => agent.run(&[command, &reference]).await.map(drop),
+                None => match agent.run(&[command, &reference]).await {
+                    // It did arrive when it took the element away.
+                    Err(error) if error.contains(UNCERTAIN_TAP) => {
+                        wait(&agent, UNCERTAIN_TAP_TIMEOUT, |screen| {
+                            check(screen.find_all(&steps).is_empty(), || error.clone())
+                        })
+                        .await
+                        .map_err(|_| error)
+                    }
+                    result => result.map(drop),
+                },
             }
         })
         .await;
