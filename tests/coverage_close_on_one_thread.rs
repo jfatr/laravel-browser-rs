@@ -57,6 +57,7 @@ async fn records_an_external_source_map_on_one_thread() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let browser = Browse::connect(&url).await;
     browser.visit("/").await.assert_see("Mapped").await;
+    browser.visit("/").await.assert_see("Mapped").await;
     let closing = std::time::Instant::now();
     browser.close().await;
     // A close that blocks this thread waits for the 30s map fetch timeout.
@@ -87,6 +88,11 @@ fn close_lets_a_same_thread_server_answer_the_source_map() {
         json_files(dir.path(), "incomplete-"),
         Vec::<Value>::new(),
         "no coverage was lost"
+    );
+    assert_eq!(
+        json_files(dir.path(), "v8-").len(),
+        2,
+        "both pages of the test are saved"
     );
     let sources = json_files(&dir.path().join("sources"), "");
     let app_js = sources

@@ -171,15 +171,8 @@ impl<S> Browse<S> {
             (pages, coverage::pending())
         });
         Some(async move {
-            if let Some((pages, pending)) = coverage
-                && tokio::time::timeout(COVERAGE_TIMEOUT, coverage::finish(pages, pending))
-                    .await
-                    .is_err()
-            {
-                eprintln!(
-                    "laravel-browser: saving this test's JavaScript coverage took longer than {}s; it is marked incomplete",
-                    COVERAGE_TIMEOUT.as_secs()
-                );
+            if let Some((pages, pending)) = coverage {
+                coverage::finish(pages, pending).await;
             }
             context.close().await
         })
@@ -225,6 +218,11 @@ impl<S> Browse<S> {
 
 impl<S> Drop for Browse<S> {
     fn drop(&mut self) {
+        let pages = self
+            .covered_pages
+            .lock()
+            .expect("the covered pages lock is never poisoned")
+            .len();
         let Some(shutdown) = self.shutdown() else {
             return;
         };
@@ -235,18 +233,19 @@ impl<S> Drop for Browse<S> {
             return;
         }
         // Drop can't await: wait here so the coverage is on disk before the test ends.
-        // The shutdown gives up on the coverage after COVERAGE_TIMEOUT and reports it; the
-        // margin leaves room for closing the context.
+        // The shutdown gives up on each page after PAGE_TIMEOUT and reports it; the margin leaves
+        // room for closing the context.
         let (done, finished) = std::sync::mpsc::channel();
         driver::handle().spawn(async move {
             let _ = shutdown.await;
             let _ = done.send(());
         });
-        let _ = finished.recv_timeout(COVERAGE_TIMEOUT + std::time::Duration::from_secs(5));
+        let _ = finished.recv_timeout(
+            coverage::PAGE_TIMEOUT * u32::try_from(pages).unwrap_or(u32::MAX)
+                + std::time::Duration::from_secs(5),
+        );
     }
 }
-
-const COVERAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // Chromium follows redirects outside Playwright's route handler. A per-context
 // loopback listener checks each hop and never places the ID in the browser.
