@@ -204,12 +204,12 @@ can't keep up with several busy processes.
 
 | Processes at once, 8 tests each | One Chromium for all | `SharedChromium` | One Chromium per process |
 |---|---|---|---|
-| 2 | 30 tests/s | 40 tests/s | 36 tests/s |
-| 4 | 24 tests/s | 36 tests/s | 35 tests/s |
-| 8 | 22 tests/s | 23 tests/s | 26 tests/s |
+| 2 | 44 tests/s | 55 tests/s | 58 tests/s |
+| 4 | 32 tests/s | 41 tests/s | 41 tests/s |
+| 8 | 27 tests/s | 29 tests/s | 28 tests/s |
 
-These are medians of six alternated runs on an 18-core Mac that was also
-running other work, so differences of a few tests per second mean nothing.
+These are medians of at least six alternated runs on an 18-core Mac that was
+also running other work, so differences of a few tests per second mean nothing.
 
 Share when:
 
