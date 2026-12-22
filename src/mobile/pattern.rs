@@ -30,6 +30,16 @@ impl TextPattern {
             Kind::Regex(regex) => regex.is_match(&text),
         }
     }
+
+    /// Like [`is_in`](Self::is_in), whatever the case of the string.
+    pub(super) fn is_in_any_case(&self, text: &str) -> bool {
+        match &self.0 {
+            Kind::Text(expected) => one_line(text)
+                .to_lowercase()
+                .contains(&expected.to_lowercase()),
+            Kind::Regex(_) => self.is_in(text),
+        }
+    }
 }
 
 impl std::fmt::Display for TextPattern {
@@ -77,7 +87,8 @@ mod tests {
     fn a_string_is_the_whole_text_and_a_regex_some_of_it() {
         let text = TextPattern::from("Save");
         assert!(text.is(" Save\n") && !text.is("Save draft") && !text.is("save"));
-        assert!(text.is_in("Save draft"));
+        assert!(text.is_in("Save draft") && !text.is_in("save draft"));
+        assert!(text.is_in_any_case("Don't save") && !text.is_in_any_case("Sa ve"));
         let regex = TextPattern::from(Regex::new("^Save").unwrap());
         assert!(regex.is("Save draft") && !regex.is("Don't Save"));
     }

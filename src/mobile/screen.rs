@@ -64,6 +64,8 @@ pub(super) enum Step {
     Named(TextPattern),
     /// Those of them that show this text, or contain something that does.
     WithText(TextPattern),
+    /// Those of them that show this text among others, or contain something that does.
+    Containing(TextPattern),
     Nth(usize),
     Last,
 }
@@ -167,6 +169,13 @@ impl Screen {
                 Step::WithText(text) => {
                     let mut found = before.unwrap_or_default();
                     found.retain(|element| self.has_text(element, |shown| text.is(shown)));
+                    found
+                }
+                Step::Containing(text) => {
+                    let mut found = before.unwrap_or_default();
+                    found.retain(|element| {
+                        self.has_text(element, |shown| text.is_in_any_case(shown))
+                    });
                     found
                 }
                 Step::Nth(position) => before
@@ -599,6 +608,10 @@ mod tests {
         );
         assert_eq!(
             labels(&screen, &[rows(), Step::Named("Tea, Due".into())]),
+            ["Tea, Due"]
+        );
+        assert_eq!(
+            labels(&screen, &[rows(), Step::Containing("tea, d".into())]),
             ["Tea, Due"]
         );
         assert_eq!(labels(&screen, &[rows(), Step::Nth(0)]), ["Coffee, Paid"]);

@@ -236,7 +236,7 @@ avdmanager create avd -n shop-tests -k "system-images;android-35;google_apis;arm
   too. A server of your own, opened with `connect`, can still be working after it answers.
 - `click`, `fill` and `text` take a `testID` (`#invoice-name`) or a text (`text=Paid`). For
   more, `get_by_test_id`, `get_by_text`, `get_by_role` and the others give a locator, which
-  can look inside, filter, count and assert: `mobile.get_by_test_id("row").with_text("INV-1")`.
+  can look inside, filter, count and assert: `mobile.get_by_test_id("row").containing("INV-1")`.
   Texts can be a `Regex`.
 - `mobile.agent_device(&["back"])` runs any other command of the driver.
 

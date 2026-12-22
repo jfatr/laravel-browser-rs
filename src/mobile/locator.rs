@@ -83,6 +83,12 @@ impl<'a> MobileLocator<'a> {
         self.then(Step::WithText(text.into()))
     }
 
+    /// Those that show this text among others, whatever its case, or with something inside that does:
+    /// the card of an order by the name of its customer.
+    pub fn containing(&self, text: impl Into<TextPattern>) -> Self {
+        self.then(Step::Containing(text.into()))
+    }
+
     /// The first of them.
     pub fn first(&self) -> Self {
         self.nth(0)
@@ -418,6 +424,7 @@ impl std::fmt::Display for MobileLocator<'_> {
                 Step::Find(By::Button(text)) => write!(formatter, "button({text:?})"),
                 Step::Named(name) => write!(formatter, "named({name})"),
                 Step::WithText(text) => write!(formatter, "with_text({text})"),
+                Step::Containing(text) => write!(formatter, "containing({text})"),
                 Step::Nth(position) => write!(formatter, "nth({position})"),
                 Step::Last => formatter.write_str("last()"),
             }?;
