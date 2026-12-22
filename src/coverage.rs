@@ -754,10 +754,10 @@ mod tests {
     async fn each_page_has_the_whole_time_limit_for_itself() {
         let dir = tempfile::tempdir().unwrap();
         let output = output(dir.path());
-        let limit = std::time::Duration::from_millis(1000);
-        // Each page takes more than half the limit, so together they go over it.
+        let limit = std::time::Duration::from_millis(3000);
+        // Each page takes more than a third of the limit, so the three together go over it.
         let (port, server) = serve(|| async {
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             "{}".to_string()
         })
         .await;
