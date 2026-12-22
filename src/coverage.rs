@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use playwright_rs::protocol::{
     BrowserContext, CDPSession, JSCoverageEntry, JSFunctionCoverage, Page, StartJSCoverageOptions,
 };
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 pub(crate) const COVERAGE_DIR_ENV: &str = "LARAVEL_TIA_JS_COVERAGE_DIR";
 pub(crate) const SOURCES_DIR_ENV: &str = "LARAVEL_TIA_JS_SOURCES_DIR";
@@ -19,10 +21,13 @@ const ISTANBUL_ON_PAGEHIDE: &str = "addEventListener('pagehide', () => { \
     } \
 });";
 const MAP_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How many source maps one test fetches at once.
+const MAP_FETCHES: usize = 8;
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 static UNWRITTEN_MARKERS: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone)]
 struct Output {
     coverage: PathBuf,
     sources: PathBuf,
@@ -36,6 +41,21 @@ pub(crate) struct CoveredPage {
     page: Page,
     _session: CDPSession,
     source_maps: Arc<Mutex<SourceMapUrls>>,
+}
+
+/// What the browser returned for one page: its Istanbul counters and the scripts V8 ran.
+struct Collected {
+    istanbul: Result<String, playwright_rs::Error>,
+    scripts: Result<Vec<JSCoverageEntry>, playwright_rs::Error>,
+    source_maps: SourceMapUrls,
+}
+
+/// A script whose source is not in the sources directory yet.
+struct UnsavedSource {
+    file: PathBuf,
+    url: String,
+    source: String,
+    map_url: String,
 }
 
 enum SourceMap {
@@ -123,36 +143,75 @@ pub(crate) async fn finish(pages: Vec<CoveredPage>, pending: Option<PathBuf>) {
     let Some(output) = output() else {
         return;
     };
-    for covered in pages {
-        let page = &covered.page;
-        match page
-            .evaluate_value("JSON.stringify(globalThis.__coverage__ ?? null)")
-            .await
-        {
-            Ok(text) => save_istanbul(output, Some(&text)),
-            Err(error) => {
-                mark(
-                    output,
-                    &format!("reading the Istanbul counters failed: {error}"),
-                );
-            }
-        }
-        match page.coverage().stop_js_coverage().await {
-            Ok(entries) => {
-                let source_maps = std::mem::take(
-                    &mut *covered
-                        .source_maps
-                        .lock()
-                        .expect("the source map lock is never poisoned"),
-                );
-                save_scripts(output, entries, &source_maps).await;
-            }
-            Err(error) => {
-                mark(output, &format!("stopping the V8 coverage failed: {error}"));
-            }
-        }
+    let mut collecting: JoinSet<Collected> = pages.into_iter().map(collect).collect();
+    let mut collected = Vec::with_capacity(collecting.len());
+    while let Some(page) = collecting.join_next().await {
+        collected.push(finished(page));
     }
+    save(output, collected).await;
     settle(pending);
+}
+
+/// Reads everything `covered` recorded out of the browser.
+async fn collect(covered: CoveredPage) -> Collected {
+    let coverage = covered.page.coverage();
+    let (istanbul, scripts) = tokio::join!(
+        covered
+            .page
+            .evaluate_value("JSON.stringify(globalThis.__coverage__ ?? null)"),
+        coverage.stop_js_coverage()
+    );
+    let source_maps = std::mem::take(
+        &mut *covered
+            .source_maps
+            .lock()
+            .expect("the source map lock is never poisoned"),
+    );
+    Collected {
+        istanbul,
+        scripts,
+        source_maps,
+    }
+}
+
+/// Writes what the pages of one test ran, away from the threads that drive the browser.
+async fn save(output: &Output, pages: Vec<Collected>) {
+    let target = output.clone();
+    let unsaved = tokio::task::spawn_blocking(move || {
+        let mut unsaved = HashMap::new();
+        for page in pages {
+            match page.istanbul {
+                Ok(text) => save_istanbul(&target, Some(&text)),
+                Err(error) => {
+                    mark(
+                        &target,
+                        &format!("reading the Istanbul counters failed: {error}"),
+                    );
+                }
+            }
+            match page.scripts {
+                Ok(entries) => save_scripts(&target, entries, &page.source_maps, &mut unsaved),
+                Err(error) => {
+                    mark(
+                        &target,
+                        &format!("stopping the V8 coverage failed: {error}"),
+                    );
+                }
+            }
+        }
+        unsaved
+    })
+    .await;
+    save_sources(output, finished(unsaved)).await;
+}
+
+/// Returns a task's output. A panic goes on in the caller, which leaves the pending marker in place.
+fn finished<T>(task: Result<T, tokio::task::JoinError>) -> T {
+    match task {
+        Ok(output) => output,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("saving the JavaScript coverage stopped: {error}"),
+    }
 }
 
 /// Removes the pending marker, unless a later marker could not be written: then it stays as the trace of the gap.
@@ -186,9 +245,14 @@ fn save_istanbul(output: &Output, text: Option<&str>) {
     }
 }
 
-async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_maps: &SourceMapUrls) {
-    let mut scripts = Vec::with_capacity(entries.len());
-    let mut records = Vec::with_capacity(entries.len());
+/// Writes the V8 coverage of one page and adds to `unsaved` the scripts no test has saved yet, by key.
+fn save_scripts(
+    output: &Output,
+    entries: Vec<JSCoverageEntry>,
+    source_maps: &SourceMapUrls,
+    unsaved: &mut HashMap<String, UnsavedSource>,
+) {
+    let mut records = String::from("[");
     for entry in entries {
         if entry.url.is_empty() {
             continue;
@@ -215,72 +279,114 @@ async fn save_scripts(output: &Output, entries: Vec<JSCoverageEntry>, source_map
             continue;
         };
         let key = content_key(&url, &source, map_url);
-        records.push(script_record(&url, entry.functions, &key));
-        scripts.push((url, source, key, map_url));
-    }
-    if let Err(error) = write(&output.coverage, "v8", &Value::Array(records)) {
-        mark(output, &format!("writing the V8 coverage failed: {error}"));
-    }
-    // Only external maps need an HTTP client. Share its connection pool for this page.
-    let client = OnceLock::new();
-    for (url, source, key, map_url) in scripts {
-        let source_file = output.sources.join(format!("{key}.json"));
-        if source_file.exists() {
-            continue;
-        }
-        let map = match source_map(&url, map_url, &client).await {
-            SourceMap::None => Value::Null,
-            SourceMap::Fetched(map) => Value::String(map),
-            SourceMap::Failed(reason) => {
-                mark(
-                    output,
-                    &format!("the source map of {url} could not be read: {reason}"),
-                );
-                continue;
-            }
-        };
-        let content = Value::Object(serde_json::Map::from_iter([
-            ("url".into(), Value::String(url.clone())),
-            ("source".into(), Value::String(source)),
-            ("map".into(), map),
-        ]));
-        if let Err(error) = write_atomically(&source_file, &content) {
-            mark(
-                output,
-                &format!("writing the source of {url} failed: {error}"),
+        push_script(&mut records, &url, &entry.functions, &key);
+        let file = output.sources.join(format!("{key}.json"));
+        if !unsaved.contains_key(&key) && !file.exists() {
+            unsaved.insert(
+                key,
+                UnsavedSource {
+                    file,
+                    url,
+                    source,
+                    map_url: map_url.clone(),
+                },
             );
         }
     }
+    records.push(']');
+    if let Err(error) = write_text(&output.coverage, "v8", &records) {
+        mark(output, &format!("writing the V8 coverage failed: {error}"));
+    }
 }
 
-fn script_record(url: &str, coverage: Vec<JSFunctionCoverage>, key: &str) -> Value {
-    // Move the function names and range arrays into the record. Passing the finished
-    // functions back through json! would serialize the entire tree a second time.
-    let functions = coverage
-        .into_iter()
-        .map(|function| {
-            let ranges = function
-                .ranges
-                .into_iter()
-                .map(|range| {
-                    Value::Array(vec![
-                        Value::from(range.start_offset as i64),
-                        Value::from(range.end_offset as i64),
-                        Value::from(range.count),
-                    ])
-                })
-                .collect();
-            Value::Object(serde_json::Map::from_iter([
-                ("name".into(), Value::String(function.function_name)),
-                ("ranges".into(), Value::Array(ranges)),
-            ]))
+/// Writes the source and the source map of every script in `unsaved`.
+async fn save_sources(output: &Output, unsaved: HashMap<String, UnsavedSource>) {
+    // Only external maps need an HTTP client. Share its connection pool for this test.
+    let client = Arc::new(OnceLock::new());
+    let fetches = Arc::new(tokio::sync::Semaphore::new(MAP_FETCHES));
+    let mut saving: JoinSet<()> = unsaved
+        .into_values()
+        .map(|script| {
+            let (output, client, fetches) =
+                (output.clone(), Arc::clone(&client), Arc::clone(&fetches));
+            async move {
+                let map = {
+                    let _turn = fetches
+                        .acquire()
+                        .await
+                        .expect("the semaphore is never closed");
+                    source_map(&script.url, &script.map_url, &client).await
+                };
+                finished(
+                    tokio::task::spawn_blocking(move || save_source(&output, script, map)).await,
+                );
+            }
         })
         .collect();
-    Value::Object(serde_json::Map::from_iter([
-        ("url".into(), Value::from(url)),
-        ("source".into(), Value::from(key)),
-        ("functions".into(), Value::Array(functions)),
-    ]))
+    while let Some(saved) = saving.join_next().await {
+        finished(saved);
+    }
+}
+
+fn save_source(output: &Output, script: UnsavedSource, map: SourceMap) {
+    let url = script.url;
+    let map = match map {
+        SourceMap::None => Value::Null,
+        SourceMap::Fetched(map) => Value::String(map),
+        SourceMap::Failed(reason) => {
+            mark(
+                output,
+                &format!("the source map of {url} could not be read: {reason}"),
+            );
+            return;
+        }
+    };
+    let content = Value::Object(serde_json::Map::from_iter([
+        ("url".into(), Value::String(url.clone())),
+        ("source".into(), Value::String(script.source)),
+        ("map".into(), map),
+    ]));
+    if let Err(error) = write_atomically(&script.file, &content) {
+        mark(
+            output,
+            &format!("writing the source of {url} failed: {error}"),
+        );
+    }
+}
+
+/// Appends the record of one script to the JSON array in `records`.
+///
+/// Written by hand: a page has thousands of ranges, and tests run unoptimized, where building and
+/// serializing a `Value` for each number costs several milliseconds a test.
+fn push_script(records: &mut String, url: &str, coverage: &[JSFunctionCoverage], key: &str) {
+    let comma = |first: bool| if first { "" } else { "," };
+    let _ = write!(
+        records,
+        "{}{{\"url\":{},\"source\":{},\"functions\":[",
+        comma(records.ends_with('[')),
+        Value::from(url),
+        Value::from(key)
+    );
+    for (index, function) in coverage.iter().enumerate() {
+        let _ = write!(
+            records,
+            "{}{{\"name\":{},\"ranges\":[",
+            comma(index == 0),
+            Value::from(function.function_name.as_str())
+        );
+        for (index, range) in function.ranges.iter().enumerate() {
+            let _ = write!(
+                records,
+                "{}[{},{},{}]",
+                comma(index == 0),
+                range.start_offset,
+                range.end_offset,
+                range.count
+            );
+        }
+        records.push_str("]}");
+    }
+    records.push_str("]}");
 }
 
 /// Resolves the source map URL V8 parsed for a script: none, an inline `data:` URL kept as is, or one fetched over HTTP.
@@ -323,9 +429,13 @@ async fn source_map(url: &str, reference: &str, client: &OnceLock<reqwest::Clien
     }
 }
 
+/// Names a script's file in the sources directory every test of a recording shares.
+///
+/// Each test browses the frontend on a lane of its own, so the lane is left out: with it no test
+/// would ever find the sources another one saved.
 fn content_key(url: &str, source: &str, map_url: &str) -> String {
     let mut hasher = DefaultHasher::new();
-    url.hash(&mut hasher);
+    crate::lane::without_lane(url).hash(&mut hasher);
     source.hash(&mut hasher);
     map_url.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
@@ -346,16 +456,39 @@ fn mark(output: &Output, reason: &str) -> Option<PathBuf> {
 }
 
 fn write(directory: &Path, kind: &str, value: &Value) -> std::io::Result<PathBuf> {
-    let file = directory.join(format!(
-        "{kind}-{}-{}.json",
-        std::process::id(),
-        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-    ));
+    let file = next_file(directory, kind);
     write_atomically(&file, value)?;
     Ok(file)
 }
 
+fn write_text(directory: &Path, kind: &str, text: &str) -> std::io::Result<()> {
+    publish(&next_file(directory, kind), |file| {
+        file.write_all(text.as_bytes())
+    })
+}
+
+fn next_file(directory: &Path, kind: &str) -> PathBuf {
+    directory.join(format!(
+        "{kind}-{}-{}.json",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn write_atomically(file: &Path, value: &Value) -> std::io::Result<()> {
+    // Stream large bundles and maps without allocating a second JSON-sized string.
+    publish(file, |file| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()
+    })
+}
+
+/// Fills a temporary file with `content` and renames it to `file`, so no reader sees half of it.
+fn publish(
+    file: &Path,
+    content: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)?;
     }
@@ -364,13 +497,8 @@ fn write_atomically(file: &Path, value: &Value) -> std::io::Result<()> {
         std::process::id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    // Stream large bundles and maps without allocating a second JSON-sized string.
     let written = std::fs::File::create(&temporary)
-        .and_then(|file| {
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, value)?;
-            writer.flush()
-        })
+        .and_then(|mut file| content(&mut file))
         .and_then(|()| std::fs::rename(&temporary, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -426,6 +554,39 @@ mod tests {
             .collect()
     }
 
+    fn page(entries: Vec<JSCoverageEntry>, source_maps: &[(&str, &str)]) -> Collected {
+        Collected {
+            istanbul: Ok("null".to_string()),
+            scripts: Ok(entries),
+            source_maps: parsed(source_maps),
+        }
+    }
+
+    async fn save_page(
+        output: &Output,
+        entries: Vec<JSCoverageEntry>,
+        source_maps: &[(&str, &str)],
+    ) {
+        save(output, vec![page(entries, source_maps)]).await;
+    }
+
+    /// Serves every path with `respond` on a port of its own.
+    async fn serve<F, R>(respond: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn() -> R + Clone + Send + Sync + 'static,
+        R: Future<Output = String> + Send + 'static,
+    {
+        // The application installs the TLS provider used by the loopback client.
+        let _app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(axum::routing::get(respond));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port.to_string(), server)
+    }
+
     fn saved_source(output: &Output, url: &str, source: &str, map_url: &str) -> Option<Value> {
         let key = content_key(url, source, map_url);
         let text = std::fs::read_to_string(output.sources.join(format!("{key}.json"))).ok()?;
@@ -434,22 +595,27 @@ mod tests {
 
     #[test]
     fn coverage_preserves_anonymous_functions_and_unexecuted_blocks() {
-        let functions = serde_json::from_value(json!([
+        let functions: Vec<JSFunctionCoverage> = serde_json::from_value(json!([
             {"functionName": "", "isBlockCoverage": true, "ranges": [
                 {"startOffset": 0, "endOffset": 31, "count": 3},
                 {"startOffset": 8, "endOffset": 17, "count": 0}
             ]},
-            {"functionName": "λ", "isBlockCoverage": false, "ranges": []}
+            {"functionName": "λ\"\\\n", "isBlockCoverage": false, "ranges": []}
         ]))
         .unwrap();
+        let mut records = String::from("[");
+        push_script(&mut records, "app.js?\"x\"", &functions, "key");
+        push_script(&mut records, "empty.js", &[], "other");
+        records.push(']');
         assert_eq!(
-            script_record("app.js", functions, "key"),
-            json!({
-                "url":"app.js", "source":"key", "functions":[
+            serde_json::from_str::<Value>(&records).unwrap(),
+            json!([
+                {"url":"app.js?\"x\"", "source":"key", "functions":[
                     {"name":"", "ranges":[[0,31,3],[8,17,0]]},
-                    {"name":"λ", "ranges":[]}
-                ]
-            })
+                    {"name":"λ\"\\\n", "ranges":[]}
+                ]},
+                {"url":"empty.js", "source":"other", "functions":[]}
+            ])
         );
     }
 
@@ -459,13 +625,13 @@ mod tests {
         let output = output(dir.path());
         let webpack = "webpack-internal:///./app/login/page.js";
         let inline = "data:application/json;base64,e30=";
-        save_scripts(
+        save_page(
             &output,
             vec![
                 entry(webpack, "function LoginPage(){}"),
                 entry("http://127.0.0.1:1/plain.js", "function a(){}"),
             ],
-            &parsed(&[(webpack, inline), ("http://127.0.0.1:1/plain.js", "")]),
+            &[(webpack, inline), ("http://127.0.0.1:1/plain.js", "")],
         )
         .await;
         let key = content_key(webpack, "function LoginPage(){}", inline);
@@ -497,12 +663,7 @@ mod tests {
         let source = "function a(){}";
         let inline = "data:application/json;base64,e30=";
         for reference in ["", inline] {
-            save_scripts(
-                &output,
-                vec![entry(url, source)],
-                &parsed(&[(url, reference)]),
-            )
-            .await;
+            save_page(&output, vec![entry(url, source)], &[(url, reference)]).await;
         }
         let records = files(&output.coverage, "v8-");
         assert_eq!(records.len(), 2);
@@ -514,12 +675,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tests_on_other_lanes_reuse_a_saved_source_without_fetching_its_map_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let (port, server) = serve(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { "{}".to_string() }
+        })
+        .await;
+        for lane in ["app-w50001", "app-w50002"] {
+            let url = format!("http://{lane}.localhost:{port}/app.js");
+            save_page(&output, vec![entry(&url, "a()")], &[(&url, "app.js.map")]).await;
+        }
+        server.abort();
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(files(&output.sources, "").len(), 1);
+        assert!(files(&output.coverage, "incomplete-").is_empty());
+        // Each test still names the script as its own lane served it.
+        let records = files(&output.coverage, "v8-");
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0][0]["url"], records[1][0]["url"]);
+        assert_eq!(records[0][0]["source"], records[1][0]["source"]);
+    }
+
+    #[tokio::test]
+    async fn the_maps_of_one_test_are_fetched_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        // No map arrives until every script's map was requested.
+        let every = Arc::new(tokio::sync::Barrier::new(MAP_FETCHES));
+        let (port, server) = serve(move || {
+            let every = Arc::clone(&every);
+            async move {
+                every.wait().await;
+                "{}".to_string()
+            }
+        })
+        .await;
+        let urls: Vec<String> = (0..MAP_FETCHES)
+            .map(|script| format!("http://127.0.0.1:{port}/{script}.js"))
+            .collect();
+        let entries = urls.iter().map(|url| entry(url, "a()")).collect();
+        let maps: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), "a.map")).collect();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            save_page(&output, entries, &maps),
+        )
+        .await
+        .expect("the maps are not fetched one after another");
+        server.abort();
+        assert_eq!(files(&output.sources, "").len(), MAP_FETCHES);
+        assert!(files(&output.coverage, "incomplete-").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_marks_the_gap_and_the_other_pages_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = output(dir.path());
+        let lost = || playwright_rs::Error::ProtocolError("page closed".to_string());
+        let failed = Collected {
+            istanbul: Err(lost()),
+            scripts: Err(lost()),
+            source_maps: SourceMapUrls::new(),
+        };
+        let mut counted = page(vec![entry("app.js", "a()")], &[("app.js", "")]);
+        counted.istanbul = Ok(r#"{"app.js":{}}"#.to_string());
+        let other = page(vec![entry("app.js", "a()")], &[("app.js", "")]);
+        save(&output, vec![failed, counted, other]).await;
+        assert_eq!(files(&output.coverage, "incomplete-").len(), 2);
+        assert_eq!(files(&output.coverage, "istanbul-").len(), 1);
+        assert_eq!(files(&output.coverage, "v8-").len(), 2);
+        assert_eq!(files(&output.sources, "").len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_cached_script_does_not_hide_a_missing_parse_event() {
         let dir = tempfile::tempdir().unwrap();
         let output = output(dir.path());
         let url = "webpack-internal:///app.js";
-        save_scripts(&output, vec![entry(url, "a()")], &parsed(&[(url, "")])).await;
-        save_scripts(&output, vec![entry(url, "a()")], &SourceMapUrls::new()).await;
+        save_page(&output, vec![entry(url, "a()")], &[(url, "")]).await;
+        save_page(&output, vec![entry(url, "a()")], &[]).await;
         assert_eq!(files(&output.coverage, "incomplete-").len(), 1);
     }
 
@@ -570,10 +807,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = output(dir.path());
         let url = "webpack-internal:///./lib/a.js";
-        save_scripts(
+        save_page(
             &output,
             vec![entry(url, "function a(){}")],
-            &parsed(&[(url, "a.js.map")]),
+            &[(url, "a.js.map")],
         )
         .await;
         assert_eq!(
@@ -594,10 +831,10 @@ mod tests {
         missing.source = None;
         let mut plain = entry("plain.js", "ignored");
         plain.source = None;
-        save_scripts(
+        save_page(
             &output,
             vec![missing, plain],
-            &parsed(&[(url, "data:,{}"), ("plain.js", "")]),
+            &[(url, "data:,{}"), ("plain.js", "")],
         )
         .await;
         let gaps = files(&output.coverage, "incomplete-");
@@ -609,10 +846,10 @@ mod tests {
     async fn a_script_v8_reported_no_parse_for_marks_the_gap() {
         let dir = tempfile::tempdir().unwrap();
         let output = output(dir.path());
-        save_scripts(
+        save_page(
             &output,
             vec![entry("http://127.0.0.1:1/late.js", "function a(){}")],
-            &SourceMapUrls::new(),
+            &[],
         )
         .await;
         let gaps = files(&output.coverage, "incomplete-");
