@@ -108,12 +108,16 @@ included, lead back to the browser:
 The test server runs every request to the end, even one the browser drops when it navigates, so
 a query cut halfway can't close the test's connection.
 
+If the database server itself closes that connection during a test, `refresh_database` opens
+another one without the rows the test wrote. A query outside a transaction then succeeds on it and
+nothing is reported, so the page can show data that's missing those rows.
+
 Add it as a dev-dependency; the library is imported as `laravel_browser`. It works with
-`laravel-rust` 0.4:
+`laravel-rust` 0.5:
 
 ```toml
 [dev-dependencies]
-laravel-browser-rs = "0.2"
+laravel-browser-rs = "0.3"
 ```
 
 ## Prebuilt Next.js
@@ -140,6 +144,16 @@ changes before a rebuild.
 For development, `cargo test --locked --test next` keeps using `next dev`
 on port 3192. With a custom frontend, use `.command(...)` for other servers
 or output layouts.
+
+## Run the suites on PostgreSQL
+
+The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;
+the tests run in numbered copies of it:
+
+```shell
+LARAVEL_BROWSER_TEST_DATABASE_URL=postgres://postgres@127.0.0.1/laravel_browser \
+    cargo test --locked --test server --test browser --test press --test bridge_ports --test next
+```
 
 ## Run the same browser scenario against PHP and Rust
 

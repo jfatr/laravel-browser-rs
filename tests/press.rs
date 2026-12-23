@@ -7,6 +7,8 @@ use laravel::db;
 use laravel::routing::Router;
 use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 
+mod database;
+
 db::migrations!(fn migrations = "tests/fixtures/migrations");
 
 static FRONTEND: LazyLock<Frontend> = LazyLock::new(|| {
@@ -41,15 +43,8 @@ fn application() -> Application {
             providers.add(BrowserServiceProvider);
         })
         .with_envs([
-            ("DB_CONNECTION", "primary"),
-            (
-                "DATABASE_URL",
-                concat!(
-                    "sqlite://",
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/target/press-tests.sqlite"
-                ),
-            ),
+            ("DB_CONNECTION", "primary".to_owned()),
+            ("DATABASE_URL", database::url("target/press-tests.sqlite")),
         ])
         .with_migrations(migrations())
         .refresh_database()
