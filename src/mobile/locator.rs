@@ -185,7 +185,8 @@ impl<'a> MobileLocator<'a> {
     }
 
     /// Whether the screen shows it now. It waits only while the app isn't in front or its screen
-    /// can't be read whole.
+    /// can't be read whole. Behind a window of the system, such as the offer to save a password,
+    /// only what that window shows is visible: so a test can ask which of the two came.
     ///
     /// # Panics
     ///
@@ -193,7 +194,7 @@ impl<'a> MobileLocator<'a> {
     pub async fn is_visible(&self) -> bool {
         self.wait_for("is_visible", ASSERTION_TIMEOUT, |screen, steps| {
             let visible = !screen.find_all(steps).is_empty();
-            if !visible {
+            if !visible && !screen.is_covered() {
                 screen.whole()?;
             }
             Ok(visible)

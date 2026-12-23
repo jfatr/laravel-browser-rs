@@ -21,6 +21,8 @@ const ANDROID_SYSTEM: &str = "com.android.systemui";
 /// What agent-device 0.21 warns of when a sheet of iOS, such as Safari's or Apple Pay's, is what
 /// it read.
 const SYSTEM_SHEET: &str = "presented over the app";
+/// Why a screen read behind an alert or a sheet of iOS isn't the app's.
+const COVERED: &str = "the app is behind a window of the system";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Element {
@@ -152,6 +154,12 @@ impl Screen {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
         }
+    }
+
+    /// Whether a window of the system is in front of the app: then nothing of the app can be used,
+    /// but what the window shows is here.
+    pub(super) fn is_covered(&self) -> bool {
+        self.lacking.as_deref() == Some(COVERED)
     }
 
     /// Whether so little of `element` is in sight that it can't be used, because the edge that
@@ -380,7 +388,7 @@ fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<Strin
         let mut warnings = warnings.iter().filter_map(Value::as_str);
         warnings.any(|warning| warning.contains(SYSTEM_SHEET))
     });
-    (alert || sheet).then(|| "the app is behind a window of the system".to_owned())
+    (alert || sheet).then(|| COVERED.to_owned())
 }
 
 impl Element {
@@ -789,6 +797,13 @@ mod tests {
         ] {
             assert!(!whole(data.clone(), None), "{data}");
         }
+        let covered = |data: Value| Screen::read(&data, None).unwrap().is_covered();
+        assert!(covered(json!({"nodes": root("alert")})));
+        assert!(covered(
+            json!({"nodes": root("other"), "warnings": [sheet]})
+        ));
+        assert!(!covered(json!({"nodes": []})));
+        assert!(!covered(json!({"nodes": root("application")})));
 
         let android = |programs: &[&str]| {
             let nodes = programs.iter().map(|program| {
