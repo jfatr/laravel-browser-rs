@@ -185,15 +185,19 @@ impl<'a> MobileLocator<'a> {
     }
 
     /// Whether the screen shows it now. It waits only while the app isn't in front or its screen
-    /// can't be read whole. Behind a window of the system, such as the offer to save a password,
-    /// only what that window shows is visible: so a test can ask which of the two came.
+    /// can't be read whole.
+    ///
+    /// On iOS, behind a window of the system, such as the offer to save a password, only what that
+    /// window shows is visible: so a test can ask which of the two came. On Android such a window,
+    /// as a permission dialog, is another program in front of the app: ask first for something it
+    /// shows, as asking for what is of the app waits until it leaves.
     ///
     /// # Panics
     ///
     /// Panics when the app's screen can't be read in time.
     pub async fn is_visible(&self) -> bool {
         self.wait_for("is_visible", ASSERTION_TIMEOUT, |screen, steps| {
-            let visible = !screen.find_all(steps).is_empty();
+            let visible = !screen.find_all(steps)?.is_empty();
             if !visible && !screen.is_covered() {
                 screen.whole()?;
             }
@@ -211,7 +215,7 @@ impl<'a> MobileLocator<'a> {
     pub async fn count(&self) -> usize {
         self.wait_for("count", ASSERTION_TIMEOUT, |screen, steps| {
             screen.whole()?;
-            Ok(screen.find_all(steps).len())
+            Ok(screen.find_all(steps)?.len())
         })
         .await
     }
@@ -356,7 +360,7 @@ impl<'a> MobileLocator<'a> {
                     // look the same.
                     Err(error) if error.contains(UNCERTAIN_TAP) => {
                         wait(&agent, UNCERTAIN_TAP_TIMEOUT, |screen| {
-                            check(screen.find_all(&steps).is_empty(), || error.clone())?;
+                            check(screen.find_all(&steps)?.is_empty(), || error.clone())?;
                             screen.whole()
                         })
                         .await
@@ -405,7 +409,7 @@ impl<'a> MobileLocator<'a> {
     async fn until_count(&self, assertion: &str, count: usize) -> &Self {
         self.wait_for(assertion, ASSERTION_TIMEOUT, move |screen, steps| {
             screen.whole()?;
-            let found = screen.find_all(steps).len();
+            let found = screen.find_all(steps)?.len();
             check(found == count, || format!("{found} elements match"))
         })
         .await;

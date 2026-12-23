@@ -676,13 +676,25 @@ impl<S> Mobile<S> {
         let timeout = locator.own_timeout().unwrap_or(SCROLL_TIMEOUT);
         let result = driver::run_while_awaited(async move {
             let mut peeked = false;
-            let found = wait_scrolling(&agent, timeout, Some(direction), |screen| {
-                match screen.find_all(&steps)[..] {
-                    [] => Err("0 elements match".to_owned()),
+            // Whether the screen was read again since the last scroll.
+            let mut reread = false;
+            let found = wait_scrolling(&agent, timeout, |screen| {
+                // Scrolling could take away what a cut reading isn't sure of.
+                let found = screen.find_all(&steps).map_err(|reason| (reason, None))?;
+                match found[..] {
+                    [] => {
+                        // The element can be in what wasn't read. A second reading like that
+                        // scrolls, or a screen that's never read whole would stay where it is.
+                        reread = !reread && screen.whole().is_err();
+                        let scroll = (!reread).then_some(direction);
+                        Err(("0 elements match".to_owned(), scroll))
+                    }
                     // One that is still so after scrolling is at the end of the list.
                     [element] if !peeked && screen.is_cut(element, direction) => {
                         peeked = true;
-                        Err("only the edge of the element is in sight".to_owned())
+                        reread = false;
+                        let reason = "only the edge of the element is in sight";
+                        Err((reason.to_owned(), Some(direction)))
                     }
                     [_] => Ok(Ok(())),
                     ref found => Ok(Err(format!(
@@ -779,17 +791,19 @@ impl Direction {
 async fn wait<T>(
     agent: &Agent,
     timeout: Duration,
-    check: impl FnMut(&Screen) -> Result<T, String>,
+    mut check: impl FnMut(&Screen) -> Result<T, String>,
 ) -> Result<T, String> {
-    wait_scrolling(agent, timeout, None, check).await
+    wait_scrolling(agent, timeout, |screen| {
+        check(screen).map_err(|reason| (reason, None))
+    })
+    .await
 }
 
-/// Like [`wait`], scrolling after each reading that `check` doesn't accept.
+/// Like [`wait`], but `check` also says where to scroll, if anywhere, before the next reading.
 async fn wait_scrolling<T>(
     agent: &Agent,
     timeout: Duration,
-    scroll: Option<Direction>,
-    mut check: impl FnMut(&Screen) -> Result<T, String>,
+    mut check: impl FnMut(&Screen) -> Result<T, (String, Option<Direction>)>,
 ) -> Result<T, String> {
     // Reading the screen for the first time can take longer than the whole wait.
     let mut read = agent.screen().await;
@@ -799,9 +813,9 @@ async fn wait_scrolling<T>(
         let (reason, scroll) = match read {
             Ok(screen) => match check(&screen) {
                 Ok(found) => return Ok(found),
-                Err(reason) => {
+                Err(rejected) => {
                     shown = format!(". On the screen:\n{}", screen.describe());
-                    (reason, scroll)
+                    rejected
                 }
             },
             Err(failure) if failure.retriable => (failure.message, None),
@@ -830,6 +844,7 @@ fn fail(action: &str, target: &str, error: &str) -> ! {
 #[cfg(all(test, unix))]
 mod tests {
     use super::script::Script;
+    use super::simulator::Simulator;
     use super::*;
 
     const SHORT: Duration = Duration::from_secs(1);
@@ -1132,6 +1147,95 @@ echo '{"success": true, "data": {"nodes": [{"index": 0, "bundleId": "com.shop", 
         let scrolls = calls.iter().filter(|call| call.starts_with("scroll"));
         assert_eq!(scrolls.count(), 2);
         mobile.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_element_in_sight_isnt_scrolled_away_by_a_reading_cut_short() {
+        let driver = Script::new(
+            r#"cut=false
+[ "$1" = snapshot ] && [ ! -f "$0.read" ] && : > "$0.read" && cut=true
+echo '{"success": true, "data": {"truncated": '$cut', "nodes": [{"index": 0, "bundleId": "com.shop", "kind": "application", "rect": {"x": 0, "y": 0, "width": 400, "height": 800}}, {"index": 1, "parentIndex": 0, "bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {"x": 0, "y": 40, "width": 90, "height": 30}}]}}'"#,
+        );
+        let adb = Script::new("");
+        let mobile = Mobile {
+            opened: opened(&driver, &adb, "cut-short").await,
+            server: (),
+        };
+        let paid = mobile.get_by_text("Paid").first();
+        mobile.scroll_until_visible(&paid, Direction::Down).await;
+        let calls = driver.calls();
+        let count = |command: &str| {
+            calls
+                .iter()
+                .filter(|call| call.starts_with(command))
+                .count()
+        };
+        assert_eq!((count("snapshot"), count("scroll")), (2, 0));
+        mobile.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_reading_cut_short_without_the_element_is_done_again_before_scrolling() {
+        // What each reading shows of the element, and whether it's cut.
+        for (readings, scrolls) in [
+            ("nothing:true all:false", 0),
+            ("nothing:true nothing:true all:true", 1),
+            ("nothing:true edge:false nothing:true all:false", 1),
+        ] {
+            let driver = Script::new(&format!(
+                r#"set -- "$1" {readings}
+shift "$(grep -c ^snapshot "$(dirname "$0")/calls")"
+case "$1" in
+    all:*) rect='"y": 40, "height": 30' ;;
+    edge:*) rect='"y": 797, "height": 3' ;;
+    *) rect='' ;;
+esac
+node=''
+[ -z "$rect" ] || node=', {{"index": 1, "parentIndex": 0, "bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {{"x": 0, "width": 90, '"$rect"'}}}}'
+echo '{{"success": true, "data": {{"truncated": '"${{1#*:}}"', "nodes": [{{"index": 0, "bundleId": "com.shop", "kind": "application", "rect": {{"x": 0, "y": 0, "width": 400, "height": 800}}}}'"$node"']}}}}'"#
+            ));
+            let adb = Script::new("");
+            let mobile = Mobile {
+                opened: opened(&driver, &adb, "missed").await,
+                server: (),
+            };
+            let paid = mobile.get_by_text("Paid");
+            mobile.scroll_until_visible(&paid, Direction::Down).await;
+            let calls = driver.calls();
+            let count = |command: &str| {
+                let calls = calls.iter();
+                calls.filter(|call| call.starts_with(command)).count()
+            };
+            let read = readings.split(' ').count();
+            assert_eq!(
+                (count("snapshot"), count("scroll")),
+                (read, scrolls),
+                "{readings}"
+            );
+            mobile.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn behind_a_window_of_ios_only_what_it_shows_is_visible() {
+        let driver = Script::new(
+            r#"echo '{"success": true, "data": {"nodes": [{"index": 0, "kind": "alert", "label": "Save Password?", "rect": {"x": 0, "y": 0, "width": 400, "height": 800}}, {"index": 1, "parentIndex": 0, "kind": "button", "label": "Not Now", "rect": {"x": 0, "y": 40, "width": 90, "height": 30}}]}}'"#,
+        );
+        let adb = Script::new("");
+        let mut opened = opened(&driver, &adb, "window").await;
+        opened.agent.phone = Phone::Simulator(Simulator {
+            udid: "none".into(),
+        });
+        // There's no simulator to stop it in.
+        opened.stopped = true;
+        let mobile = Mobile { opened, server: () };
+        assert!(mobile.get_by_text("Not Now").is_visible().await);
+        let home = mobile.get_by_text("Home").timeout(SHORT);
+        assert!(!home.is_visible().await);
+        let hidden = std::panic::AssertUnwindSafe(home.assert_hidden());
+        let error = futures_util::FutureExt::catch_unwind(hidden).await;
+        let error = *error.err().unwrap().downcast::<String>().unwrap();
+        assert!(error.contains("behind a window of the system"), "{error}");
     }
 
     #[tokio::test]

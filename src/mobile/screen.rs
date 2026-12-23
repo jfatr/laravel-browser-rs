@@ -11,7 +11,7 @@ pub(super) struct Screen {
     /// The number that ties an element's reference to this reading of the screen.
     generation: Option<u64>,
     /// Why this isn't the app's whole screen, if it isn't.
-    lacking: Option<String>,
+    lacking: Option<Lacking>,
     /// Whether something here is of the app. On iOS the driver fails when the app is stopped.
     pub(super) has_app: bool,
 }
@@ -21,8 +21,17 @@ const ANDROID_SYSTEM: &str = "com.android.systemui";
 /// What agent-device 0.21 warns of when a sheet of iOS, such as Safari's or Apple Pay's, is what
 /// it read.
 const SYSTEM_SHEET: &str = "presented over the app";
-/// Why a screen read behind an alert or a sheet of iOS isn't the app's.
-const COVERED: &str = "the app is behind a window of the system";
+
+/// Why a reading isn't the app's whole screen.
+#[derive(Debug)]
+enum Lacking {
+    /// The driver didn't read all of it: what's missing can be anywhere.
+    Cut(String),
+    /// An alert or a sheet of iOS is in front, and only that was read.
+    Covered,
+    /// Another program is in front, on Android.
+    Behind(String),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Element {
@@ -151,15 +160,26 @@ impl Screen {
     /// an app that closed or is behind something else would seem to have lost its content.
     pub(super) fn whole(&self) -> Result<(), String> {
         match &self.lacking {
-            Some(reason) => Err(reason.clone()),
+            Some(Lacking::Cut(reason) | Lacking::Behind(reason)) => Err(reason.clone()),
+            Some(Lacking::Covered) => Err("the app is behind a window of the system".to_owned()),
             None => Ok(()),
         }
     }
 
-    /// Whether a window of the system is in front of the app: then nothing of the app can be used,
-    /// but what the window shows is here.
-    pub(super) fn is_covered(&self) -> bool {
-        self.lacking.as_deref() == Some(COVERED)
+    /// Whether a window of iOS is in front of the app: then nothing of the app can be used, but
+    /// what the window shows is here. On Android it's another program, as the launcher is.
+    pub(super) const fn is_covered(&self) -> bool {
+        matches!(self.lacking, Some(Lacking::Covered))
+    }
+
+    /// What was `picked` among several, unless the one to pick can be in what wasn't read.
+    fn certain<'a>(&self, picked: Vec<&'a Element>) -> Result<Vec<&'a Element>, String> {
+        match &self.lacking {
+            Some(Lacking::Cut(reason)) if !picked.is_empty() => Err(format!(
+                "what matches may not be the one: {reason}, or name it by its testID"
+            )),
+            _ => Ok(picked),
+        }
     }
 
     /// Whether so little of `element` is in sight that it can't be used, because the edge that
@@ -186,8 +206,9 @@ impl Screen {
                 })
     }
 
-    /// The elements `steps` lead to, in the order of the screen.
-    pub(super) fn find_all(&self, steps: &[Step]) -> Vec<&Element> {
+    /// The elements `steps` lead to, in the order of the screen. It fails when they pick one among
+    /// several and part of the screen wasn't read.
+    pub(super) fn find_all(&self, steps: &[Step]) -> Result<Vec<&Element>, String> {
         let mut found: Option<Vec<&Element>> = None;
         for step in steps {
             let before = found.take();
@@ -199,7 +220,7 @@ impl Screen {
                                 outers.iter().any(|outer| self.contains(outer, element))
                             })
                     });
-                    self.matching(&within.collect::<Vec<_>>(), by)
+                    self.matching(&within.collect::<Vec<_>>(), by)?
                 }
                 Step::Named(name) => {
                     let mut found = before.unwrap_or_default();
@@ -218,29 +239,29 @@ impl Screen {
                     });
                     found
                 }
-                Step::Nth(position) => before
-                    .and_then(|found| found.get(*position).copied())
-                    .into_iter()
-                    .collect(),
-                Step::Last => before
-                    .and_then(|found| found.last().copied())
-                    .into_iter()
-                    .collect(),
+                Step::Nth(position) => {
+                    let one = before.and_then(|found| found.get(*position).copied());
+                    self.certain(one.into_iter().collect())?
+                }
+                Step::Last => {
+                    let one = before.and_then(|found| found.last().copied());
+                    self.certain(one.into_iter().collect())?
+                }
             });
         }
-        found.unwrap_or_default()
+        Ok(found.unwrap_or_default())
     }
 
     /// The only element `steps` lead to.
     pub(super) fn find(&self, steps: &[Step]) -> Result<&Element, String> {
-        match *self.find_all(steps) {
+        match *self.find_all(steps)? {
             [] => Err("nothing on the screen matches".to_owned()),
             [element] => Ok(element),
             ref several => Err(format!("{} elements match", several.len())),
         }
     }
 
-    fn matching<'a>(&self, elements: &[&'a Element], by: &By) -> Vec<&'a Element> {
+    fn matching<'a>(&self, elements: &[&'a Element], by: &By) -> Result<Vec<&'a Element>, String> {
         let those = |matches: &dyn Fn(&Element) -> bool| -> Vec<&'a Element> {
             elements
                 .iter()
@@ -248,7 +269,17 @@ impl Screen {
                 .copied()
                 .collect()
         };
-        match by {
+        // Those with only this text win over those that show it among others.
+        let showing = |elements: &[&'a Element], text: &str| {
+            let (found, exact) = showing(elements, text);
+            let found = self.innermost(&found, |_, _| true);
+            if exact {
+                Ok(found)
+            } else {
+                self.certain(found)
+            }
+        };
+        Ok(match by {
             By::TestId(id) => {
                 let found =
                     those(&|element| !element.identifier.is_empty() && id.is(&element.identifier));
@@ -270,18 +301,18 @@ impl Screen {
                 those(&|element| !element.value.is_empty() && text.is(&element.value))
             }
             By::Role(role) => those(&|element| element.kind == *role || element.role() == role),
-            By::SomeText(text) => self.innermost(&showing(elements, text), |_, _| true),
+            By::SomeText(text) => showing(elements, text)?,
             By::Button(text) => {
                 let buttons = those(&|element| matches!(element.kind.as_str(), "button" | "link"));
-                let named = self.innermost(&showing(&buttons, text), |_, _| true);
+                let named = showing(&buttons, text)?;
                 // In React Native, something that takes a press has no role unless it's given one.
                 if named.is_empty() {
-                    self.innermost(&showing(elements, text), |_, _| true)
+                    self.certain(showing(elements, text)?)?
                 } else {
                     named
                 }
             }
-        }
+        })
     }
 
     /// `found` without the elements that contain another of them that's the `same`: a container
@@ -313,7 +344,7 @@ impl Screen {
             .filter(|inner| {
                 inner.shown && (inner.position == element.position || self.contains(element, inner))
             })
-            .any(|inner| matches(&inner.label) || matches(&inner.value))
+            .any(|inner| inner.shown_texts().any(&matches))
     }
 
     /// Whether `element`, or something inside it, shows `text` among others.
@@ -322,9 +353,9 @@ impl Screen {
     }
 
     pub(super) fn shows(&self, text: &TextPattern) -> bool {
-        self.elements.iter().any(|element| {
-            element.shown && (text.is_in(&element.label) || text.is_in(&element.value))
-        })
+        self.elements
+            .iter()
+            .any(|element| element.shown && element.shown_texts().any(|shown| text.is_in(shown)))
     }
 
     /// How `agent-device` names the element, valid only while the screen stays as it was read.
@@ -353,7 +384,7 @@ impl Screen {
 }
 
 /// Why these nodes aren't the app's whole screen, if they aren't.
-fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<String> {
+fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<Lacking> {
     let quality = &data["snapshotQuality"];
     let cut = data["truncated"] == true || quality["state"] == "sparse";
     if nodes.is_empty() || cut {
@@ -364,9 +395,9 @@ fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<Strin
         };
         let why = quality["reason"].as_str();
         let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
-        return Some(format!(
+        return Some(Lacking::Cut(format!(
             "{what}{why}; if it always does here, check it on a screen with fewer elements, or assert what this one should show instead"
-        ));
+        )));
     }
     // Android tells the program each element is of.
     if let Some(package) = package {
@@ -375,10 +406,10 @@ fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<Strin
             return None;
         }
         let front = programs.find(|program| *program != ANDROID_SYSTEM);
-        return Some(format!(
+        return Some(Lacking::Behind(format!(
             "the app isn't in front: {} is",
             front.unwrap_or("something else")
-        ));
+        )));
     }
     // On iOS a stopped app is an error of agent-device's, and what covers the app is read alone.
     let alert = nodes
@@ -388,7 +419,7 @@ fn lacking(data: &Value, nodes: &[Value], package: Option<&str>) -> Option<Strin
         let mut warnings = warnings.iter().filter_map(Value::as_str);
         warnings.any(|warning| warning.contains(SYSTEM_SHEET))
     });
-    (alert || sheet).then(|| COVERED.to_owned())
+    (alert || sheet).then_some(Lacking::Covered)
 }
 
 impl Element {
@@ -466,6 +497,14 @@ impl Element {
         }
     }
 
+    /// The texts it shows, without those it doesn't have. An empty field shows its empty content.
+    fn shown_texts(&self) -> impl Iterator<Item = &str> {
+        let label = Some(self.label.as_str()).filter(|label| !label.is_empty());
+        let value =
+            Some(self.value.as_str()).filter(|value| !value.is_empty() || is_field(&self.kind));
+        label.into_iter().chain(value)
+    }
+
     /// Whether what is inside is cut at its edges when it moves: it's a list or the whole screen.
     fn clips(&self, vertical: bool) -> bool {
         let lists = ["scroll", "list", "recycler", "collection", "table", "grid"];
@@ -515,8 +554,8 @@ impl Frame {
     }
 }
 
-/// The elements with `text`; when some have only that text, those.
-fn showing<'a>(elements: &[&'a Element], text: &str) -> Vec<&'a Element> {
+/// The elements with `text`; when some have only that text, those, and that they do.
+fn showing<'a>(elements: &[&'a Element], text: &str) -> (Vec<&'a Element>, bool) {
     let text = text.to_lowercase();
     let found: Vec<_> = elements
         .iter()
@@ -528,7 +567,11 @@ fn showing<'a>(elements: &[&'a Element], text: &str) -> Vec<&'a Element> {
         .filter(|element| element.label.to_lowercase() == text)
         .copied()
         .collect();
-    if exact.is_empty() { found } else { exact }
+    if exact.is_empty() {
+        (found, false)
+    } else {
+        (exact, true)
+    }
 }
 
 #[cfg(test)]
@@ -560,7 +603,7 @@ mod tests {
     }
 
     fn labels<'a>(screen: &'a Screen, steps: &[Step]) -> Vec<&'a str> {
-        let found = screen.find_all(steps).into_iter();
+        let found = screen.find_all(steps).unwrap().into_iter();
         found.map(|element| element.label.as_str()).collect()
     }
 
@@ -721,6 +764,83 @@ mod tests {
         let tea = Step::Find(By::Text("Tea".into()));
         assert_eq!(labels(&screen, std::slice::from_ref(&tea)).len(), 2);
         assert_eq!(labels(&screen, &[list, tea]).len(), 1);
+    }
+
+    #[test]
+    fn one_is_picked_among_several_only_when_none_was_left_out() {
+        let read = |root: &str, cut: &Value| {
+            let mut data = json!({"nodes": [
+                node(0, None, root, "", "", 0.0),
+                node(1, Some(0), "button", "row", "Save as draft", 0.0),
+                node(2, Some(0), "button", "row", "Send", 20.0),
+                node(3, Some(0), "text", "title", "Invoice", 40.0),
+            ]});
+            data["nodes"][0]["rect"]["height"] = 800.0.into();
+            for (name, value) in cut.as_object().unwrap() {
+                data[name] = value.clone();
+            }
+            Screen::read(&data, None).unwrap()
+        };
+        let rows = || Step::Find(By::TestId("row".into()));
+        let picks = [
+            (vec![rows(), Step::Last], "Send"),
+            (vec![rows(), Step::Nth(0)], "Save as draft"),
+            (vec![Step::Find(By::Button("Save".into()))], "Save as draft"),
+            (
+                vec![Step::Find(By::SomeText("save".into()))],
+                "Save as draft",
+            ),
+            (vec![Step::Find(By::Button("Invoice".into()))], "Invoice"),
+        ];
+        let certain = [
+            (vec![rows(), Step::Nth(9)], None),
+            (vec![rows(), Step::WithText("Send".into())], Some("Send")),
+            (vec![Step::Find(By::Button("Send".into()))], Some("Send")),
+            (vec![Step::Find(By::SomeText("send".into()))], Some("Send")),
+            (vec![Step::Find(By::Button("Edit".into()))], None),
+        ];
+        // An alert of iOS is read alone, but whole.
+        for root in ["application", "alert"] {
+            let screen = read(root, &json!({}));
+            for (steps, label) in &picks {
+                assert_eq!(labels(&screen, steps), [*label], "{root}: {steps:?}");
+            }
+        }
+        for cut in [
+            json!({"truncated": true}),
+            json!({"snapshotQuality": {"state": "sparse"}}),
+        ] {
+            let screen = read("application", &cut);
+            for (steps, _) in &picks {
+                let error = screen.find_all(steps).unwrap_err();
+                assert!(error.contains("the whole screen"), "{steps:?}: {error}");
+            }
+            for (steps, label) in &certain {
+                assert_eq!(labels(&screen, steps), Vec::from_iter(*label), "{steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_isnt_there_isnt_an_empty_one() {
+        let mut filled = node(1, Some(0), "text-field", "field", "Rome", 0.0);
+        filled["value"] = "Rome".into();
+        let mut empty = node(2, Some(0), "text-field", "field", "Name", 20.0);
+        empty["placeholder"] = "Name".into();
+        empty["value"] = "Name".into();
+        let text = node(3, Some(0), "text", "field", "Paid", 40.0);
+        let screen = screen(&[filled, empty, text]);
+        let nothing = regex::Regex::new("^$").unwrap();
+        for step in [
+            Step::WithText("".into()),
+            Step::WithText(nothing.clone().into()),
+            Step::Containing(nothing.into()),
+        ] {
+            let steps = [Step::Find(By::TestId("field".into())), step];
+            let found = screen.find_all(&steps).unwrap();
+            let positions: Vec<_> = found.iter().map(|element| element.position).collect();
+            assert_eq!(positions, [2], "{steps:?}");
+        }
     }
 
     #[test]
