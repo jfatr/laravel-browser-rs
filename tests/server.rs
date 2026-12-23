@@ -15,6 +15,8 @@ use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use laravel_browser::{BrowserServiceProvider, MarkServedRequests, TestServer};
 
+mod database;
+
 db::migrations!(fn migrations = "tests/fixtures/migrations");
 
 struct SignedUp;
@@ -140,7 +142,7 @@ impl laravel::http::Middleware for ClearExtensions {
 }
 
 fn builder(root: &Path) -> laravel::foundation::ApplicationBuilder {
-    let url = format!("sqlite://{}", root.join("database.sqlite").display());
+    let url = database::url(root.join("database.sqlite"));
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
