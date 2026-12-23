@@ -12,6 +12,8 @@ use laravel::{Application, hash};
 use laravel_browser::{BrowserServiceProvider, BrowsesFrontend, Frontend};
 use serde_json::{Value, json};
 
+mod database;
+
 db::migrations!(fn migrations = "tests/fixtures/next-migrations");
 
 static NEXT: LazyLock<Frontend> = LazyLock::new(|| {
@@ -139,15 +141,8 @@ fn application() -> Application {
             providers.add(BrowserServiceProvider);
         })
         .with_envs([
-            ("DB_CONNECTION", "primary"),
-            (
-                "DATABASE_URL",
-                concat!(
-                    "sqlite://",
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/target/next-tests.sqlite"
-                ),
-            ),
+            ("DB_CONNECTION", "primary".to_owned()),
+            ("DATABASE_URL", database::url("target/next-tests.sqlite")),
         ])
         .with_migrations(migrations())
         .refresh_database()
