@@ -68,14 +68,7 @@ impl Browse {
 
     /// Bind an isolated context to a local test case. Use only with local fixtures.
     pub async fn connect_case(base_url: &str, id: &str) -> Browse<()> {
-        assert!(
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "invalid case identifier"
-        );
+        assert!(valid_case(id), "invalid case identifier");
         let url = Self::normalize_url(base_url);
         let proxy = CaseProxy::start(&url, id).await;
         Browse::open(url, (), None, Some(proxy)).await
@@ -245,6 +238,15 @@ impl<S> Drop for Browse<S> {
                 + std::time::Duration::from_secs(5),
         );
     }
+}
+
+/// Whether a pool of servers can know a test by `id`.
+pub(crate) fn valid_case(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 // Chromium follows redirects outside Playwright's route handler. A per-context

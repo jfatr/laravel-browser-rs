@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 
 use crate::{Error, driver, lane, loopback, machine};
 
@@ -241,18 +242,9 @@ async fn forward(
     };
 
     let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "laravel-browser: the request body couldn't be read",
-        )
-            .into_response();
-    };
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
 
     let mut headers = parts.headers.clone();
-    strip_hop_by_hop(&mut headers);
-    headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::HOST);
     // A browser that opened the lane host on the bridge itself (an application that serves its
     // own pages) is told to the application as a proxy would, port included, so the URLs and
@@ -273,29 +265,57 @@ async fn forward(
         headers.insert(header::HOST, value);
     }
 
+    let body = match read_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused.into_response(),
+    };
+    let url = format!("http://127.0.0.1:{port}{path}");
+    relay(client, parts.method, &url, headers, body)
+        .await
+        .unwrap_or_else(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("laravel-browser: the test on lane {port} didn't answer: {error}"),
+            )
+                .into_response()
+        })
+}
+
+/// The whole body of a request, or the answer when it can't be read.
+pub(crate) async fn read_body(body: Body) -> Result<Bytes, (StatusCode, &'static str)> {
+    axum::body::to_bytes(body, usize::MAX).await.map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "laravel-browser: the request body couldn't be read",
+        )
+    })
+}
+
+/// Send a request on to `url` and stream back its response. Without `Host` in `headers`, the
+/// request carries the one of `url`.
+pub(crate) async fn relay(
+    client: &reqwest::Client,
+    method: Method,
+    url: &str,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, reqwest::Error> {
+    strip_hop_by_hop(&mut headers);
+    headers.remove(header::CONTENT_LENGTH);
+
     let upstream = client
-        .request(parts.method, format!("http://127.0.0.1:{port}{path}"))
+        .request(method, url)
         .headers(headers)
         .body(body)
         .send()
-        .await;
-
-    match upstream {
-        Ok(upstream) => {
-            let status = upstream.status();
-            let mut headers = upstream.headers().clone();
-            strip_hop_by_hop(&mut headers);
-            let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            response
-        }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("laravel-browser: the test on lane {port} didn't answer: {error}"),
-        )
-            .into_response(),
-    }
+        .await?;
+    let status = upstream.status();
+    let mut headers = upstream.headers().clone();
+    strip_hop_by_hop(&mut headers);
+    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 fn lane_of(headers: &HeaderMap, routing: &Routing) -> Option<u16> {

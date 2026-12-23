@@ -193,6 +193,86 @@ for the case's requests to finish before it resets the case. Plain
 Run `cargo test --locked --test case_context --test parity` with PHP CLI and
 Chromium installed to check header separation and both example backends.
 
+## Mobile apps
+
+A test can drive an app, such as an Expo or React Native one, in the iOS simulator or the
+Android emulator. The app talks to the test's own application, so its rows, its fakes and its
+clock apply as they do in the browser. A file the app uploads to S3 through a temporary URL
+lands in the fake disk:
+
+```rust
+use std::sync::LazyLock;
+use laravel::testing::prelude::*;
+use laravel_browser::{MobileApp, OpensMobileApp};
+
+static IPHONE: LazyLock<MobileApp> =
+    LazyLock::new(|| MobileApp::ios("../app/build/Shop.app", "shop-tests"));
+static ANDROID: LazyLock<MobileApp> =
+    LazyLock::new(|| MobileApp::android("../app/build/shop.apk", "shop-tests"));
+
+#[laravel::test]
+async fn an_invoice_is_uploaded(app: Application) -> laravel::Result<()> {
+    let disk = laravel::storage::fake("s3")?;
+
+    let mobile = app.mobile(&IPHONE).await;
+    mobile.fill("#invoice-name", "january.pdf").await;
+    mobile.press("Upload").await;
+    mobile.assert_see("Invoice received").await;
+
+    disk.assert_exists("invoices/january.pdf").await;
+    Ok(())
+}
+```
+
+It needs [agent-device](https://agent-device.dev) (Node), tested with 0.21. iOS also needs a
+Mac with Xcode, and Android the SDK, with `ANDROID_HOME` set. Name the simulator or the emulator
+the tests use, or give the UDID of a simulator that shares its name; it starts by itself:
+
+```shell
+npm install -g agent-device
+xcrun simctl create shop-tests "iPhone 17"
+avdmanager create avd -n shop-tests -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7
+```
+
+- **On iOS, give the tests a simulator of their own.** Each test starts with the app newly
+  installed, and that erases the whole keychain of the simulator, with the sessions of its other
+  apps. On Android only the app's own data is erased.
+- Build the app with its JavaScript inside, and with `http://localhost:9898` as the URL of its
+  API. Another port goes in `.api_port(port)`. The app must allow plain HTTP to it: on iOS with
+  `NSAllowsLocalNetworking`, as Expo's do, and on Android with `usesCleartextTraffic`, which
+  release builds leave out.
+- A simulator or emulator runs one test at a time, also across processes. All the simulators
+  share the port of the API, so iOS tests run one after another. Each emulator has ports of its
+  own: with a `MobileApp` for each, their tests run at the same time.
+- The app stops when `mobile` is dropped, and the test fails when it can't be stopped. End with
+  `mobile.close().await` to also wait for the requests the app had sent, so the errors they
+  report fail the test. One without an answer after ten seconds, such as a long poll, fails it
+  too. A server of your own, opened with `connect`, can still be working after it answers.
+- `click`, `fill` and `text` take a `testID` (`#invoice-name`) or a text (`text=Paid`). For
+  more, `get_by_test_id`, `get_by_text`, `get_by_role` and the others give a locator, which
+  can look inside, filter, count and assert: `mobile.get_by_test_id("row").containing("INV-1")`.
+  Texts can be a `Regex`.
+- `mobile.agent_device(&["back"])` runs any other command of the driver.
+
+To run the same steps on both, or against PHP and Rust, write them in a function that takes a
+`&Mobile<S>`, and open the app with `IPHONE.connect(&url)` or, for a pool of servers,
+`IPHONE.connect_case(&url, &case_id)`. PHP's own fakes have to answer uploads there: only a Rust
+application served by the test has its fake disks reachable by the app.
+
+What it doesn't do: WebSockets through the port; push notifications; the clock of the phone,
+which stays real when the test travels in time; signing the app in, as `acting_as` doesn't reach
+it. What the app sends to other services, such as analytics, still goes to them.
+
+The crate's own check builds a small app and runs one scenario against both backends. For
+Android it needs a JDK too:
+
+```shell
+xcrun simctl create laravel-browser "iPhone 17"
+cargo test --locked --test mobile ios:: -- --ignored
+avdmanager create avd -n laravel-browser -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7
+cargo test --locked --test mobile android:: -- --ignored
+```
+
 ## JavaScript coverage for test impact analysis
 
 When `LARAVEL_TIA_JS_COVERAGE_DIR` is set, as `laravel-testing-rs` does while it
