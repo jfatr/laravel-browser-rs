@@ -679,8 +679,8 @@ impl<S> Mobile<S> {
             let found = wait_scrolling(&agent, timeout, Some(direction), |screen| {
                 match screen.find_all(&steps)[..] {
                     [] => Err("0 elements match".to_owned()),
-                    // Too little to use it. One that is still so after scrolling is that thin.
-                    [element] if !peeked && element.frame.is_sliver() => {
+                    // One that is still so after scrolling is at the end of the list.
+                    [element] if !peeked && screen.is_cut(element, direction) => {
                         peeked = true;
                         Err("only the edge of the element is in sight".to_owned())
                     }
@@ -1091,7 +1091,9 @@ esac"#,
         opened.api.close_timeout = SHORT;
         let url = format!("http://127.0.0.1:{}/api/forever", opened.api.port);
         let request = tokio::spawn(crate::loopback::client(None).get(url).send());
-        ASKED.notified().await;
+        tokio::time::timeout(SHORT * 5, ASKED.notified())
+            .await
+            .expect("the request didn't arrive");
 
         let started = Instant::now();
         let closing = Mobile { opened, server }.close();
@@ -1110,14 +1112,14 @@ esac"#,
 
     #[tokio::test]
     async fn scrolling_goes_on_while_only_the_edge_of_the_element_is_in_sight() {
-        // Each scroll shows more of the element, from nothing on.
+        // Each scroll shows more of the element, from nothing on, at the bottom of the screen.
         let driver = Script::new(
             r#"scrolls=$(grep -c ^scroll "$(dirname "$0")/calls")
 case "$1:$scrolls" in
-    snapshot:0) node='{"bundleId": "com.shop", "kind": "other"}' ;;
-    snapshot:*) node='{"bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {"x": 0, "y": 0, "width": 90, "height": '$((scrolls * 5))'}}' ;;
+    snapshot:0) node='' ;;
+    snapshot:*) node=', {"index": 1, "parentIndex": 0, "bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {"x": 0, "y": '$((800 - scrolls * 5))', "width": 90, "height": '$((scrolls * 5))'}}' ;;
 esac
-echo '{"success": true, "data": {"nodes": ['"$node"']}}'"#,
+echo '{"success": true, "data": {"nodes": [{"index": 0, "bundleId": "com.shop", "kind": "application", "rect": {"x": 0, "y": 0, "width": 400, "height": 800}}'"$node"']}}'"#,
         );
         let adb = Script::new("");
         let mobile = Mobile {
@@ -1129,6 +1131,22 @@ echo '{"success": true, "data": {"nodes": ['"$node"']}}'"#,
         let calls = driver.calls();
         let scrolls = calls.iter().filter(|call| call.starts_with("scroll"));
         assert_eq!(scrolls.count(), 2);
+        mobile.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_thin_element_in_sight_isnt_scrolled_away() {
+        let driver = Script::new(
+            r#"echo '{"success": true, "data": {"nodes": [{"index": 0, "bundleId": "com.shop", "kind": "application", "rect": {"x": 0, "y": 0, "width": 400, "height": 800}}, {"index": 1, "parentIndex": 0, "bundleId": "com.shop", "kind": "text", "label": "Paid", "rect": {"x": 0, "y": 40, "width": 90, "height": 3}}]}}'"#,
+        );
+        let adb = Script::new("");
+        let mobile = Mobile {
+            opened: opened(&driver, &adb, "thin").await,
+            server: (),
+        };
+        let paid = mobile.get_by_text("Paid");
+        mobile.scroll_until_visible(&paid, Direction::Down).await;
+        assert!(!driver.calls().iter().any(|call| call.starts_with("scroll")));
         mobile.close().await;
     }
 

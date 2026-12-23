@@ -207,6 +207,8 @@ mod tests {
     use super::*;
     use axum::http::HeaderMap;
 
+    const ARRIVAL: Duration = Duration::from_secs(5);
+
     /// A server that answers with the headers it got.
     async fn echo() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -323,7 +325,8 @@ mod tests {
         let body = tokio_stream(body);
         let half = tokio::spawn(to("/half").body(reqwest::Body::wrap_stream(body)).send());
         let whole = tokio::spawn(to("/whole").send());
-        assert_eq!(arrivals.recv().await.unwrap(), "/whole");
+        let arrived = tokio::time::timeout(ARRIVAL, arrivals.recv()).await;
+        assert_eq!(arrived.unwrap().as_deref(), Some("/whole"));
         whole.abort();
 
         port.close().await.unwrap();
@@ -369,14 +372,15 @@ mod tests {
             port.close_timeout = Duration::from_millis(200);
             let url = format!("http://127.0.0.1:{}/", port.port);
             let request = tokio::spawn(loopback::client(None).get(url).send());
-            assert_eq!(told.recv().await, Some("got"));
+            let got = tokio::time::timeout(ARRIVAL, told.recv()).await;
+            assert_eq!(got, Ok(Some("got")));
 
             if closes {
                 assert!(port.close().await.unwrap_err().contains("still running"));
             } else {
                 drop(port);
             }
-            let cut = tokio::time::timeout(Duration::from_secs(5), told.recv()).await;
+            let cut = tokio::time::timeout(ARRIVAL, told.recv()).await;
             assert_eq!(cut, Ok(Some("cut")));
             request.abort();
         }

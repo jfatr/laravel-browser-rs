@@ -1,7 +1,10 @@
 use std::time::Duration;
 
+use serde_json::Value;
+
 use super::agent::Agent;
 use super::screen::{By, Element, Frame, Screen, Step};
+use super::turn::say;
 use super::{ACTION_TIMEOUT, ASSERTION_TIMEOUT, TextPattern, wait};
 use crate::driver;
 
@@ -9,6 +12,8 @@ use crate::driver;
 /// happens when the tap opened another screen at once.
 const UNCERTAIN_TAP: &str = "XCTest recorded a failure while executing tap";
 const UNCERTAIN_TAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// What it warns of when it couldn't look, but something on the screen changed.
+const LANDED_TAP: &str = "treating the tap as landed";
 
 /// An element of the app, or several, found anew on the screen each time it's used. It comes
 /// from [`Mobile`](crate::Mobile), and from another locator to look inside it.
@@ -118,6 +123,9 @@ impl<'a> MobileLocator<'a> {
     }
 
     /// Tap it.
+    ///
+    /// On iOS the driver sometimes can't tell whether the tap arrived. When the screen shows that
+    /// it probably did, the test goes on and a line on stderr says so.
     ///
     /// # Panics
     ///
@@ -320,6 +328,9 @@ impl<'a> MobileLocator<'a> {
         let (agent, steps) = (self.agent.clone(), self.steps.clone());
         let timeout = self.timeout.unwrap_or(ACTION_TIMEOUT);
         let value = value.map(str::to_owned);
+        let uncertain = format!(
+            "{action} on {self}: the driver couldn't tell whether the tap arrived; it's taken as done because"
+        );
         let result = driver::run_while_awaited(async move {
             let mut before: Option<Element> = None;
             let reference = wait(&agent, timeout, |screen| {
@@ -340,16 +351,25 @@ impl<'a> MobileLocator<'a> {
             match value {
                 Some(value) => agent.input(&[command, &reference], &value).await,
                 None => match agent.run(&[command, &reference]).await {
-                    // It did arrive when it took the element away.
+                    // It most likely arrived when the element is gone. One that left by itself would
+                    // look the same.
                     Err(error) if error.contains(UNCERTAIN_TAP) => {
                         wait(&agent, UNCERTAIN_TAP_TIMEOUT, |screen| {
                             check(screen.find_all(&steps).is_empty(), || error.clone())?;
                             screen.whole()
                         })
                         .await
-                        .map_err(|_| error)
+                        .map_err(|_| error)?;
+                        say(&format!("{uncertain} the element is gone"));
+                        Ok(())
                     }
-                    result => result.map(drop),
+                    Ok(answer) => {
+                        if is_uncertain(&answer) {
+                            say(&format!("{uncertain} the screen changed"));
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 },
             }
         })
@@ -423,6 +443,13 @@ impl<'a> MobileLocator<'a> {
     }
 }
 
+/// Whether the driver took a tap as done without knowing it.
+fn is_uncertain(answer: &Value) -> bool {
+    answer["warning"]
+        .as_str()
+        .is_some_and(|warning| warning.contains(LANDED_TAP))
+}
+
 impl std::fmt::Display for MobileLocator<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (position, step) in self.steps.iter().enumerate() {
@@ -451,4 +478,19 @@ impl std::fmt::Display for MobileLocator<'_> {
 
 fn check(holds: bool, reason: impl FnOnce() -> String) -> Result<(), String> {
     if holds { Ok(()) } else { Err(reason()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_uncertain;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_warning_about_the_tap_makes_it_uncertain() {
+        let tap =
+            "XCTest reported the tap as failed, but a capture changed; treating the tap as landed.";
+        assert!(is_uncertain(&json!({"warning": tap})));
+        assert!(!is_uncertain(&json!({"warning": "the keyboard is open"})));
+        assert!(!is_uncertain(&json!({})));
+    }
 }

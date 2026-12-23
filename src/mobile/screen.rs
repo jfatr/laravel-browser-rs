@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use super::Direction;
 use super::pattern::TextPattern;
 
 /// What the app shows, read from the accessibility tree.
@@ -118,13 +119,20 @@ impl Screen {
                     .rposition(|node| node["index"].as_u64() == Some(parent))
             });
             let mut element = Element::read(node, position, parent, whole);
-            // agent-device leaves out a text that repeats the one around it: the only card of a list
-            // has that of the whole list.
+            // agent-device leaves out a text that repeats the one around it, as the only card of a
+            // list has that of the whole list, and also a long testID.
+            let outer = |field: fn(&Element) -> &String| {
+                ancestors(&elements, parent)
+                    .map(field)
+                    .find(|text| !text.is_empty())
+                    .cloned()
+                    .unwrap_or_default()
+            };
             if node["inheritsLabel"] == true {
-                let outer = std::iter::successors(parent, |&parent| elements[parent].parent)
-                    .map(|parent| &elements[parent].label)
-                    .find(|label| !label.is_empty());
-                element.label = outer.cloned().unwrap_or_default();
+                element.label = outer(|element| &element.label);
+            }
+            if node["inheritsIdentifier"] == true {
+                element.identifier = outer(|element| &element.identifier);
             }
             elements.push(element);
         }
@@ -144,6 +152,30 @@ impl Screen {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
         }
+    }
+
+    /// Whether so little of `element` is in sight that it can't be used, because the edge that
+    /// `direction` brings content from cuts it. agent-device ends what is cut exactly there. A thin
+    /// element that is whole and touches that edge looks the same.
+    pub(super) fn is_cut(&self, element: &Element, direction: Direction) -> bool {
+        let edge = |frame: Frame| match direction {
+            Direction::Up => frame.y,
+            Direction::Down => frame.y + frame.height,
+            Direction::Left => frame.x,
+            Direction::Right => frame.x + frame.width,
+        };
+        let vertical = matches!(direction, Direction::Up | Direction::Down);
+        let length = if vertical {
+            element.frame.height
+        } else {
+            element.frame.width
+        };
+        length < 8.0
+            && ancestors(&self.elements, element.parent)
+                .map(|around| (around, edge(around.frame)))
+                .any(|(around, end)| {
+                    around.clips(vertical) && (end - edge(element.frame)).abs() <= 1.0
+                })
     }
 
     /// The elements `steps` lead to, in the order of the screen.
@@ -426,12 +458,27 @@ impl Element {
         }
     }
 
+    /// Whether what is inside is cut at its edges when it moves: it's a list or the whole screen.
+    fn clips(&self, vertical: bool) -> bool {
+        let lists = ["scroll", "list", "recycler", "collection", "table", "grid"];
+        self.parent.is_none()
+            || lists.iter().any(|list| self.kind.contains(list))
+                && !(vertical && self.kind.contains("horizontal"))
+    }
+
     /// Whether it's the same element in the same place, so it isn't moving.
     pub(super) fn stayed(&self, before: &Self) -> bool {
         self.identifier == before.identifier
             && self.label == before.label
             && self.frame == before.frame
     }
+}
+
+/// From the element at `parent` out to the whole screen.
+fn ancestors(elements: &[Element], parent: Option<usize>) -> impl Iterator<Item = &Element> {
+    std::iter::successors(parent.map(|parent| &elements[parent]), |element| {
+        element.parent.map(|parent| &elements[parent])
+    })
 }
 
 fn is_field(kind: &str) -> bool {
@@ -450,11 +497,6 @@ impl Frame {
             width: side("width"),
             height: side("height"),
         }
-    }
-
-    /// Whether it's thinner than anything one can touch, as what the edge of a list cuts.
-    pub(super) fn is_sliver(self) -> bool {
-        self.width.min(self.height) < 8.0
     }
 
     fn overlaps(self, other: Self) -> bool {
@@ -554,6 +596,52 @@ mod tests {
             found(&screen, By::Text(text.into())).as_deref(),
             Ok("@e4~s7")
         );
+    }
+
+    #[test]
+    fn a_field_has_the_long_test_id_of_the_view_it_is_in() {
+        let mut field = node(2, Some(1), "text-field", "", "", 0.0);
+        field["inheritsIdentifier"] = true.into();
+        field["value"] = "Tea".into();
+        field["enabled"] = false.into();
+        let id = "create-invoice-description";
+        let screen = screen(&[node(1, Some(0), "other", id, "", 0.0), field]);
+        let found = screen.find(&[Step::Find(By::TestId(id.into()))]).unwrap();
+        assert_eq!((found.text(), found.enabled), ("Tea", false));
+    }
+
+    #[test]
+    fn an_element_is_cut_by_the_edge_its_content_comes_in_by() {
+        let thin = |parent, id, y, width, height| {
+            let mut node = node(9, Some(parent), "other", id, "", y);
+            node["rect"]["width"] = json!(width);
+            node["rect"]["height"] = json!(height);
+            node
+        };
+        let mut list = node(1, Some(0), "scroll-view", "", "", 100.0);
+        list["rect"]["height"] = json!(500.0);
+        let screen = screen(&[
+            list,
+            node(2, Some(1), "other", "card", "", 200.0),
+            thin(1, "bottom", 597.0, 90.0, 3.0),
+            thin(1, "top", 100.0, 90.0, 3.0),
+            thin(1, "middle", 300.0, 90.0, 3.0),
+            thin(2, "in-card", 217.0, 90.0, 3.0),
+            thin(1, "tall", 400.0, 3.0, 200.0),
+            thin(0, "screen", 797.0, 90.0, 3.0),
+        ]);
+        for (id, down, up) in [
+            ("bottom", true, false),
+            ("top", false, true),
+            ("middle", false, false),
+            ("in-card", false, false),
+            ("tall", false, false),
+            ("screen", true, false),
+        ] {
+            let element = screen.find(&[Step::Find(By::TestId(id.into()))]).unwrap();
+            assert_eq!(screen.is_cut(element, Direction::Down), down, "{id}");
+            assert_eq!(screen.is_cut(element, Direction::Up), up, "{id}");
+        }
     }
 
     #[test]
