@@ -207,8 +207,9 @@ impl Page {
 fn is_at(url: &str, path: &str) -> bool {
     url.strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
-        .and_then(|rest| rest[rest.find('/')?..].strip_prefix(path))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#']))
+        .and_then(|rest| rest.split(['?', '#']).next())
+        .and_then(|base| base.get(base.find('/')?..))
+        == Some(path)
 }
 
 #[cfg(test)]
@@ -226,7 +227,16 @@ mod tests {
         }
         assert!(is_at("http://localhost/", "/"));
         assert!(is_at("http://localhost/a.b?tab=1&x=2", "/a.b"));
-        assert!(is_at("http://localhost/posts?tab=1", "/posts?tab=1"));
+    }
+
+    #[test]
+    fn the_expected_path_cannot_include_a_query_or_fragment() {
+        let url = "http://localhost/posts?tab=1#top";
+        assert!(is_at(url, "/posts"));
+        assert!(!is_at(url, "/posts?tab=1"));
+        assert!(!is_at(url, "/posts?tab=1#top"));
+        assert!(!is_at("http://localhost/posts#top", "/posts#top"));
+        assert!(!is_at("http://localhost?next=/posts", "/posts"));
     }
 
     #[test]
