@@ -114,22 +114,16 @@ impl<S> Browse<S> {
             tokio::try_join!(ready, driver::browser()).unwrap_or_else(|error| panic!("{error}"));
         let proxy_url = case_proxy.as_ref().map(|proxy| proxy.url.clone());
         let context = driver::run(async move {
-            let context = if let Some(url) = proxy_url {
-                use playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
-                browser
-                    .new_context_with_options(
-                        BrowserContextOptions::builder()
-                            .proxy(ProxySettings::new(url).bypass("<-loopback>"))
-                            .build(),
-                    )
-                    .await?
-            } else {
-                let context = browser.new_context().await?;
-                if let Some(headers) = headers {
-                    context.set_extra_http_headers(headers).await?;
-                }
-                context
-            };
+            use playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
+
+            let mut options = BrowserContextOptions::builder();
+            if let Some(url) = proxy_url {
+                options = options.proxy(ProxySettings::new(url).bypass("<-loopback>"));
+            }
+            if let Some(headers) = headers {
+                options = options.extra_http_headers(headers);
+            }
+            let context = browser.new_context_with_options(options.build()).await?;
             if coverage::enabled() {
                 coverage::prepare(&context).await?;
             }

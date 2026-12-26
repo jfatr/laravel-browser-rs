@@ -45,6 +45,8 @@ http
     try {
       if (request.url === "/health") {
         response.end("ok")
+      } else if (request.url === "/lane") {
+        response.end(request.headers["x-laravel-lane"] ?? "missing")
       } else if (request.url === "/coverage") {
         response.writeHead(200, { "content-type": "text/html" })
         response.end(`<!DOCTYPE html><html><body><p id="covered"></p><script src="/app.js"></script></body></html>`)
