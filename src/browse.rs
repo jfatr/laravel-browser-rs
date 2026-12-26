@@ -35,9 +35,7 @@ impl BrowsesFrontend for Application {
     async fn browse(&self, frontend: &'static Frontend) -> Browse {
         let server = TestServer::start(self).await;
 
-        if let Err(error) = frontend.ensure(self.config().app.base_path.clone()).await {
-            panic!("{error}");
-        }
+        let ready = frontend.ensure(self.config().app.base_path.clone());
 
         let headers = HashMap::from([(lane::HEADER.to_owned(), server.port().to_string())]);
         let url = format!(
@@ -45,7 +43,7 @@ impl BrowsesFrontend for Application {
             lane::host(&frontend.subdomain, server.port()),
             frontend.port
         );
-        Browse::open(url, server, Some(headers), None).await
+        Browse::open(url, server, Some(headers), None, ready).await
     }
 }
 
@@ -63,7 +61,14 @@ impl Browse {
     /// Open an isolated context against a running HTTP(S) server without lane headers.
     /// The caller owns the server and must keep it running throughout the test.
     pub async fn connect(base_url: &str) -> Browse<()> {
-        Browse::open(Self::normalize_url(base_url), (), None, None).await
+        Browse::open(
+            Self::normalize_url(base_url),
+            (),
+            None,
+            None,
+            std::future::ready(Ok(())),
+        )
+        .await
     }
 
     /// Bind an isolated context to a local test case. Use only with local fixtures.
@@ -71,7 +76,7 @@ impl Browse {
         assert!(valid_case(id), "invalid case identifier");
         let url = Self::normalize_url(base_url);
         let proxy = CaseProxy::start(&url, id).await;
-        Browse::open(url, (), None, Some(proxy)).await
+        Browse::open(url, (), None, Some(proxy), std::future::ready(Ok(()))).await
     }
 
     /// Validate a server URL without launching Playwright.
@@ -101,10 +106,12 @@ impl<S> Browse<S> {
         server: S,
         headers: Option<HashMap<String, String>>,
         case_proxy: Option<CaseProxy>,
+        ready: impl Future<Output = Result<(), crate::Error>>,
     ) -> Self {
-        let browser = driver::browser()
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
+        // Chromium can start while the frontend boots. Keep the readiness
+        // barrier before creating a context or sending any page requests.
+        let ((), browser) =
+            tokio::try_join!(ready, driver::browser()).unwrap_or_else(|error| panic!("{error}"));
         let proxy_url = case_proxy.as_ref().map(|proxy| proxy.url.clone());
         let context = driver::run(async move {
             let context = if let Some(url) = proxy_url {

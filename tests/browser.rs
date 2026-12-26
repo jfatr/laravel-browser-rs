@@ -114,3 +114,11 @@ async fn a_test_without_rows_sees_none(app: Application) {
 
     browser.visit("/users").await.assert_see("Users: 0").await;
 }
+
+#[laravel::test(app = application)]
+async fn simultaneous_browsers_wait_for_the_same_frontend(app: Application) {
+    let (a, b) = tokio::join!(app.browse(&FRONTEND), app.browse(&FRONTEND));
+    let (first, second) = tokio::join!(a.visit("/users"), b.visit("/users"));
+    first.assert_see("Users: 0").await;
+    second.assert_see("Users: 0").await;
+}
