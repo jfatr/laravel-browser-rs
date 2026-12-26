@@ -117,8 +117,38 @@ Add it as a dev-dependency; the library is imported as `laravel_browser`. It wor
 
 ```toml
 [dev-dependencies]
-laravel-browser-rs = "0.3"
+laravel-browser-rs = "0.4"
 ```
+
+## Migrating from 0.3.1 to 0.4.0
+
+`assert_see` and `assert_dont_see` now look for visible Playwright text
+matches. Version 0.3.1 searched the rendered text of the entire body.
+**Negative checks can now pass where 0.3.1 failed.** Review checks that
+depend on layout or on text inside a larger element.
+
+| Page | Search | 0.3.1 finds it | 0.4.0 finds it |
+| --- | --- | --- | --- |
+| `Hello<br>World`, separate blocks or adjacent table cells | `Hello World` | Yes | No |
+| `Total <span hidden>old </span>5` | `Total 5` | Yes | No |
+| A closed select with options Alpha and Beta | Either option label | Yes | No, even for the selected option |
+| `Payment failed` | `PAYMENT FAILED` | No | Yes |
+| `<input type="submit" value="Pay">` | `Pay` | No | Yes |
+
+Playwright considers the text of hidden descendants when matching a parent
+and checks visibility on the matching element. It does not insert spaces
+at layout boundaries. Check the select's value directly when selection matters.
+Pest Browser's PHP locator enumerates at most 100 matches. This driver
+checks all of them, so a visible match after 100 hidden ones can make
+`assert_see` pass and `assert_dont_see` fail here.
+
+Absence requires a complete document with a body. A reload interrupts
+the check and uses the remaining five-second budget. For asynchronous
+content, wait for a positive signal that the operation has finished first.
+
+`assert_path("/orders")` accepts `/orders?page=2#top`. Passing a query or
+fragment in the expected path now fails even if the full URL contains it.
+Use `page.url()` to check the query or fragment.
 
 ## Prebuilt Next.js
 
