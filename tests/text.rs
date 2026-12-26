@@ -1,0 +1,51 @@
+//! Match Pest Browser's visible text locators, including for negative checks.
+use axum::{Router, response::Html, routing::get};
+use laravel_browser::{Browse, Page};
+
+async fn open() -> (Browse<()>, Page) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/",
+        get(|| async {
+            Html(
+                r#"<input type="submit" value="Confirm">
+            <p hidden>Secret</p><p hidden>Denied</p><p>Denied</p>
+            <div>North</div><div>South</div>"#,
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browse::connect(&url).await;
+    let page = browser.visit("/").await;
+    (browser, page)
+}
+
+#[tokio::test]
+async fn any_visible_match_counts() {
+    let (_browser, page) = open().await;
+    page.assert_dont_see("Secret").await;
+    page.assert_see("Denied").await;
+    page.assert_see("confirm").await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "assert_dont_see(\"Confirm\") failed")]
+async fn a_visible_submit_value_is_not_absent() {
+    let (_browser, page) = open().await;
+    page.assert_dont_see("Confirm").await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "assert_dont_see(\"DENIED\") failed")]
+async fn a_hidden_first_match_cannot_mask_a_visible_one() {
+    let (_browser, page) = open().await;
+    page.assert_dont_see("DENIED").await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "assert_see(\"North South\") failed")]
+async fn separate_blocks_do_not_insert_a_space_in_a_text_locator() {
+    let (_browser, page) = open().await;
+    page.assert_see("North South").await;
+}

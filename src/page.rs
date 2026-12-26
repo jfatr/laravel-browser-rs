@@ -91,7 +91,7 @@ impl Page {
         self
     }
 
-    /// Wait until the page shows `text`.
+    /// Wait for any visible, case-insensitive text match, as in Pest Browser.
     ///
     /// # Panics
     ///
@@ -100,10 +100,10 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.locator("body"))
+            expect(page.get_by_text(&expected, false).visible().first())
                 .with_timeout(ASSERTION_TIMEOUT)
                 .with_poll_interval(POLL_INTERVAL)
-                .to_contain_text(&expected)
+                .to_be_visible()
                 .await
         })
         .await;
@@ -111,7 +111,8 @@ impl Page {
         self
     }
 
-    /// Wait until the page no longer shows `text`.
+    /// Wait until no visible element matches `text`, ignoring case.
+    /// Like Pest, this succeeds on the first observation of absence.
     ///
     /// # Panics
     ///
@@ -120,11 +121,11 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.locator("body"))
+            expect(page.get_by_text(&expected, false).visible().first())
                 .with_timeout(ASSERTION_TIMEOUT)
                 .with_poll_interval(POLL_INTERVAL)
                 .not()
-                .to_contain_text(&expected)
+                .to_be_visible()
                 .await
         })
         .await;
