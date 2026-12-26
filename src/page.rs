@@ -91,7 +91,7 @@ impl Page {
         self
     }
 
-    /// Wait until the page shows `text`.
+    /// Wait for any visible, case-insensitive text match, as in Pest Browser.
     ///
     /// # Panics
     ///
@@ -100,10 +100,10 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.locator("body"))
+            expect(page.get_by_text(&expected, false).visible().first())
                 .with_timeout(ASSERTION_TIMEOUT)
                 .with_poll_interval(POLL_INTERVAL)
-                .to_contain_text(&expected)
+                .to_be_visible()
                 .await
         })
         .await;
@@ -111,7 +111,8 @@ impl Page {
         self
     }
 
-    /// Wait until the page no longer shows `text`.
+    /// Wait until no visible element matches `text`, ignoring case.
+    /// Like Pest, this succeeds on the first observation of absence.
     ///
     /// # Panics
     ///
@@ -120,11 +121,11 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.locator("body"))
+            expect(page.get_by_text(&expected, false).visible().first())
                 .with_timeout(ASSERTION_TIMEOUT)
                 .with_poll_interval(POLL_INTERVAL)
                 .not()
-                .to_contain_text(&expected)
+                .to_be_visible()
                 .await
         })
         .await;
@@ -206,8 +207,9 @@ impl Page {
 fn is_at(url: &str, path: &str) -> bool {
     url.strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
-        .and_then(|rest| rest[rest.find('/')?..].strip_prefix(path))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#']))
+        .and_then(|rest| rest.split(['?', '#']).next())
+        .and_then(|base| base.get(base.find('/')?..))
+        == Some(path)
 }
 
 #[cfg(test)]
@@ -225,7 +227,16 @@ mod tests {
         }
         assert!(is_at("http://localhost/", "/"));
         assert!(is_at("http://localhost/a.b?tab=1&x=2", "/a.b"));
-        assert!(is_at("http://localhost/posts?tab=1", "/posts?tab=1"));
+    }
+
+    #[test]
+    fn the_expected_path_cannot_include_a_query_or_fragment() {
+        let url = "http://localhost/posts?tab=1#top";
+        assert!(is_at(url, "/posts"));
+        assert!(!is_at(url, "/posts?tab=1"));
+        assert!(!is_at(url, "/posts?tab=1#top"));
+        assert!(!is_at("http://localhost/posts#top", "/posts#top"));
+        assert!(!is_at("http://localhost?next=/posts", "/posts"));
     }
 
     #[test]

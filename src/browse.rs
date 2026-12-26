@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use laravel::Application;
-use playwright_rs::protocol::BrowserContext;
+use playwright_rs::protocol::{BrowserContext, BrowserContextOptions, ProxySettings};
 
 use crate::{Frontend, Page, TestServer, coverage, driver, lane};
 
@@ -35,9 +35,7 @@ impl BrowsesFrontend for Application {
     async fn browse(&self, frontend: &'static Frontend) -> Browse {
         let server = TestServer::start(self).await;
 
-        if let Err(error) = frontend.ensure(self.config().app.base_path.clone()).await {
-            panic!("{error}");
-        }
+        let ready = frontend.ensure(self.config().app.base_path.clone());
 
         let headers = HashMap::from([(lane::HEADER.to_owned(), server.port().to_string())]);
         let url = format!(
@@ -45,7 +43,10 @@ impl BrowsesFrontend for Application {
             lane::host(&frontend.subdomain, server.port()),
             frontend.port
         );
-        Browse::open(url, server, Some(headers), None).await
+        let options = BrowserContextOptions::builder()
+            .extra_http_headers(headers)
+            .build();
+        Browse::open(url, server, options, None, ready).await
     }
 }
 
@@ -63,15 +64,35 @@ impl Browse {
     /// Open an isolated context against a running HTTP(S) server without lane headers.
     /// The caller owns the server and must keep it running throughout the test.
     pub async fn connect(base_url: &str) -> Browse<()> {
-        Browse::open(Self::normalize_url(base_url), (), None, None).await
+        Self::connect_with_options(base_url, None, BrowserContextOptions::default()).await
     }
 
     /// Bind an isolated context to a local test case. Use only with local fixtures.
     pub async fn connect_case(base_url: &str, id: &str) -> Browse<()> {
-        assert!(valid_case(id), "invalid case identifier");
+        Self::connect_with_options(base_url, Some(id), BrowserContextOptions::default()).await
+    }
+
+    /// Apply Playwright settings such as viewport, scale and timezone before
+    /// scripts in the first document run. Each call creates a fresh context.
+    ///
+    /// For local fixtures, passing a case ID routes requests through the same
+    /// local proxy as [`Self::connect_case`]. It cannot be combined with a custom proxy.
+    pub async fn connect_with_options(
+        base_url: &str,
+        case_id: Option<&str>,
+        mut options: BrowserContextOptions,
+    ) -> Browse<()> {
         let url = Self::normalize_url(base_url);
-        let proxy = CaseProxy::start(&url, id).await;
-        Browse::open(url, (), None, Some(proxy)).await
+        let proxy = if let Some(id) = case_id {
+            assert!(valid_case(id), "invalid case identifier");
+            assert!(options.proxy.is_none(), "a case requires its own proxy");
+            let proxy = CaseProxy::start(&url, id).await;
+            options.proxy = Some(ProxySettings::new(proxy.url.clone()).bypass("<-loopback>"));
+            Some(proxy)
+        } else {
+            None
+        };
+        Browse::open(url, (), options, proxy, std::future::ready(Ok(()))).await
     }
 
     /// Validate a server URL without launching Playwright.
@@ -99,30 +120,16 @@ impl<S> Browse<S> {
     async fn open(
         base_url: String,
         server: S,
-        headers: Option<HashMap<String, String>>,
+        options: BrowserContextOptions,
         case_proxy: Option<CaseProxy>,
+        ready: impl Future<Output = Result<(), crate::Error>>,
     ) -> Self {
-        let browser = driver::browser()
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-        let proxy_url = case_proxy.as_ref().map(|proxy| proxy.url.clone());
+        // Chromium can start while the frontend boots. Keep the readiness
+        // barrier before creating a context or sending any page requests.
+        let ((), browser) =
+            tokio::try_join!(ready, driver::browser()).unwrap_or_else(|error| panic!("{error}"));
         let context = driver::run(async move {
-            let context = if let Some(url) = proxy_url {
-                use playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
-                browser
-                    .new_context_with_options(
-                        BrowserContextOptions::builder()
-                            .proxy(ProxySettings::new(url).bypass("<-loopback>"))
-                            .build(),
-                    )
-                    .await?
-            } else {
-                let context = browser.new_context().await?;
-                if let Some(headers) = headers {
-                    context.set_extra_http_headers(headers).await?;
-                }
-                context
-            };
+            let context = browser.new_context_with_options(options).await?;
             if coverage::enabled() {
                 coverage::prepare(&context).await?;
             }

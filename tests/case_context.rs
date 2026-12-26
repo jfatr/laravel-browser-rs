@@ -156,3 +156,56 @@ async fn case_proxy_forwards_a_posted_form() {
     browser.close().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn first_script_sees_the_desktop_and_the_case_is_still_routed() {
+    use axum::response::Html;
+    use laravel_browser::playwright_rs::protocol::{BrowserContextOptions, Viewport};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/",
+        get(|headers: HeaderMap| async move {
+            let case = if headers.contains_key("x-laravel-test-case") {
+                assert_eq!(headers["x-laravel-test-case"], "case-first");
+                "bound"
+            } else {
+                "plain"
+            };
+            Html(format!(
+                r#"<body>{case} <script>
+            document.body.append([innerWidth, innerHeight, devicePixelRatio,
+                Intl.DateTimeFormat().resolvedOptions().timeZone].join('/'))
+            </script>"#
+            ))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (id, label) in [(Some("case-first"), "bound"), (None, "plain")] {
+        let options = BrowserContextOptions::builder()
+            .viewport(Viewport {
+                width: 1728,
+                height: 1117,
+            })
+            .device_scale_factor(2.0)
+            .timezone_id("Europe/Madrid".into())
+            .build();
+        let browser = Browse::connect_with_options(&url, id, options).await;
+        let page = browser.visit("/").await;
+        assert_eq!(
+            page.text("body").await,
+            format!("{label} 1728/1117/2/Europe/Madrid")
+        );
+        browser.close().await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "a case requires its own proxy")]
+async fn a_custom_proxy_cannot_replace_the_case_proxy() {
+    use laravel_browser::playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
+    let options = BrowserContextOptions::builder()
+        .proxy(ProxySettings::new("http://127.0.0.1:1".to_owned()))
+        .build();
+    Browse::connect_with_options("http://localhost", Some("case-first"), options).await;
+}
