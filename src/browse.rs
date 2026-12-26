@@ -126,8 +126,13 @@ impl<S> Browse<S> {
     ) -> Self {
         // Chromium can start while the frontend boots. Keep the readiness
         // barrier before creating a context or sending any page requests.
-        let ((), browser) =
-            tokio::try_join!(ready, driver::browser()).unwrap_or_else(|error| panic!("{error}"));
+        let browser = match tokio::join!(ready, driver::browser()) {
+            (Ok(()), Ok(browser)) => browser,
+            (Err(frontend), Err(browser)) => {
+                panic!("{frontend}\nBrowser startup also failed: {browser}")
+            }
+            (Err(error), _) | (_, Err(error)) => panic!("{error}"),
+        };
         let context = driver::run(async move {
             let context = browser.new_context_with_options(options).await?;
             if coverage::enabled() {
