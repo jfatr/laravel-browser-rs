@@ -74,3 +74,27 @@ async fn neither_a_missing_body_nor_a_partial_document_proves_absence() {
     }
     page.assert_dont_see("Payment failed").await;
 }
+
+#[tokio::test]
+async fn failed_text_check_includes_a_bounded_preview() {
+    use futures_util::FutureExt;
+    let (_browser, page) = open().await;
+    let tab = page.playwright().clone();
+    laravel_browser::run(async move {
+        tab.evaluate::<(), ()>(
+            "() => {document.body.innerText = 'Payment failed ' + '🔵'.repeat(800) + 'tail'}",
+            None,
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    let error = std::panic::AssertUnwindSafe(page.assert_see("Success"))
+        .catch_unwind()
+        .await
+        .unwrap_err();
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(message.contains("Payment failed") && message.contains("Success"));
+    assert!(message.contains('…') && !message.contains("tail"));
+    assert_eq!(message.matches('🔵').count(), 497);
+}

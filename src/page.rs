@@ -100,11 +100,29 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.get_by_text(&expected, false).visible().first())
+            let result = expect(page.get_by_text(&expected, false).visible().first())
                 .with_timeout(ASSERTION_TIMEOUT)
                 .with_poll_interval(POLL_INTERVAL)
                 .to_be_visible()
-                .await
+                .await;
+            let Err(Error::AssertionTimeout(reason)) = &result else {
+                return result;
+            };
+            // Do not let a closed or navigating page mask the original failure.
+            let read = page.evaluate::<(), String>(
+                r#"() => {
+                    const text = document.body?.innerText ?? "";
+                    const prefix = Array.from(text.slice(0, 1026)).slice(0, 512).join("");
+                    return prefix + (prefix.length < text.length ? "…" : "");
+                }"#,
+                None,
+            );
+            match tokio::time::timeout(Duration::from_millis(250), read).await {
+                Ok(Ok(text)) => Err(Error::AssertionTimeout(format!(
+                    "{reason}; page text: {text:?}"
+                ))),
+                _ => result,
+            }
         })
         .await;
         self.check("assert_see", text, result);
