@@ -98,3 +98,35 @@ async fn failed_text_check_includes_a_bounded_preview() {
     assert!(message.contains('…') && !message.contains("tail"));
     assert_eq!(message.matches('🔵').count(), 497);
 }
+
+#[tokio::test]
+async fn a_page_reloading_itself_cannot_hide_a_persistent_failure() {
+    use futures_util::FutureExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let visits = Arc::new(AtomicUsize::new(0));
+    let observed = visits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/", get(move || async move {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Html("<p>Payment failed</p><script>onload = () => setTimeout(() => location.reload(), 80)</script>")
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let browser = Browse::connect(&url).await;
+    let page = browser.visit("/").await;
+    let error = std::panic::AssertUnwindSafe(page.assert_dont_see("Payment failed"))
+        .catch_unwind()
+        .await
+        .unwrap_err();
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("could not confirm absence within 5s"),
+        "{message}"
+    );
+    assert!(visits.load(Ordering::Relaxed) >= 3);
+    browser.close().await;
+}
