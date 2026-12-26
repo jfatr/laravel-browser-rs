@@ -49,3 +49,28 @@ async fn separate_blocks_do_not_insert_a_space_in_a_text_locator() {
     let (_browser, page) = open().await;
     page.assert_see("North South").await;
 }
+
+#[tokio::test]
+async fn neither_a_missing_body_nor_a_partial_document_proves_absence() {
+    let (_browser, page) = open().await;
+    for script in [
+        "document.body.remove()",
+        "document.open(); document.write('<body>Loading')",
+    ] {
+        let tab = page.playwright().clone();
+        laravel_browser::run(async move {
+            tab.evaluate::<(), ()>(script, None).await.unwrap();
+        })
+        .await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                page.assert_dont_see("Payment failed")
+            )
+            .await
+            .is_err()
+        );
+        page.visit("/").await;
+    }
+    page.assert_dont_see("Payment failed").await;
+}

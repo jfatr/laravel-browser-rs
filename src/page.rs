@@ -112,7 +112,7 @@ impl Page {
     }
 
     /// Wait until no visible element matches `text`, ignoring case.
-    /// Like Pest, this succeeds on the first observation of absence.
+    /// Only a complete document with a body can confirm absence.
     ///
     /// # Panics
     ///
@@ -121,12 +121,8 @@ impl Page {
         let page = self.page.clone();
         let expected = text.to_owned();
         let result = driver::run(async move {
-            expect(page.get_by_text(&expected, false).visible().first())
-                .with_timeout(ASSERTION_TIMEOUT)
-                .with_poll_interval(POLL_INTERVAL)
-                .not()
-                .to_be_visible()
-                .await
+            let matches = page.get_by_text(&expected, false).visible();
+            wait_for_absence(&matches, ABSENT, ASSERTION_TIMEOUT).await
         })
         .await;
         self.check("assert_dont_see", text, result);
@@ -203,6 +199,42 @@ impl Page {
     }
 }
 
+// Playwright 1.65 turns an interrupted isVisible into false and queryCount
+// into zero. evalOnSelectorAll propagates the navigation error instead.
+const ABSENT: &str =
+    "els => !!document.body && document.readyState === 'complete' && els.length === 0";
+
+async fn wait_for_absence(
+    matches: &playwright_rs::protocol::Locator,
+    probe: &str,
+    timeout: Duration,
+) -> playwright_rs::Result<()> {
+    let mut last = String::from("text still visible or document not ready");
+    let result = tokio::time::timeout(timeout, async {
+        loop {
+            match matches.evaluate_all::<bool, ()>(probe, None).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("Execution context was destroyed") =>
+                {
+                    last = error.to_string();
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await;
+    result.unwrap_or_else(|_| {
+        Err(Error::AssertionTimeout(format!(
+            "could not confirm absence within {timeout:?}: {last}"
+        )))
+    })
+}
+
 /// Whether an HTTP(S) URL is at `path`, whatever query string or fragment follows it.
 fn is_at(url: &str, path: &str) -> bool {
     url.strip_prefix("http://")
@@ -215,6 +247,54 @@ fn is_at(url: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_at;
+
+    #[tokio::test]
+    async fn an_interrupted_negative_probe_retries_in_the_replacement_document() {
+        use super::{Duration, Error, wait_for_absence};
+        use axum::{Router, response::Html, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/", get(|| async { Html("<p>Payment failed</p>") }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let browser = crate::Browse::connect(&url).await;
+        let page = browser.visit("/").await;
+        crate::run(async move {
+            let matches = page
+                .playwright()
+                .get_by_text("Payment failed", false)
+                .visible();
+            // The promise can only end by losing its execution context.
+            let once = r#"async els => {
+                if (!sessionStorage.started) {
+                    sessionStorage.started = 'yes';
+                    location.reload();
+                    await new Promise(() => {});
+                }
+                sessionStorage.retried = 'yes';
+                return els.length === 0;
+            }"#;
+            let result = wait_for_absence(&matches, once, Duration::from_secs(2)).await;
+            assert!(
+                matches!(result, Err(Error::AssertionTimeout(_))),
+                "{result:?}"
+            );
+            assert!(
+                page.playwright()
+                    .evaluate::<(), bool>("sessionStorage.retried === 'yes'", None)
+                    .await
+                    .unwrap()
+            );
+            let forever = "async () => { location.reload(); await new Promise(() => {}); }";
+            let result = wait_for_absence(&matches, forever, Duration::from_secs(2)).await;
+            assert!(
+                matches!(result, Err(Error::AssertionTimeout(_))),
+                "{result:?}"
+            );
+        })
+        .await;
+        browser.close().await;
+    }
 
     #[test]
     fn a_url_is_at_its_path_whatever_follows_it() {
