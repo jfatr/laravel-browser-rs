@@ -41,3 +41,30 @@ async fn a_frontend_port_held_by_another_server_fails(app: Application) {
     serve_a_stranger();
     let _web = app.browse(&WEB).await;
 }
+
+#[laravel::test(app = application)]
+async fn both_startup_failures_are_reported(app: Application) {
+    const CHILD: &str = "LARAVEL_BROWSER_DOUBLE_FAILURE";
+    if std::env::var_os(CHILD).is_some() {
+        static MISSING: LazyLock<Frontend> =
+            LazyLock::new(|| Frontend::new("tests/fixtures/frontend", 3177).bridge_port(9877));
+        let _web = app.browse(&MISSING).await;
+        return;
+    }
+    let empty = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "both_startup_failures_are_reported"])
+        .env(CHILD, "1")
+        .env_remove("LARAVEL_BROWSER_SHARED_WS")
+        .env("PLAYWRIGHT_BROWSERS_PATH", empty.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(
+        log.contains("3177")
+            && log.contains("Browser startup also failed")
+            && log.contains("Executable doesn't exist"),
+        "{log}"
+    );
+}

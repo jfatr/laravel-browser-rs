@@ -117,8 +117,38 @@ Add it as a dev-dependency; the library is imported as `laravel_browser`. It wor
 
 ```toml
 [dev-dependencies]
-laravel-browser-rs = "0.3"
+laravel-browser-rs = "0.4"
 ```
+
+## Migrating from 0.3.1 to 0.4.0
+
+`assert_see` and `assert_dont_see` now look for visible Playwright text
+matches. Version 0.3.1 searched the rendered text of the entire body.
+**Negative checks can now pass where 0.3.1 failed.** Review checks that
+depend on layout or on text inside a larger element.
+
+| Page | Search | 0.3.1 finds it | 0.4.0 finds it |
+| --- | --- | --- | --- |
+| `Hello<br>World`, separate blocks or adjacent table cells | `Hello World` | Yes | No |
+| `Total <span hidden>old </span>5` | `Total 5` | Yes | No |
+| A closed select with options Alpha and Beta | Either option label | Yes | No, even for the selected option |
+| `Payment failed` | `PAYMENT FAILED` | No | Yes |
+| `<input type="submit" value="Pay">` | `Pay` | No | Yes |
+
+Playwright considers the text of hidden descendants when matching a parent
+and checks visibility on the matching element. It does not insert spaces
+at layout boundaries. Check the select's value directly when selection matters.
+Pest Browser's PHP locator enumerates at most 100 matches. This driver
+checks all of them, so a visible match after 100 hidden ones can make
+`assert_see` pass and `assert_dont_see` fail here.
+
+Absence requires a complete document with a body. A reload interrupts
+the check and uses the remaining five-second budget. For asynchronous
+content, wait for a positive signal that the operation has finished first.
+
+`assert_path("/orders")` accepts `/orders?page=2#top`. Passing a query or
+fragment in the expected path now fails even if the full URL contains it.
+Use `page.url()` to check the query or fragment.
 
 ## Prebuilt Next.js
 
@@ -279,6 +309,34 @@ When `LARAVEL_TIA_JS_COVERAGE_DIR` is set, as `laravel-testing-rs` does while it
 records a test impact map, every page saves the JavaScript it ran when its
 browser closes. Each page has 60 seconds to do it. A page that fails or takes
 longer leaves an `incomplete-*.json` file with the reason.
+
+## Set the desktop before the first visit
+
+When a page chooses its layout at startup, set the desktop on the context.
+For example, a runner translating Pest Browser tests can use the following
+settings with a local fixture.
+
+```rust
+use laravel_browser::Browse;
+use laravel_browser::playwright_rs::protocol::{BrowserContextOptions, Viewport};
+
+let options = BrowserContextOptions::builder()
+    .viewport(Viewport { width: 1728, height: 1117 })
+    .device_scale_factor(2.0)
+    .build();
+let browser = Browse::connect_with_options("http://127.0.0.1:8000", None, options).await;
+browser.visit("/").await.assert_see("Welcome").await;
+browser.close().await;
+```
+
+For a fixed timezone, set `.timezone_id("UTC".into())` on the builder.
+If a test changes timezone via CDP, leave it unset and use the same CDP
+session for every override. Chromium rejects a second session's override.
+
+Pass `Some(case_id)` in place of `None` to use the local case proxy.
+Each call opens a new context. Chromium can share the system clipboard
+across contexts granted clipboard access. Run clipboard tests in a
+dedicated browser with an isolated clipboard.
 
 ## Share Chromium across integration binaries
 
