@@ -10,6 +10,7 @@
 
 mod bridge;
 mod browse;
+mod compile_cache;
 mod coverage;
 mod driver;
 mod error;
