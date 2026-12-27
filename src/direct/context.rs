@@ -113,6 +113,7 @@ impl Context {
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": concat!(include_str!("selectors.js"), include_str!("page.js")), "worldName": WORLD, "runImmediately": true }),
             ),
+            ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
             (
                 "Emulation.setFocusEmulationEnabled",
                 json!({ "enabled": true }),
@@ -207,6 +208,21 @@ impl Drop for Context {
             json!({ "browserContextId": self.id }),
         ));
     }
+}
+
+/// The fonts that Playwright gives to the generic families, whose sizes move everything after a text. It
+/// sets others for four scripts of Asia on macOS, which aren't here.
+fn fonts() -> Value {
+    if cfg!(target_os = "macos") {
+        return json!({
+            "standard": "Times", "fixed": "Courier", "serif": "Times", "sansSerif": "Helvetica",
+            "cursive": "Apple Chancery", "fantasy": "Papyrus",
+        });
+    }
+    json!({
+        "standard": "Times New Roman", "fixed": "Monospace", "serif": "Times New Roman",
+        "sansSerif": "Arial", "cursive": "Comic Sans MS", "fantasy": "Impact",
+    })
 }
 
 fn text(value: &Value, key: &str) -> String {
