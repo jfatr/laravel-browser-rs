@@ -405,6 +405,11 @@ pub const CASES: &[Case] = &[
         "<button id=b onclick=\"history.pushState(null, '', '/pushed?x=1')\">Go</button>",
         "click #b\npath /pushed",
     ),
+    (
+        "console after loading",
+        "<script>console.log('a'); console.error('b')</script>",
+        "console",
+    ),
     ("wrong path", "<p>A</p>", "path /elsewhere"),
     (
         "alert",
@@ -504,9 +509,15 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
     ("script that gives a cycle", "{\"a\":null} []", "Script []"),
 ];
 
-/// The cases whose events depend on when a step meets the page, on either engine. Under load both can
+/// The cases that end by when things happen: `repeat_a_case` counts how. Messages of the console can
+/// come after the answer to `goto` on Playwright, and never do on the direct engine's one pipe.
+/// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
-pub const RACES: &[&str] = &["replaced all the time", "navigation during a script"];
+pub const RACES: &[&str] = &[
+    "replaced all the time",
+    "navigation during a script",
+    "console after loading",
+];
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
@@ -539,6 +550,7 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
+                "console" => seen.push(tab.console().len().to_string()),
                 _ => panic!("no step {verb}"),
             }
         }

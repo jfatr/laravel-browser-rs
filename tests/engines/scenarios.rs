@@ -101,18 +101,20 @@ pub async fn run(name: &str, tab: &Tab) -> Step {
         }
         "console" => {
             tab.goto("/console").await?;
-            let messages = tab.console();
-            assert!(
-                messages.contains(&("log".into(), "loaded 1".into())),
-                "{messages:?}"
-            );
-            assert!(
-                messages.contains(&("error".into(), "bad thing".into())),
-                "{messages:?}"
+            // Playwright's events can arrive after the answer to the step that caused them, in any order.
+            until(|| tab.console().len() == 2).await;
+            let mut messages = tab.console();
+            messages.sort_by(|one, other| other.cmp(one));
+            assert_eq!(
+                messages,
+                [
+                    ("log".into(), "loaded 1".into()),
+                    ("error".into(), "bad thing".into())
+                ]
             );
             assert!(tab.page_errors().is_empty());
             tab.click("#break").await?;
-            tab.script("1").await?;
+            until(|| !tab.page_errors().is_empty()).await;
             assert_eq!(tab.page_errors(), ["broken button"]);
         }
         "script" => {
@@ -145,6 +147,13 @@ pub async fn run(name: &str, tab: &Tab) -> Step {
         _ => panic!("no scenario {name}"),
     }
     Ok(())
+}
+
+async fn until(ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
 }
 
 /// The size a PNG says it has.
