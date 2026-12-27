@@ -28,14 +28,30 @@ pub(super) struct State {
     pub(super) commits: u64,
     /// The lifecycle events of the current document.
     pub(super) lifecycle: HashSet<String>,
-    /// A navigation the page asked for that hasn't shown its document yet.
-    pub(super) is_leaving: bool,
+    /// The states of a navigation: the page will ask for it in a later task, it asked the browser for
+    /// it, and the browser began it. Each ends when the next begins or its document shows.
+    is_scheduled: bool,
+    pub(super) is_asked: bool,
+    is_started: bool,
     /// The worlds of the current document: the page's own, and this driver's.
     pub(super) page_world: Option<String>,
     pub(super) driver_world: Option<String>,
     pub(super) console: Vec<ConsoleMessage>,
     pub(super) errors: Vec<String>,
     pub(super) closed: Option<String>,
+}
+
+impl State {
+    /// Whether the page is about to be replaced.
+    pub(super) const fn is_leaving(&self) -> bool {
+        self.is_scheduled || self.is_started
+    }
+
+    const fn stay(&mut self) {
+        self.is_scheduled = false;
+        self.is_asked = false;
+        self.is_started = false;
+    }
 }
 
 impl Tab {
@@ -124,7 +140,7 @@ impl Tab {
                 let fragment = frame["urlFragment"].as_str().unwrap_or_default();
                 state.url = format!("{}{fragment}", frame["url"].as_str().unwrap_or_default());
                 state.commits += 1;
-                state.is_leaving = false;
+                state.stay();
             }
             "Page.navigatedWithinDocument" => {
                 if !is_main(&params["frameId"]) {
@@ -148,11 +164,26 @@ impl Tab {
                 let name = params["name"].as_str().unwrap_or_default().to_owned();
                 state.lifecycle.insert(name);
             }
+            // The submission of a form begins in a later task, but is announced at once. A page that
+            // refreshes itself after some time isn't waited for.
+            "Page.frameScheduledNavigation" => {
+                if !is_main(&params["frameId"]) || params["delay"].as_f64() != Some(0.0) {
+                    return;
+                }
+                state.is_scheduled = true;
+            }
             "Page.frameRequestedNavigation" => {
                 if !is_main(&params["frameId"]) || params["disposition"] != "currentTab" {
                     return;
                 }
-                state.is_leaving = true;
+                state.is_asked = true;
+            }
+            // It began, or came to nothing, such as a link to a fragment or one that Chrome blocks.
+            "Page.frameClearedScheduledNavigation" => {
+                if !is_main(&params["frameId"]) {
+                    return;
+                }
+                state.is_scheduled = false;
             }
             "Page.frameStartedNavigating" => {
                 let within = params["navigationType"].as_str().is_some_and(|kind| {
@@ -161,15 +192,16 @@ impl Tab {
                 if !is_main(&params["frameId"]) || within {
                     return;
                 }
-                state.is_leaving = true;
+                state.is_asked = false;
+                state.is_started = true;
             }
             "Page.frameStoppedLoading" => {
                 if !is_main(&params["frameId"]) {
                     return;
                 }
-                state.is_leaving = false;
+                state.stay();
             }
-            "Page.downloadWillBegin" => state.is_leaving = false,
+            "Page.downloadWillBegin" => state.stay(),
             "Runtime.consoleAPICalled" => {
                 let text: Vec<String> = params["args"]
                     .as_array()

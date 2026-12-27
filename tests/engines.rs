@@ -27,7 +27,7 @@ async fn both_engines_pass_the_scenarios() {
 /// `ENGINES_PRINT=1` with `--nocapture` prints them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_differ_only_where_it_is_written_down() {
-    use engines::differences::{CASES, DIFFERENT, run};
+    use engines::differences::{CASES, DIFFERENT, RACES, run};
     use futures_util::StreamExt as _;
 
     let server = Server::start(4);
@@ -35,7 +35,12 @@ async fn the_engines_differ_only_where_it_is_written_down() {
     let outcomes: Vec<_> = futures_util::stream::iter(CASES)
         .map(|case| async move {
             let playwright = run(Engine::Playwright, server, case).await;
-            (case.0, playwright, run(Engine::Direct, server, case).await)
+            let direct = run(Engine::Direct, server, case).await;
+            if RACES.contains(&case.0) {
+                let steps = |outcome: String| outcome.split('[').next().unwrap().trim().to_owned();
+                return (case.0, steps(playwright), steps(direct));
+            }
+            (case.0, playwright, direct)
         })
         .buffered(4)
         .collect()
@@ -56,4 +61,29 @@ async fn the_engines_differ_only_where_it_is_written_down() {
         }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+/// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "repeats one case"]
+async fn repeat_a_case() {
+    use engines::differences::{CASES, run};
+    use futures_util::StreamExt as _;
+
+    let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
+    let times = std::env::var("ENGINES_TIMES").map_or(100, |times| times.parse().unwrap());
+    let case = CASES.iter().find(|(name, ..)| *name == wanted).unwrap();
+    let server = &Server::start(4);
+    for engine in Engine::ALL {
+        let outcomes: Vec<_> = futures_util::stream::iter(0..times)
+            .map(|_| run(engine, server, case))
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        let mut counts = std::collections::BTreeMap::new();
+        for outcome in outcomes {
+            *counts.entry(outcome).or_insert(0) += 1;
+        }
+        println!("{}: {counts:?}", engine.name());
+    }
 }

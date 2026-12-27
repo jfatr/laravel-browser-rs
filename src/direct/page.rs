@@ -12,6 +12,9 @@ use super::{Error, keyboard};
 /// How long a step's answer may take beyond the step's own time.
 const MARGIN: Duration = Duration::from_millis(500);
 
+/// How long the browser may take to begin a navigation that the page asked for.
+const ASKED: Duration = Duration::from_millis(500);
+
 /// Something the page wrote to its console.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -180,7 +183,17 @@ impl Page {
 
     /// Wait until the navigation that a step asked for shows its document, as Playwright's actions do.
     async fn arrive(&self) -> Result<(), Error> {
-        let arrived = self.tab.wait(|state| (!state.is_leaving).then_some(()));
+        // The browser's process may say that it began a navigation after the page's process answered.
+        // One it refuses, such as by a policy, never begins.
+        let is_asked = self.tab.state().is_asked;
+        if is_asked {
+            let begun = self.tab.wait(|state| (!state.is_asked).then_some(()));
+            match tokio::time::timeout(ASKED, begun).await {
+                Ok(begun) => begun?,
+                Err(_) => self.tab.state().is_asked = false,
+            }
+        }
+        let arrived = self.tab.wait(|state| (!state.is_leaving()).then_some(()));
         tokio::time::timeout(self.options.timeout, arrived)
             .await
             .map_err(|_| late("waiting for scheduled navigations", self.options.timeout))?
@@ -330,7 +343,7 @@ impl Page {
         self.input(key_commands(keyboard::press(keys)?)).await
     }
 
-    /// Let a submission that keys asked for begin, and wait for its document.
+    /// Wait for the document of a navigation that keys or a choice asked for.
     async fn settle(&self) -> Result<(), Error> {
         self.act("landed", json!({})).await?;
         self.arrive().await

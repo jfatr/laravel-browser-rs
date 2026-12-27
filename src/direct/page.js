@@ -350,14 +350,18 @@ globalThis.__direct ??= (() => {
       { capture: true, passive: false },
     );
   }
-  const isSteady = async (element) => {
-    let before = null;
-    for (let at = 0; at < 2; at++) {
-      await frame();
+  // Whether it has the same place in frames at least 15 ms apart: the first frame after an idle time
+  // comes at once, and a page's timers may not have run before the second.
+  const isSteady = async (element, time = 15) => {
+    await frame();
+    const read = () => {
       const { x, y, width, height } = element.getBoundingClientRect();
-      const box = `${x} ${y} ${width} ${height}`;
-      if (before !== null && before !== box) return false;
-      before = box;
+      return `${x} ${y} ${width} ${height}`;
+    };
+    const before = read();
+    for (const start = now(); now() - start < time; ) {
+      await frame();
+      if (read() !== before) return false;
     }
     return true;
   };
@@ -402,12 +406,17 @@ globalThis.__direct ??= (() => {
   const shownText = (element) => normalize(element.innerText ?? element.textContent);
 
   const operations = {
-    aim: ({ selector, timeout, steady, enabled }) =>
-      waiting(
+    aim: ({ selector, timeout, steady, enabled }) => {
+      // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
+      let time = 15;
+      return waiting(
         `click ${selector}`,
         timeout,
         strictly(selector, [], async (element, round) => {
-          if (steady && !(await isSteady(element))) return 'element is not stable';
+          if (steady && !(await isSteady(element, time))) {
+            if (element.isConnected) time = 60;
+            return 'element is not stable';
+          }
           const reason = missing(element, enabled ? ['visible', 'enabled', 'interactive'] : ['visible']);
           if (reason) return reason;
           const scroll = SCROLLS[round % SCROLLS.length];
@@ -421,12 +430,12 @@ globalThis.__direct ??= (() => {
           guard = { target, result: null };
           return { point };
         }),
-      ),
-    // Two timer turns, so a navigation or a form's submission that the click asked for has begun.
-    landed: async () => {
+      );
+    },
+    // No timer here: Chrome holds a page's timers back until the frame after an input.
+    landed: () => {
       const result = guard?.result ?? 'done';
       guard = null;
-      await new Promise((resolve) => setTimeout(() => setTimeout(resolve, 0), 0));
       return result;
     },
     fill: ({ selector, value, timeout }) =>

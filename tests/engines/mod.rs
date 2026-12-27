@@ -310,6 +310,16 @@ impl Tab {
         }
     }
 
+    /// Close the context without waiting for it, as dropping a `Browse` or a direct context does.
+    pub fn close_later(self) {
+        if let Driver::Playwright { context, .. } = &*self.driver {
+            let context = context.clone();
+            tokio::spawn(laravel_browser::run(async move {
+                let _ = context.close().await;
+            }));
+        }
+    }
+
     /// Close the context and wait for it, as `Browse::close` does.
     pub async fn close(self) {
         if let Driver::Playwright { context, .. } = &*self.driver {

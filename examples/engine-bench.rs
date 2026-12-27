@@ -1,0 +1,141 @@
+//! Runs the scenarios of `tests/engines` on one engine and prints what they took as JSON.
+//! `benches/engines/measure.py` runs it for every engine in turns.
+//!
+//! `engine-bench <engine> <workers> <repeats> <base URL> [prewarm]`. With 0 repeats it only opens the
+//! browser and one page. Each worker is a thread with a runtime of its own, as `cargo test` gives them.
+
+#[path = "../tests/engines/mod.rs"]
+mod engines;
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use engines::{Engine, Limits, Tab, scenarios};
+use laravel_browser::direct::Browser;
+use serde_json::json;
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn milliseconds(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let [name, workers, repeats, base, rest @ ..] = &arguments[..] else {
+        panic!("engine-bench <engine> <workers> <repeats> <base URL> [prewarm]");
+    };
+    let engine = Engine::ALL
+        .into_iter()
+        .find(|engine| engine.name() == name)
+        .expect("an engine's name");
+    let (workers, repeats): (usize, usize) = (workers.parse().unwrap(), repeats.parse().unwrap());
+    let prewarm = rest.first().is_some_and(|word| word == "prewarm");
+
+    // The browser starts here once, and the first context waits for it, as in a process of tests.
+    let started = Instant::now();
+    let mut ready = 0.0;
+    runtime().block_on(async {
+        let tab = Tab::open(engine, base, Limits::default()).await;
+        tab.goto("/about").await.unwrap();
+        ready = started.elapsed().as_secs_f64() * 1000.0;
+        tab.close_later();
+        tokio::task::yield_now().await;
+    });
+    let sent = commands(engine);
+
+    let tests: Vec<&str> = (0..repeats).flat_map(|_| scenarios::NAMES).collect();
+    let next = AtomicUsize::new(0);
+    let results: Mutex<BTreeMap<&str, Vec<f64>>> = Mutex::default();
+    let steps: Mutex<BTreeMap<&str, (f64, usize)>> = Mutex::default();
+    let suite = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let runtime = runtime();
+                let mut warm: Option<tokio::task::JoinHandle<Tab>> = None;
+                while let Some(name) = tests.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    runtime.block_on(async {
+                        let test = Instant::now();
+                        let tab = match warm.take() {
+                            Some(opening) => opening.await.unwrap(),
+                            None => Tab::open(engine, base, Limits::default()).await,
+                        };
+                        let opened = milliseconds(test);
+                        if prewarm {
+                            let base = base.clone();
+                            warm = Some(tokio::spawn(async move {
+                                Tab::open(engine, &base, Limits::default()).await
+                            }));
+                        }
+                        scenarios::run(name, &tab).await.unwrap();
+                        let taken = tab.steps.borrow().clone();
+                        tab.close_later();
+                        // Lets the closing start before this runtime stops being driven.
+                        tokio::task::yield_now().await;
+                        results
+                            .lock()
+                            .unwrap()
+                            .entry(name)
+                            .or_default()
+                            .push(milliseconds(test));
+                        let mut steps = steps.lock().unwrap();
+                        let mut add = |step, time| {
+                            let entry = steps.entry(step).or_insert((0.0, 0));
+                            entry.0 += time;
+                            entry.1 += 1;
+                        };
+                        add("open", opened);
+                        for (step, time) in taken {
+                            add(step, time.as_secs_f64() * 1000.0);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let suite = milliseconds(suite);
+    let sent = commands(engine) - sent;
+
+    // The time of a round trip that does nothing.
+    let trip = runtime().block_on(async {
+        let tab = Tab::open(engine, base, Limits::default()).await;
+        tab.goto("/about").await.unwrap();
+        let mut trips = Vec::new();
+        for _ in 0..200 {
+            let trip = Instant::now();
+            tab.script("1").await.unwrap();
+            trips.push(milliseconds(trip));
+        }
+        trips.sort_by(f64::total_cmp);
+        trips[trips.len() / 2]
+    });
+    println!(
+        "{}",
+        json!({
+            "ready_ms": ready,
+            "suite_ms": suite,
+            "tests": tests.len(),
+            "round_trip_ms": trip,
+            "commands": sent,
+            "scenarios": *results.lock().unwrap(),
+            "steps": *steps.lock().unwrap(),
+        })
+    );
+}
+
+/// How many DevTools commands the direct engine sent.
+fn commands(engine: Engine) -> u64 {
+    if engine.is_direct() {
+        Browser::shared().unwrap().commands_sent()
+    } else {
+        0
+    }
+}
