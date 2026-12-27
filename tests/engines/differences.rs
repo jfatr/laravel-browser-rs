@@ -12,7 +12,7 @@ pub const LIMITS: Limits = Limits {
 const LOG: &str = "<p id=log></p><script>const log = text => document.getElementById('log').textContent += text + ' ';\
     addEventListener('click', event => log('click:' + (event.target.id || event.target.localName)), true)</script>";
 
-type Case = (&'static str, &'static str, &'static str);
+pub type Case = (&'static str, &'static str, &'static str);
 
 /// A name, the page, and the steps: one a line, and the first that fails ends the case.
 pub const CASES: &[Case] = &[
@@ -550,6 +550,7 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
+                "errors" => seen.push(format!("{:?}", tab.page_errors())),
                 "console" => seen.push(tab.console().len().to_string()),
                 _ => panic!("no step {verb}"),
             }

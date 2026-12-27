@@ -98,3 +98,97 @@ async fn repeat_a_case() {
         println!("{}: {counts:?}", engine.name());
     }
 }
+
+/// How another browser does: `ENGINES_OTHER=direct-cdp` with the command that `ENGINES_CDP` or
+/// `ENGINES_BAREWEB` names. Prints each scenario, and each case that ends in another way than on Chrome
+/// with the same driver. A "wrong pass" went through all its steps where Chrome stops at one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs another browser"]
+async fn another_browser() {
+    use engines::differences::{CASES, run};
+    use engines::more;
+    use futures_util::{FutureExt as _, StreamExt as _};
+
+    let wanted = std::env::var("ENGINES_OTHER").expect("the name of an engine");
+    let mut every = Engine::ALL.into_iter().chain(Engine::OTHERS);
+    let other = every.find(|engine| engine.name() == wanted).unwrap();
+    let chrome = if other == Engine::PlaywrightCdp {
+        Engine::Playwright
+    } else {
+        Engine::Direct
+    };
+    let server = &Server::start(4);
+    // Says which browsers these are, so that no engine is compared with itself.
+    for engine in [chrome, other] {
+        let tab = Tab::open(engine, &server.url, Limits::default()).await;
+        tab.goto("/about").await.unwrap();
+        println!(
+            "{} | {}",
+            engine.name(),
+            tab.script("navigator.userAgent").await.unwrap()
+        );
+        tab.close().await;
+    }
+    let mut passed = 0;
+    for name in scenarios::NAMES {
+        let result = std::panic::AssertUnwindSafe(async {
+            let tab = Tab::open(other, &server.url, Limits::default()).await;
+            let result = scenarios::run(name, &tab).await;
+            tab.close().await;
+            result
+        });
+        let result = match result.catch_unwind().await {
+            Ok(Ok(())) => {
+                passed += 1;
+                "passes".to_owned()
+            }
+            Ok(Err(failure)) => format!("fails: {failure:?}"),
+            Err(_) => "fails: a value isn't the expected one, see above".to_owned(),
+        };
+        println!("scenario | {name} | {result}");
+    }
+    println!("{passed} of {} scenarios pass", scenarios::NAMES.len());
+
+    let outcomes: Vec<_> = futures_util::stream::iter(CASES.iter().chain(more::CASES))
+        .map(|case| async move {
+            let expected = run(chrome, server, case).await;
+            (case.0, expected, run(other, server, case).await)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    let shared = [
+        more::contexts_share(chrome, server).await,
+        more::contexts_share(other, server).await,
+    ];
+    println!("what a second context sees | {} | {}", shared[0], shared[1]);
+    let stops = |outcome: &str| {
+        let steps = outcome.split('[').next().unwrap();
+        [
+            "Timeout",
+            "Assertion",
+            "Strict",
+            "Selector",
+            "Element",
+            "Navigation",
+            "Script",
+            "Other",
+        ]
+        .iter()
+        .any(|kind| steps.split(' ').any(|word| word == *kind))
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    for (name, expected, outcome) in &outcomes {
+        let kind = match (stops(expected), stops(outcome)) {
+            _ if expected == outcome => "same",
+            (true, false) => "wrong pass",
+            (false, true) => "wrong failure",
+            _ => "differs",
+        };
+        *counts.entry(kind).or_insert(0) += 1;
+        if kind != "same" {
+            println!("{kind} | {name} | {expected} | {outcome}");
+        }
+    }
+    println!("{} cases: {counts:?}", outcomes.len());
+}

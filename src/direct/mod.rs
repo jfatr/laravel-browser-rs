@@ -28,6 +28,7 @@ mod context;
 mod keyboard;
 mod page;
 mod tab;
+mod transport;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
 pub use self::context::{Context, ContextOptions, Cookie};

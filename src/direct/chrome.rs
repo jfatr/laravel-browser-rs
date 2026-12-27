@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, PipeReader, PipeWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,6 +10,7 @@ use tokio::sync::oneshot;
 use super::Error;
 use super::context::{Context, ContextOptions};
 use super::tab::Tab;
+use super::transport::{self, Commands, Events};
 
 /// The switches Playwright 1.65 starts Chromium with, so both engines run the same browser.
 const SWITCHES: &[&str] = &[
@@ -93,6 +93,18 @@ impl Browser {
             Error::Chrome(format!("couldn't start {}: {error}", executable.display()))
         })?;
         Ok(Self { chrome: pipes })
+    }
+
+    /// Use a browser that runs already, at the `ws://` address it says it listens on. It goes on when the
+    /// last handle to it goes. Nothing here knows whether it is Chrome: other browsers that speak the
+    /// DevTools protocol may lack commands or answer them differently.
+    #[cfg(feature = "direct-websocket")]
+    pub fn connect(endpoint: &str) -> Result<Self, Error> {
+        let connected = transport::websocket(endpoint)
+            .and_then(|(commands, events)| Chrome::over(commands, events));
+        connected
+            .map(|chrome| Self { chrome })
+            .map_err(|error| Error::Chrome(format!("couldn't connect to {endpoint}: {error}")))
     }
 
     /// The process's Chrome, started on first use and again if it stopped.
@@ -200,7 +212,7 @@ struct Routes {
 
 #[derive(Debug)]
 pub(super) struct Chrome {
-    commands: Mutex<Option<PipeWriter>>,
+    commands: Mutex<Box<dyn Commands>>,
     routes: Mutex<Routes>,
     last_id: AtomicU64,
     has_quit: Arc<AtomicBool>,
@@ -208,19 +220,23 @@ pub(super) struct Chrome {
 
 impl Chrome {
     fn start(executable: &Path, args: &[String]) -> std::io::Result<Arc<Self>> {
-        let (input, commands) = std::io::pipe()?;
-        let (events, output) = std::io::pipe()?;
-        let child = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .args(["-c", START])
             .arg(executable)
             .args(SWITCHES)
             .args(args)
-            .stdin(input)
-            .stdout(output)
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let (commands, events) = transport::pipe(&mut command)?;
+        Self::over(commands, events)
+    }
+
+    fn over(
+        commands: impl Commands + 'static,
+        events: impl Events + 'static,
+    ) -> std::io::Result<Arc<Self>> {
         let chrome = Arc::new(Self {
-            commands: Mutex::new(Some(commands)),
+            commands: Mutex::new(Box::new(commands)),
             routes: Mutex::default(),
             last_id: AtomicU64::new(0),
             has_quit: Arc::default(),
@@ -229,8 +245,8 @@ impl Chrome {
         let reader = Arc::downgrade(&chrome);
         let has_quit = Arc::clone(&chrome.has_quit);
         std::thread::Builder::new()
-            .name("chrome-pipe".into())
-            .spawn(move || read(&reader, &has_quit, events, child))?;
+            .name("chrome-events".into())
+            .spawn(move || read(&reader, &has_quit, events))?;
         Ok(chrome)
     }
 
@@ -263,9 +279,6 @@ impl Chrome {
         if let Some(session) = session {
             message["sessionId"] = session.into();
         }
-        let mut message = message.to_string().into_bytes();
-        message.push(0);
-
         let (sender, receiver) = oneshot::channel();
         self.routes().replies.insert(
             id,
@@ -275,10 +288,12 @@ impl Chrome {
                 sender,
             },
         );
-        let written = match &mut *self.commands.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(commands) => commands.write_all(&message).is_ok(),
-            None => false,
-        };
+        let written = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(message.to_string())
+            .is_ok();
         // Quitting drops every pending reply, which may have happened before this one was added.
         if !written || self.has_quit() {
             self.routes().replies.remove(&id);
@@ -368,26 +383,12 @@ impl Chrome {
     }
 }
 
-fn read(
-    chrome: &std::sync::Weak<Chrome>,
-    has_quit: &AtomicBool,
-    events: PipeReader,
-    mut child: Child,
-) {
-    let mut events = BufReader::with_capacity(64 * 1024, events);
-    let mut message = Vec::new();
-    while events
-        .read_until(0, &mut message)
-        .is_ok_and(|length| length > 0)
-    {
-        message.pop();
+fn read(chrome: &std::sync::Weak<Chrome>, has_quit: &AtomicBool, mut events: impl Events) {
+    while let Some(message) = events.next() {
         let Some(chrome) = chrome.upgrade() else {
             break;
         };
-        if let Ok(message) = serde_json::from_slice(&message) {
-            chrome.receive(message);
-        }
-        message.clear();
+        chrome.receive(message);
     }
     has_quit.store(true, Ordering::Release);
     if let Some(chrome) = chrome.upgrade() {
@@ -397,7 +398,4 @@ fn read(
             tab.close("Chrome quit");
         }
     }
-    // Chrome sees its pipe end and quits; the shell then deletes the profile.
-    drop(events);
-    let _ = child.wait();
 }
