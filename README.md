@@ -56,6 +56,14 @@ async fn users_sign_up_through_the_frontend(app: Application) -> laravel::Result
   `.idle_timeout(Duration::from_secs(600))`. Elsewhere it runs until you stop it.
 - The browser is Chromium through [playwright-rs](https://github.com/padamson/playwright-rust),
   launched once per process. Actions and assertions wait as Playwright's do.
+- With at least four cores for each open browser, the next test's context opens while a test runs,
+  from the process's second browser on. Each still serves one test. `LARAVEL_BROWSER_PREWARM=1`
+  does it on a busier machine too, and `0` never.
+- Node keeps what it compiles of Playwright's driver in `laravel-browser-rs/node-compile-cache`,
+  inside the user's cache folder (`XDG_CACHE_HOME`, `~/.cache`, or `~/Library/Caches` on macOS).
+  Set `NODE_COMPILE_CACHE` for another folder, or `NODE_DISABLE_COMPILE_CACHE=1` for none.
+- `page.console_messages().await` and `page.page_errors().await` hold everything the page left by
+  the time it loaded, in order. `page.playwright().console_messages()` can miss the latest.
 
 ## Setup
 
