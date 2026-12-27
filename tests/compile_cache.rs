@@ -1,6 +1,6 @@
 //! The Playwright driver keeps what Node compiled of it, in a folder of the user.
 #![cfg(target_os = "linux")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -16,17 +16,29 @@ fn child(cache: &Path, configure: impl FnOnce(&mut Command)) -> Output {
         .args(["--exact", "opens_a_page", "--nocapture"])
         .env(CHILD, "1")
         .env("XDG_CACHE_HOME", cache)
-        // The cache folder of this process holds the driver, unless the variable says where it is.
+        // The driver and the browsers may be in the cache folder of this process.
         .env("PLAYWRIGHT_DRIVER_PATH", driver_folder())
+        .env("PLAYWRIGHT_BROWSERS_PATH", browsers_folder())
         .env_remove(KEY)
         .env_remove("LARAVEL_BROWSER_SHARED_WS");
     configure(&mut command);
     command.output().unwrap()
 }
 
-fn driver_folder() -> std::path::PathBuf {
+fn driver_folder() -> PathBuf {
     let (_, cli) = laravel_browser::playwright_rs::server::driver::get_driver_executable().unwrap();
     cli.ancestors().nth(2).unwrap().to_owned()
+}
+
+/// Where Playwright looks for its browsers on Linux.
+fn browsers_folder() -> PathBuf {
+    let set = |key| std::env::var_os(key).map(PathBuf::from);
+    set("PLAYWRIGHT_BROWSERS_PATH").unwrap_or_else(|| {
+        set("XDG_CACHE_HOME")
+            .or_else(|| set("HOME").map(|home| home.join(".cache")))
+            .expect("a home folder")
+            .join("ms-playwright")
+    })
 }
 
 /// Whether Node leaves something in `folder`, which it does as it ends: after the test process.
