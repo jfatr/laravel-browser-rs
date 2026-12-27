@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>alpine</title><link rel="icon" href="data:,"><style>[x-cloak] { display: none }</style></head>
+  <body class="p-6">
+    <div x-data="{ open: false, name: '', people: [] }" x-init="people = await (await fetch('/api/people.json')).json()">
+      <button id="menu" class="rounded bg-blue-600 px-3 py-1 text-white" @click="open = !open" :aria-expanded="open">Menu</button>
+      <ul id="items" x-show="open" x-cloak x-transition @click.outside="open = false" class="mt-2 border">
+        <template x-for="person in people" :key="person.id"><li><a href="#" @click.prevent="name = person.name; open = false" x-text="person.name"></a></li></template>
+      </ul>
+      <input id="name" x-model.debounce.50ms="name" class="block border">
+      <p id="greeting" x-text="name ? `Hello ${name}` : 'Nobody'"></p>
+    </div>
+    <script type="module" src="/src/alpine.js"></script>
+  </body>
+</html>

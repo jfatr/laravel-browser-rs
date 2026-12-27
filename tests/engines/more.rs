@@ -1,8 +1,10 @@
 //! More cases for `another_browser`, about what a browser other than Chrome may get wrong without
 //! saying so: what is shown, covered, focused, sent, thrown and kept. Chrome's own answer is the
 //! expected one, so nothing is written here twice.
-use super::differences::{Case, LIMITS};
-use super::{Engine, Server, Step, Tab};
+use std::time::Duration;
+
+use super::differences::{Case, LIMITS, follow};
+use super::{Engine, Limits, Server, Step, Tab};
 
 pub const CASES: &[Case] = &[
     // --- What is shown ---
@@ -502,4 +504,100 @@ pub async fn contexts_share(engine: Engine, server: &Server) -> String {
     }
     .await;
     result.unwrap_or_else(|failure| format!("{failure:?}"))
+}
+
+/// Steps on the pages of `tests/fixtures/stack`: a name, the address and the steps.
+pub const STACK: &[Case] = &[
+    (
+        "Vue: list, filter and sort",
+        "/vue",
+        "see Grace\nread-text #people\nfill #filter|a\ndont-see Nobody\nclick #sort\nscript [...document.querySelectorAll('#people a')].map(link => link.textContent)\nfill #filter|zz\nsee Nobody\nerrors",
+    ),
+    (
+        "Vue: lazy route and validation",
+        "/vue",
+        "click text=Grace\npath /vue/people/2\nsee Person 2\npress Save\nsee A name is needed\nfill #name|Lin\nselect #role|Editor\ncheck #active\npress Save\nsee Saved Lin as Editor\ndont-see A name is needed\nerrors",
+    ),
+    (
+        "Vue: dialog over the page",
+        "/vue/people/3",
+        "click #remove\nsee Are you sure?\nscript document.activeElement.id\nclick #cancel\ndont-see Are you sure?\nclick #remove\nclick #confirm\npath /vue/\nsee Removed 3\nerrors",
+    ),
+    (
+        "Vue: a dialog covers its page",
+        "/vue/people/3",
+        "click #remove\nsee Are you sure?\npress Save",
+    ),
+    (
+        "Vue: escape",
+        "/vue/people/3",
+        "click #remove\nsee Are you sure?\nkeys #cancel|Escape\ndont-see Are you sure?",
+    ),
+    (
+        "Vue: going back",
+        "/vue",
+        "click text=Alan\nsee Person 3\nscript setTimeout(() => history.back(), 0) && 1\npath /vue/\nsee Ada",
+    ),
+    (
+        "React: list and deferred filter",
+        "/react",
+        "see Grace\nfill #filter|al\ndont-see Grace\nread-text #people\nerrors",
+    ),
+    (
+        "React: action of a form",
+        "/react",
+        "fill #title|Report\nclick #save\nsee Saved Report\nread-value #title\nerrors",
+    ),
+    ("React: required field", "/react", "click #save\nsee Saved"),
+    (
+        "React: menu",
+        "/react",
+        "click #menu\nclick text=Copy\nsee Picked Copy\nhidden [role=menu]\nerrors",
+    ),
+    (
+        "React: menu by keys",
+        "/react",
+        "keys #menu|Enter\nvisible [role=menu]\nkeys [role=menu]|ArrowDown\nkeys [role=menu]|Enter\nsee Picked Copy\nerrors",
+    ),
+    (
+        "React: listbox and switch",
+        "/react",
+        "click #role\nclick [role=option] >> text=Owner\nread-text #role\nclick #switch\nscript [document.querySelector('#switch').ariaChecked, getComputedStyle(document.querySelector('#switch')).backgroundColor]\nerrors",
+    ),
+    (
+        "React: dialog",
+        "/react",
+        "click #open\nsee Confirm it\nscript document.activeElement.id\nfill #reason|x\nclick #done\ndont-see Confirm it\nerrors",
+    ),
+    (
+        "React: a dialog covers its page",
+        "/react",
+        "click #open\nsee Confirm it\nclick #switch",
+    ),
+    (
+        "React: lazy part that measures itself",
+        "/react",
+        "click #chart\nsee Width 320\nscript document.querySelector('#bar').getBoundingClientRect().width\nerrors",
+    ),
+    (
+        "Alpine: menu and model",
+        "/alpine",
+        "hidden #items\nclick #menu\nvisible #items\nclick text=Grace\nhidden #items\nsee Hello Grace\nread-value #name\nfill #name|Ada\nsee Hello Ada\nerrors",
+    ),
+    (
+        "Alpine: click outside",
+        "/alpine",
+        "click #menu\nvisible #items\nclick #greeting\nhidden #items\nerrors",
+    ),
+    ("Alpine: closed menu", "/alpine", "click text=Grace"),
+];
+
+pub async fn stack(engine: Engine, url: &str, path: &str, steps: &str) -> String {
+    let limits = Limits {
+        action: Duration::from_secs(3),
+        assertion: Duration::from_secs(3),
+    };
+    let tab = Tab::open(engine, url, limits).await;
+    let opened = tab.goto(path).await;
+    follow(engine, tab, opened, steps).await
 }

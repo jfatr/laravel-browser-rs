@@ -522,9 +522,15 @@ pub const RACES: &[&str] = &[
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
     let tab = Tab::open(engine, &server.url, LIMITS).await;
+    let result = tab.html(&format!("{LOG}{page}")).await;
+    follow(engine, tab, result, steps).await
+}
+
+/// Takes the steps in a tab whose first page is open, or failed to.
+pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> String {
     let mut seen = Vec::new();
     let result: Step = async {
-        tab.html(&format!("{LOG}{page}")).await?;
+        opened?;
         for line in steps.lines() {
             let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
             let (target, value) = match verb {

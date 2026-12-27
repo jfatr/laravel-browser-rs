@@ -784,12 +784,18 @@ pub fn direct_browser(engine: Engine) -> direct::Browser {
 }
 
 /// Where the browser that `ENGINES_CDP` starts listens: a command that prints a `ws://` address, such as
-/// `chrome-headless-shell --remote-debugging-port=0` or `blood-browser serve --cdp --port=0`.
+/// `blood-browser serve --cdp --port=0`. The headless shell of the direct engine if it isn't set.
 pub fn endpoint() -> &'static str {
     static STARTED: OnceLock<(String, Mutex<Child>)> = OnceLock::new();
     &STARTED
         .get_or_init(|| {
-            let command = std::env::var("ENGINES_CDP").expect("ENGINES_CDP");
+            let command = std::env::var("ENGINES_CDP").unwrap_or_else(|_| {
+                let chrome = direct::find_chrome().unwrap();
+                format!(
+                    "{} --no-sandbox --remote-debugging-port=0",
+                    chrome.display()
+                )
+            });
             // Its input closes with this process, however it ends, and then the browser goes too.
             let mut child = Command::new("/bin/sh")
                 .args(["-c", "\"$@\" & read -r _; kill $!; wait", "sh"])

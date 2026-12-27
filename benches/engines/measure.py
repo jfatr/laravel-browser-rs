@@ -28,7 +28,8 @@ RUST = [
     ("direct-unsteady", ""),
     ("direct-unsteady", "prewarm"),
 ]
-SCENARIOS = 12
+# On another browser, which --cdp or --bareweb starts: only when --only names them.
+OTHERS = ["playwright-cdp", "direct-cdp", "bareweb"]
 
 
 class Group:
@@ -66,7 +67,7 @@ def memory(pids):
             continue
         found = re.search(r"^Pss:\s+(\d+)", rollup, re.M)
         program = os.path.basename(command.split(b"\0")[0].decode(errors="replace"))
-        kind = "chrome" if "chrom" in program else "node" if program == "node" else "runner"
+        kind = "chrome" if "chrom" in program else program if program in ("node", "blood-browser", "bareweb") else "runner"
         if found:
             kinds[kind] = kinds.get(kind, 0) + int(found[1]) / 1024
     return kinds
@@ -115,6 +116,9 @@ def main():
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--repeats", type=int, default=3, help="of the scenarios, per worker count up to 2")
     parser.add_argument("--only", nargs="+", help="names of engines, with +prewarm")
+    parser.add_argument("--cdp", help="the command that starts the browser of playwright-cdp and direct-cdp")
+    parser.add_argument("--bareweb", help="the command that starts bareweb")
+    parser.add_argument("--scenarios", help="names of scenarios with commas between them, instead of all")
     parser.add_argument("--memory", action="store_true", help="sample the memory, which slows the runs")
     parser.add_argument("--binary", default=ROOT / "target/release/examples/engine-bench")
     parser.add_argument("--pest", help="a folder with Pest Browser and Playwright installed, such as baseline")
@@ -131,7 +135,12 @@ def main():
     names = [name + (f"+{option}" if option else "") for name, option in RUST]
     if arguments.pest:
         names.append("pest")
-    names = [name for name in names if not arguments.only or name in arguments.only]
+    names = [name for name in names + OTHERS if name in (arguments.only or names)]
+    env = dict(os.environ)
+    for key, value in (("ENGINES_CDP", arguments.cdp), ("ENGINES_BAREWEB", arguments.bareweb),
+                       ("ENGINES_SCENARIOS", arguments.scenarios)):
+        if value:
+            env[key] = value
     group = Group()
     pest = Path(tempfile.mkdtemp(prefix="Engines", dir=arguments.pest)) if arguments.pest else None
     if pest:
@@ -158,14 +167,14 @@ def main():
                         else:
                             command += files
                         measured, _ = run(command, group, dict(os.environ, ENGINES_URL=url), arguments.pest, arguments.memory)
+                        measured["tests"] = repeats * 12
                     else:
                         engine, _, option = name.partition("+")
                         command = [str(arguments.binary), engine, str(workers), str(repeats), url] + [option] * bool(option)
-                        measured, output = run(command, group, os.environ, ROOT, arguments.memory)
+                        measured, output = run(command, group, env, ROOT, arguments.memory)
                         measured.update(json.loads(output))
                     if turn > 0:
-                        samples.append({"engine": name, "workers": workers, "round": turn,
-                                        "tests": repeats * SCENARIOS, **measured})
+                        samples.append({"engine": name, "workers": workers, "round": turn, **measured})
     finally:
         if pest:
             shutil.rmtree(pest)

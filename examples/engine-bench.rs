@@ -51,7 +51,13 @@ fn main() {
     });
     let sent = commands(engine);
 
-    let tests: Vec<&str> = (0..repeats).flat_map(|_| scenarios::NAMES).collect();
+    // `ENGINES_SCENARIOS` names some of them, for an engine that can't run all.
+    let wanted = std::env::var("ENGINES_SCENARIOS").ok();
+    let names = scenarios::NAMES.into_iter().filter(|name| {
+        let listed = |wanted: &String| wanted.split(',').any(|word| word == *name);
+        wanted.as_ref().is_none_or(listed)
+    });
+    let tests: Vec<&str> = (0..repeats).flat_map(|_| names.clone()).collect();
     let next = AtomicUsize::new(0);
     let results: Mutex<BTreeMap<&str, Vec<f64>>> = Mutex::default();
     let steps: Mutex<BTreeMap<&str, (f64, usize)>> = Mutex::default();

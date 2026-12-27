@@ -196,4 +196,39 @@ mod socket {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_ping_is_answered_and_the_end_is_noticed() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+            let browser = std::thread::spawn(move || {
+                let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                socket.send(Message::Ping("are you there".into())).unwrap();
+                socket.send(Message::text("not JSON")).unwrap();
+                socket.send(Message::text(r#"{"id":1}"#)).unwrap();
+                [socket.read().unwrap(), socket.read().unwrap()]
+            });
+            let (mut commands, mut events) = websocket(&endpoint).unwrap();
+            assert_eq!(events.next().unwrap()["id"], 1);
+            commands.send("a command".into()).unwrap();
+            assert_eq!(
+                browser.join().unwrap(),
+                [
+                    Message::Pong("are you there".into()),
+                    Message::text("a command")
+                ]
+            );
+            assert_eq!(events.next(), None);
+        }
+
+        #[test]
+        fn only_a_websocket_address_is_taken() {
+            assert!(websocket("http://127.0.0.1:1/").is_err());
+            assert!(websocket("nonsense").is_err());
+        }
+    }
 }

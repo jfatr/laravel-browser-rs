@@ -1,0 +1,46 @@
+playwright | "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.112 Safari/537.36"
+playwright-cdp | "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1"
+scenario | press_button | passes
+scenario | click_link | passes
+scenario | form | passes
+scenario | list | passes
+scenario | late | passes
+scenario | login | passes
+scenario | wrong_password | passes
+scenario | keyboard | passes
+scenario | console | passes
+scenario | script | passes
+scenario | redirect | passes
+scenario | screenshot | passes
+12 of 12 scenarios pass
+what a second context sees | ["",null,null] [], the first keeps ["mine=1","1","1"] | ["",null,null] [], the first keeps ["mine=1","1","1"]
+differs | check a label | true [click:c] | true [click:l click:c]
+differs | fill past the maximum length | abc [] |  []
+differs | navigation during a script | Script | Script []
+wrong pass | clipped to nothing | Timeout [] | [click:b]
+differs | autofocus | "f" [] | "" []
+differs | letters in a number field | 12 [] | 2 []
+wrong pass | hover style | Assertion [click:b] | [click:b]
+wrong pass | enter with two fields and no button | Assertion [] | []
+differs | server that isn't there | Assertion [] | Assertion [click:b]
+differs | errors nobody catches | ["Cannot read properties of null (reading 'x')", "refused", "late"] [Uncaught TypeError: Cannot read properties of null (reading 'x') Uncaught Error: late refused] | ["refused", "Cannot read properties of null (reading 'x')", "late"] [Uncaught TypeError: Cannot read properties of null (reading 'x') Uncaught Error: late refused]
+differs | message of a type error | [Cannot read properties of undefined (reading 'x') {}.x is not a function Expected property name or '}' in JSON at position 1 (line 1 column 2)] | [Cannot read properties of undefined (reading 'x') (intermediate value).x is not a function Expected property name or '}' in JSON at position 1 (line 1 column 2)]
+197 cases: {"differs": 8, "same": 186, "wrong pass": 3}
+stack | Vue: list, filter and sort | same | "Ada\nAlan\nGrace [\"Grace\",\"Alan\",\"Ada\"] [] []" | "Ada\nAlan\nGrace [\"Grace\",\"Alan\",\"Ada\"] [] []"
+stack | Vue: lazy route and validation | same | "[] []" | "[] []"
+stack | Vue: dialog over the page | same | "\"cancel\" [] []" | "\"cancel\" [] []"
+stack | Vue: a dialog covers its page | same | "Timeout []" | "Timeout []"
+stack | Vue: escape | same | "[]" | "[]"
+stack | Vue: going back | same | "1 []" | "1 []"
+stack | React: list and deferred filter | same | "Alan [] []" | "Alan [] []"
+stack | React: action of a form | same | " [] []" | " [] []"
+stack | React: required field | same | "Assertion []" | "Assertion []"
+stack | React: menu | same | "[] []" | "[] []"
+stack | React: menu by keys | same | "[] []" | "[] []"
+stack | React: listbox and switch | same | "Owner [\"true\",\"oklch(0.546 0.245 262.881)\"] [] []" | "Owner [\"true\",\"oklch(0.546 0.245 262.881)\"] [] []"
+stack | React: dialog | same | "\"headlessui-dialog-_r_d_\" [] []" | "\"headlessui-dialog-_r_d_\" [] []"
+stack | React: a dialog covers its page | same | "Timeout []" | "Timeout []"
+stack | React: lazy part that measures itself | same | "160 [] []" | "160 [] []"
+stack | Alpine: menu and model | same | "Grace [] []" | "Grace [] []"
+stack | Alpine: click outside | same | "[] []" | "[] []"
+stack | Alpine: closed menu | same | "Timeout []" | "Timeout []"
