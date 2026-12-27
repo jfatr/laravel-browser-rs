@@ -159,7 +159,9 @@ globalThis.__direct ??= (() => {
   };
   const shownText = (element) => normalize(element.innerText ?? element.textContent);
 
+  const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
+  let upload = null;
   const operations = {
     aim: ({ selector, timeout, steady, enabled, force }) => {
       // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
@@ -352,13 +354,15 @@ globalThis.__direct ??= (() => {
         },
         'assertion',
       ),
-    // For a picture: no caret, and animations at their end or, when they have none, at their start.
-    still: () => {
+    // For a picture: no caret and, when it `stops` them, animations at their end or, when they have none,
+    // at their start.
+    still: async ({ stops }) => {
+      await document.fonts.ready;
       const style = document.createElement('style');
       style.textContent = '* { caret-color: transparent !important }';
       document.documentElement.append(style);
       const endless = [];
-      for (const animation of document.getAnimations()) {
+      for (const animation of stops ? document.getAnimations() : []) {
         if (animation.playState === 'idle' || animation.playbackRate === 0) continue;
         if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? 0)) {
           try {
@@ -391,9 +395,43 @@ globalThis.__direct ??= (() => {
           if (!(await isSteady(element))) return 'element is not stable';
           element.scrollIntoViewIfNeeded(true);
           const { x, y, width, height } = element.getBoundingClientRect();
-          return { x: x + scrollX, y: y + scrollY, width, height };
+          return { x: x + scrollX, y: y + scrollY, width, height, fits: width <= innerWidth && height <= innerHeight };
         }),
       ),
+    // The next three act on the first element that matches now, as on a handle of Playwright.
+    rect: ({ selector }) => {
+      const [element] = find(selector);
+      if (!element?.checkVisibility({ contentVisibilityAuto: false })) return null;
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return { x, y, width, height };
+    },
+    scroll: ({ selector, timeout }) => {
+      const element = present(selector);
+      return waiting(`scroll to ${selector}`, timeout, async () => {
+        if (!(await isSteady(element))) return 'element is not stable';
+        if (!element.isConnected) return fail('element', 'Element is not attached to the DOM');
+        if (!element.checkVisibility()) return 'element is not visible';
+        element.scrollIntoViewIfNeeded(true);
+        return {};
+      });
+    },
+    state: ({ selector, state, timeout }) => {
+      const element = present(selector);
+      return waiting(`wait until ${selector} is ${state}`, timeout, async () => {
+        if (state === 'stable') return (await isSteady(element)) ? {} : 'element is not stable';
+        if (!element.isConnected) return state === 'hidden' ? {} : fail('element', 'Element is not attached to the DOM');
+        const control = controlOf(element);
+        if (state === 'editable' && isReadonly(control) === null) fail('element', 'Element is not an <input>, <textarea>, <select> or [contenteditable] element');
+        const holds = {
+          visible: () => isVisible(element),
+          hidden: () => !isVisible(element),
+          enabled: () => !isDisabled(control),
+          disabled: () => isDisabled(control),
+          editable: () => !isDisabled(control) && !isReadonly(control),
+        }[state]();
+        return holds ? {} : `element is not ${state}`;
+      });
+    },
   };
 
   return {

@@ -154,6 +154,12 @@ impl Context {
         &self.base_url
     }
 
+    /// Run `script` in each later document of the context, before its own scripts. It runs after the ones
+    /// that [`Page::add_init_script`] added earlier, where Playwright runs the context's first.
+    pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
+        self.page.add_init_script(script).await
+    }
+
     /// The cookies of every site.
     pub async fn cookies(&self) -> Result<Vec<Cookie>, Error> {
         let reply = self
