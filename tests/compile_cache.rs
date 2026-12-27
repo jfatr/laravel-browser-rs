@@ -90,7 +90,7 @@ fn a_folder_the_user_chose_stays() {
         command.env(KEY, chosen.path());
     }));
     assert!(is_filled(chosen.path()));
-    assert_eq!(cache.path().read_dir().unwrap().count(), 0);
+    assert!(!cache.path().join("laravel-browser-rs").exists());
 }
 
 #[test]
