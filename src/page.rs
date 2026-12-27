@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use playwright_rs::protocol::locator::{AriaRole, GetByRoleOptions};
+use playwright_rs::server::channel_owner::ChannelOwner;
 use playwright_rs::{Error, expect};
+use serde_json::{Value, json};
 
 use crate::driver;
 
@@ -9,6 +11,16 @@ const ASSERTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often an assertion looks at the page again. Playwright's client waits 100 ms, which
 /// adds up over the assertions of a test.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Something a page wrote to its console, as [`Page::console_messages`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConsoleMessage {
+    /// Its type, such as `log`, `error` or `warning`.
+    pub kind: String,
+    /// Its text.
+    pub text: String,
+}
 
 /// A page of the frontend. Actions and assertions wait, as Playwright's do, until the element
 /// can take the action or the page shows what's expected, then fail with the page's URL.
@@ -174,6 +186,68 @@ impl Page {
         match result {
             Ok(text) => text,
             Err(error) => self.fail("text", selector, &error),
+        }
+    }
+
+    /// What the page wrote to its console, in order: all of it until its last navigation or script
+    /// of the test ended, though Playwright keeps only the last 200 messages.
+    ///
+    /// `playwright().console_messages()` can miss the latest ones and mix up their order:
+    /// playwright-rs handles each event in a task of its own, which can end after the navigation.
+    /// This asks Playwright's driver, which wrote them down before it answered that navigation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the page is closed.
+    pub async fn console_messages(&self) -> Vec<ConsoleMessage> {
+        let text =
+            |message: &Value, key: &str| message[key].as_str().unwrap_or_default().to_owned();
+        self.recorded("consoleMessages", "messages")
+            .await
+            .iter()
+            .map(|message| ConsoleMessage {
+                kind: text(message, "type"),
+                text: text(message, "text"),
+            })
+            .collect()
+    }
+
+    /// The message of each uncaught error of the page, read as [`Page::console_messages`] does.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the page is closed.
+    pub async fn page_errors(&self) -> Vec<String> {
+        self.recorded("pageErrors", "errors")
+            .await
+            .iter()
+            .map(|error| match error["error"]["message"].as_str() {
+                Some(message) => message.to_owned(),
+                // Not an `Error`: what was thrown, as the protocol writes it.
+                None => error["value"].to_string(),
+            })
+            .collect()
+    }
+
+    /// A list that the driver keeps for this page.
+    async fn recorded(&self, method: &'static str, list: &str) -> Vec<Value> {
+        let page = self.page.clone();
+        let result = driver::run(async move {
+            page.channel()
+                .send::<_, Value>(method, json!({ "filter": "all" }))
+                .await
+        })
+        .await;
+        match result {
+            Ok(mut reply) => match reply[list].take() {
+                Value::Array(items) => items,
+                other => self.fail(
+                    method,
+                    list,
+                    &Error::ProtocolError(format!("expected a list, not {other}")),
+                ),
+            },
+            Err(error) => self.fail(method, list, &error),
         }
     }
 

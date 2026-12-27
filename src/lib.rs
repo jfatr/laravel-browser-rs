@@ -33,7 +33,7 @@ pub use self::mobile::locator::MobileLocator;
 pub use self::mobile::pattern::TextPattern;
 pub use self::mobile::screen::Frame;
 pub use self::mobile::{Direction, Mobile, MobileApp, OpensMobileApp};
-pub use self::page::Page;
+pub use self::page::{ConsoleMessage, Page};
 pub use self::server::{BrowserServiceProvider, MarkServedRequests, TestServer};
 pub use playwright_rs;
 pub use regex::Regex;
