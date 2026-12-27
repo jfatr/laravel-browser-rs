@@ -94,7 +94,8 @@ Milliseconds per test with 1 worker, from the median time of each kind of step:
 ## What can be had without leaving Playwright
 
 `+prewarm` keeps each test's context fresh and its own. It saves 12 % with 1 worker and 3 % with 4, where
-no core is idle. Waiting inside the page adds 1 to 3 %, which is within the spread. The direct engine saves
+no core is idle. `NODE_COMPILE_CACHE` set to a folder brings the first page from 265 to 219 ms, once for each
+process, with no change of code (20 runs in turns, where the direct engine took 60 ms). Waiting inside the page adds 1 to 3 %, which is within the spread. The direct engine saves
 26 % and 34 %, so most of its gain can't be had this way: it is Node's start, memory and CPU time.
 
 ## Size and build
