@@ -362,8 +362,20 @@ globalThis.__direct ??= (() => {
     return true;
   };
   const SCROLLS = [null, { block: 'end', inline: 'end' }, { block: 'center', inline: 'center' }, { block: 'start', inline: 'start' }];
+  // An inline element is hit on its first piece, as Playwright does: on the checkbox of a label that
+  // starts with one, not on the text after it.
+  const piecesOf = (element) => {
+    if (getComputedStyle(element).display !== 'inline' || element.childNodes.length === 0) return [...element.getClientRects()];
+    return [...element.childNodes].flatMap((child) => {
+      if (child.nodeType === Node.ELEMENT_NODE) return piecesOf(child);
+      if (child.nodeType !== Node.TEXT_NODE) return [];
+      const range = document.createRange();
+      range.selectNode(child);
+      return [...range.getClientRects()];
+    });
+  };
   const pointOf = (element) => {
-    for (const box of element.getClientRects()) {
+    for (const box of [...piecesOf(element), ...element.getClientRects()]) {
       const [left, right] = [Math.max(box.left, 0), Math.min(box.right, innerWidth)];
       const [top, bottom] = [Math.max(box.top, 0), Math.min(box.bottom, innerHeight)];
       if (right > left && bottom > top && (right - left) * (bottom - top) > 0.99) return [(left + right) / 2, (top + bottom) / 2];
@@ -438,23 +450,21 @@ globalThis.__direct ??= (() => {
           return { typed: true };
         }),
       ),
+    // A field that takes the focus here has its caret at the start, and one that had it keeps its caret.
     focus: ({ selector, timeout }) =>
       waiting(
         `focus ${selector}`,
         timeout,
         strictly(selector, [], (element) => {
-          controlOf(element).focus();
-          return {};
-        }),
-      ),
-    caretToEnd: ({ selector, timeout }) =>
-      waiting(
-        `focus ${selector}`,
-        timeout,
-        strictly(selector, ['visible', 'enabled', 'editable'], (element) => {
-          const control = editable(element);
+          const control = controlOf(element);
+          const had = control.getRootNode().activeElement === control;
           control.focus();
-          getSelection().modify('move', 'forward', 'documentboundary');
+          if (!had && control instanceof HTMLInputElement && typed.includes(control.type)) {
+            // An email or number field has no selection to set.
+            try {
+              control.setSelectionRange(0, 0);
+            } catch {}
+          }
           return {};
         }),
       ),

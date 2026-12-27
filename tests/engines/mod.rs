@@ -1,6 +1,7 @@
 //! One set of steps over both engines, so that a scenario runs the same on each.
 #![allow(dead_code)]
 
+pub mod differences;
 pub mod scenarios;
 
 use std::cell::RefCell;

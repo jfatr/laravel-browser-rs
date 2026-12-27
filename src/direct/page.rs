@@ -311,10 +311,9 @@ impl Page {
             .await
     }
 
-    /// Type `text` at the end of a field, key by key.
+    /// Type `text` where the caret of a field is, key by key: at the start if it wasn't focused.
     pub async fn type_text(&self, selector: &str, text: &str) -> Result<(), Error> {
-        self.act("caretToEnd", json!({ "selector": selector }))
-            .await?;
+        self.act("focus", json!({ "selector": selector })).await?;
         self.input(keyboard::type_text(text)).await?;
         self.settle().await
     }
@@ -465,7 +464,11 @@ impl Page {
                             .into(),
                     );
                 }
-                error
+                match error {
+                    // Such as a value that refers to itself.
+                    Error::Protocol { message, .. } => Error::Script(message),
+                    error => error,
+                }
             })?;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
