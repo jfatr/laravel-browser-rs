@@ -28,7 +28,7 @@ async fn main() -> Result<(), playwright_rs::Error> {
 }
 RS
 cat > "$work/direct/src/main.rs" <<RS
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "$root/src/direct/mod.rs"]
 mod direct;
 #[tokio::main]

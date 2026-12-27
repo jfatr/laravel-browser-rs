@@ -1,5 +1,5 @@
 //! One set of steps over both engines, so that a scenario runs the same on each.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
 pub mod differences;
 pub mod scenarios;
