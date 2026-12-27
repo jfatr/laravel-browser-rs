@@ -5,8 +5,7 @@ pub(crate) fn builder() -> reqwest::ClientBuilder {
     // reqwest is built without a crypto provider, and building a client without one panics,
     // even for plain HTTP. A process that never booted Laravel has none yet.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
     reqwest::Client::builder()
         .no_proxy()

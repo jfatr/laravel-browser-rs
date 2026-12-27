@@ -113,11 +113,11 @@ another one without the rows the test wrote. A query outside a transaction then 
 nothing is reported, so the page can show data that's missing those rows.
 
 Add it as a dev-dependency; the library is imported as `laravel_browser`. It works with
-`laravel-rust` 0.5:
+`laravel-rust` 0.7:
 
 ```toml
 [dev-dependencies]
-laravel-browser-rs = "0.3"
+laravel-browser-rs = "0.5"
 ```
 
 ## Prebuilt Next.js
