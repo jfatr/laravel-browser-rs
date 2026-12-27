@@ -24,6 +24,11 @@ bytes = "1"
 thiserror = "2"
 serde_json = "1"
 regex = "1"
+base64 = { version = "0.23", optional = true }
+
+[features]
+# An experimental engine that drives Chrome without Playwright, next to it: `laravel_browser::direct`.
+direct-chrome = ["dep:base64"]
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite", "database-postgres"] }
