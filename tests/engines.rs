@@ -24,15 +24,30 @@ async fn both_engines_pass_the_scenarios() {
 }
 
 /// Every case ends the same on both engines, but for the ones that `DIFFERENT` lists.
-/// `ENGINES_PRINT=1` with `--nocapture` prints them all.
+/// `ENGINES_PRINT=1` with `--nocapture` prints them all, and `ENGINES_ONLY=role` runs those whose name
+/// contains it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_differ_only_where_it_is_written_down() {
-    use engines::differences::{CASES, DIFFERENT, RACES, run};
+    use engines::differences::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+/// The same for the selectors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_find_the_same_elements() {
+    use engines::selectors::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
+    use engines::differences::{RACES, run};
     use futures_util::StreamExt as _;
 
     let server = Server::start(4);
     let server = &server;
-    let outcomes: Vec<_> = futures_util::stream::iter(CASES)
+    let only = std::env::var("ENGINES_ONLY").unwrap_or_default();
+    let cases = cases.iter().filter(|(name, ..)| name.contains(&only));
+    let outcomes: Vec<_> = futures_util::stream::iter(cases)
         .map(|case| async move {
             let playwright = run(Engine::Playwright, server, case).await;
             let direct = run(Engine::Direct, server, case).await;
@@ -61,7 +76,7 @@ async fn the_engines_differ_only_where_it_is_written_down() {
         if std::env::var_os("ENGINES_PRINT").is_some() {
             println!("{name} | {playwright} | {direct}");
         }
-        let known = DIFFERENT.iter().find(|(known, ..)| known == name);
+        let known = different.iter().find(|(known, ..)| known == name);
         let is_expected = known.map_or(playwright == direct, |(_, one, other)| {
             playwright == one && direct == other
         });
@@ -78,12 +93,13 @@ async fn the_engines_differ_only_where_it_is_written_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::differences::{CASES, run};
+    use engines::{differences, differences::run, selectors};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
     let times = std::env::var("ENGINES_TIMES").map_or(100, |times| times.parse().unwrap());
-    let case = CASES.iter().find(|(name, ..)| *name == wanted).unwrap();
+    let mut cases = differences::CASES.iter().chain(selectors::CASES);
+    let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {
         let outcomes: Vec<_> = futures_util::stream::iter(0..times)

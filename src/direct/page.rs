@@ -87,9 +87,18 @@ impl Ready {
     }
 }
 
-/// The tab of a [`Context`](super::Context). Selectors are the part of Playwright's syntax that
-/// `page.js` reads: CSS, `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `nth=`, `visible=`,
-/// `by-text=` with `{"text":"Save","exact":false}`, joined by `>>`, and `:has-text()`, `:text()`, `:text-is()` and `:visible` at the end of CSS.
+/// The tab of a [`Context`](super::Context).
+///
+/// Selectors are Playwright's, as `selectors.js` reads them, joined by `>>`:
+/// - CSS across shadow roots, with `:has()`, `:is()`, `:not()`, `:scope`, `:visible`, `:has-text()`,
+///   `:text()`, `:text-is()`, `:text-matches()` and `:nth-match()` anywhere in it;
+/// - `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `data-test-id=`, `data-test=`, `nth=` and
+///   `visible=`;
+/// - what Playwright's `getBy...` and `filter` write: `internal:role=`, `text=`, `label=`, `attr=`,
+///   `testid=`, `has-text=`, `has-not-text=`, `has=`, `has-not=`, `and=`, `or=` and `chain=`.
+///
+/// Frames, `:near()` and the other pseudo-classes about places, `:light()` and `*` to capture a part
+/// are missing. They, a role that doesn't exist and anything else unknown are an [`Error::Selector`].
 ///
 /// Every step waits for its element and fails with an [`Error`] when two match.
 #[derive(Debug)]
@@ -897,9 +906,15 @@ fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// The buttons and links whose accessible name contains `text`.
+/// The buttons and links whose accessible name contains `text`, as Playwright's
+/// `getByRole('button', { name }).or(getByRole('link', { name }))` writes them.
 fn named(text: &str) -> String {
-    format!("button-or-link={}", Value::from(text))
+    let name = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let link = format!("internal:role=link[name=\"{name}\"i]");
+    format!(
+        "internal:role=button[name=\"{name}\"i] >> internal:or={}",
+        Value::from(link)
+    )
 }
 
 fn string(value: &Value) -> String {

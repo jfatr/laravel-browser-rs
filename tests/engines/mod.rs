@@ -3,6 +3,7 @@
 
 pub mod differences;
 pub mod scenarios;
+pub mod selectors;
 
 use std::cell::RefCell;
 use std::io::{BufRead as _, BufReader};
@@ -111,7 +112,24 @@ impl From<pw::Error> for Failure {
             Kind::Assertion
         } else if has("net::ERR") {
             Kind::Navigation
-        } else if has("Unexpected token") || has("Unknown engine") || has("is not a valid selector")
+        } else if [
+            "Unexpected token",
+            "Unknown engine",
+            "is not a valid selector",
+            "is not a valid XPath",
+            "engine expects",
+            "Malformed selector",
+            "Malformed attribute selector",
+            "Error while parsing",
+            "Unexpected end of selector",
+            "Unsupported token",
+            "attribute is only supported for roles",
+            "Unknown attribute",
+            "selector cannot be first",
+            "must be one of",
+        ]
+        .iter()
+        .any(|part| has(part))
         {
             Kind::Selector
         } else if has("Unknown key")
@@ -710,10 +728,8 @@ impl Tab {
                 use direct::{Button, Click};
                 let mut click = Click::default();
                 let by_text = |exact| {
-                    format!(
-                        "by-text={}",
-                        serde_json::json!({ "text": target, "exact": exact })
-                    )
+                    let flag = if exact { 's' } else { 'i' };
+                    format!("internal:text={}{flag}", Value::from(target))
                 };
                 Ok(match verb {
                     "hover" => tab.hover(target).await.map(|()| none())?,

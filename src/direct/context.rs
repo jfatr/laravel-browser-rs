@@ -111,7 +111,7 @@ impl Context {
             ("Log.enable", json!({})),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": include_str!("page.js"), "worldName": WORLD, "runImmediately": true }),
+                json!({ "source": concat!(include_str!("selectors.js"), include_str!("page.js")), "worldName": WORLD, "runImmediately": true }),
             ),
             (
                 "Emulation.setFocusEmulationEnabled",
