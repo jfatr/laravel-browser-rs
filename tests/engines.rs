@@ -39,6 +39,13 @@ async fn both_engines_find_the_same_elements() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for uploads, and for steps on the first element that matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_upload_alike() {
+    use engines::uploads::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
 async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
     use engines::differences::{RACES, run};
     use futures_util::StreamExt as _;
@@ -93,12 +100,15 @@ async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, selectors};
+    use engines::{differences, differences::run, selectors, uploads};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
     let times = std::env::var("ENGINES_TIMES").map_or(100, |times| times.parse().unwrap());
-    let mut cases = differences::CASES.iter().chain(selectors::CASES);
+    let mut cases = differences::CASES
+        .iter()
+        .chain(selectors::CASES)
+        .chain(uploads::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {

@@ -25,6 +25,7 @@
 
 mod chrome;
 mod context;
+mod files;
 mod keyboard;
 mod page;
 mod tab;

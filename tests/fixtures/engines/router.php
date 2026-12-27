@@ -114,6 +114,10 @@ switch ($path) {
         header('Content-Type: text/plain');
         echo 'report';
         break;
+    case '/upload':
+        $file = $_FILES['f'];
+        $page('Uploaded', '<p id="got">'.$text(implode(' ', [$file['name'], $file['type'], $file['size'], file_get_contents($file['tmp_name'])])).'</p>');
+        break;
     case '/html':
         // The body of a scenario that tests/engines.rs holds itself.
         $page('Scenario', $_GET['body'] ?? '');

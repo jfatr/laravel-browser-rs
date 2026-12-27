@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 use super::chrome::Browser;
 use super::context::ContextOptions;
 use super::tab::{Tab, thrown};
-use super::{Error, keyboard};
+use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
 const MARGIN: Duration = Duration::from_millis(500);
@@ -600,6 +601,66 @@ impl Page {
             .await?;
         self.settle().await?;
         Ok(strings(&selected["selected"]))
+    }
+
+    /// Give files to a file input, hidden or not, or to the one that a label is for, in place of those it
+    /// has. No files clear it.
+    ///
+    /// The page gets copies of the files as they are now, and the `input` and `change` events that
+    /// Playwright sends.
+    pub async fn set_input_files(
+        &self,
+        selector: &str,
+        paths: &[impl AsRef<Path> + Sync],
+    ) -> Result<(), Error> {
+        let files = (paths.iter().map(|path| files::Upload::new(path.as_ref())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let read: Vec<_> = (files.iter())
+            .filter(|file| file.content.is_none())
+            .map(|file| file.path.as_path())
+            .collect();
+        let given: Vec<_> = (files.iter())
+            .map(|file| json!({ "name": file.name, "type": files::type_of(&file.name), "content": file.content }))
+            .collect();
+        let given = json!({ "files": given });
+        let deadline = Instant::now() + self.options.timeout;
+        loop {
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let wanted = json!({ "selector": selector, "count": files.len() });
+            self.run("takesFiles", wanted, left()).await?;
+            // An input of our own, outside the page, takes them from Chrome. The page never sees it.
+            match self.load_files(&read).await {
+                Err(error) if is_replaced(&error) => {}
+                loaded => loaded?,
+            }
+            if self.run("giveFiles", given.clone(), left()).await? == true {
+                return self.settle().await;
+            }
+            // The input was replaced meanwhile.
+            if left().is_zero() {
+                return Err(late(
+                    &format!("upload to {selector}, element was detached from the DOM"),
+                    self.options.timeout,
+                ));
+            }
+        }
+    }
+
+    async fn load_files(&self, paths: &[&Path]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let world = self.tab.wait(|state| state.driver_world.clone()).await?;
+        let carrier = self
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": "__direct.carrier()", "uniqueContextId": world }),
+            )
+            .await?;
+        let id = json!({ "objectId": carrier["result"]["objectId"] });
+        let files = json!({ "files": paths, "objectId": id["objectId"] });
+        self.send("DOM.setFileInputFiles", files).await?;
+        self.send("Runtime.releaseObject", id).await.map(drop)
     }
 
     /// Check a checkbox or radio button.

@@ -267,6 +267,44 @@ globalThis.__direct ??= (() => {
           return { selected: chosen.map((option) => option.value) };
         }),
       ),
+    // The first half of an upload: an input that can take so many files.
+    takesFiles: ({ selector, count, timeout }) =>
+      waiting(
+        `upload to ${selector}`,
+        timeout,
+        strictly(selector, [], (element) => {
+          const input = controlOf(element);
+          if (input.nodeName !== 'INPUT') fail('element', 'Node is not an HTMLInputElement');
+          if (count > 1 && !input.multiple && !input.webkitdirectory) fail('element', 'Non-multiple file input can only accept single file');
+          if (input.webkitdirectory) fail('element', '[webkitdirectory] input requires passing a path to a directory');
+          if (input.type !== 'file') fail('element', 'Not an input[type=file] element');
+          upload = { input, carrier: document.createElement('input') };
+          Object.assign(upload.carrier, { type: 'file', multiple: true });
+          return {};
+        }),
+      ),
+    // The other half: copies of the files that the carrier has by now, so the page can read them after
+    // the test deletes them. False when the input isn't there any more.
+    giveFiles: async ({ files }) => {
+      const { input, carrier } = upload ?? {};
+      upload = null;
+      if (!input) return false;
+      const carried = [...carrier.files];
+      const wanted = files.filter(({ content }) => content === null).length;
+      if (carried.length !== wanted) fail('element', `Chrome read ${carried.length} of ${wanted} files`);
+      const copy = async ({ name, type, content }) => {
+        const file = content === null ? carried.shift() : null;
+        const bytes = file ? await file.arrayBuffer() : Uint8Array.from(atob(content), (letter) => letter.charCodeAt(0));
+        return new File([bytes], name, { type: type ?? (file?.type || 'application/octet-stream') });
+      };
+      const copies = await Promise.all(files.map(copy));
+      if (!input.isConnected) return false;
+      const all = new DataTransfer();
+      for (const file of copies) all.items.add(file);
+      input.files = all.files;
+      announce(input);
+      return true;
+    },
     read: ({ selector, what, name, timeout }) =>
       waiting(
         `${what} ${selector}`,
@@ -435,6 +473,7 @@ globalThis.__direct ??= (() => {
   };
 
   return {
+    carrier: () => upload.carrier,
     run: async (operation, argument) => {
       try {
         return { ok: (await operations[operation](argument)) ?? null };
