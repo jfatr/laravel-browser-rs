@@ -370,6 +370,11 @@ pub const CASES: &[Case] = &[
         "<button id=a>a b</button>",
         "hidden internal:text=\"a@NL@b\"i",
     ),
+    (
+        "simple selectors, which need nothing else",
+        "<div id=a class='x y' data-x='1 2'><input id=b name=n type=checkbox disabled><p id=c class=x></p></div><div id=host></div><script>host.attachShadow({mode:'open'}).innerHTML = '<p id=d class=x name=n></p>'</script>",
+        "ids .x\nids p.x\nids [name=n]\nids [name=\"n\"]\nids input[type=\"checkbox\"][name]\nids .x.y[data-x=\"1 2\"]\nids css=#d\nids nothing\nids #nothing\nids css=.x\nids INPUT",
+    ),
     // --- What nobody can read is an error, never nothing ------------------------------------------
     ("unknown: engine", "<p>A</p>", "hidden foo=bar"),
     (

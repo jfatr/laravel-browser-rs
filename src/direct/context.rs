@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::Error;
 use super::chrome::Browser;
 use super::page::Page;
-use super::tab::{Tab, WORLD};
+use super::tab::{SCRIPT, Tab, WORLD};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -111,7 +111,8 @@ impl Context {
             ("Log.enable", json!({})),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": concat!(include_str!("selectors.js"), include_str!("page.js")), "worldName": WORLD, "runImmediately": true }),
+                // Not in the empty document, which few tests use: see `Page::world`.
+                json!({ "source": SCRIPT, "worldName": WORLD }),
             ),
             ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
             (
@@ -216,19 +217,18 @@ impl Drop for Context {
     }
 }
 
-/// The fonts that Playwright gives to the generic families, whose sizes move everything after a text. It
-/// sets others for four scripts of Asia on macOS, which aren't here.
+/// The fonts that Playwright gives to the generic families, whose sizes move everything after a text. On
+/// Linux only one isn't Chrome's own already. On macOS it sets others for four scripts of Asia, which
+/// aren't here.
 fn fonts() -> Value {
     if cfg!(target_os = "macos") {
-        return json!({
+        json!({
             "standard": "Times", "fixed": "Courier", "serif": "Times", "sansSerif": "Helvetica",
             "cursive": "Apple Chancery", "fantasy": "Papyrus",
-        });
+        })
+    } else {
+        json!({ "fixed": "Monospace" })
     }
-    json!({
-        "standard": "Times New Roman", "fixed": "Monospace", "serif": "Times New Roman",
-        "sansSerif": "Arial", "cursive": "Comic Sans MS", "fantasy": "Impact",
-    })
 }
 
 fn text(value: &Value, key: &str) -> String {

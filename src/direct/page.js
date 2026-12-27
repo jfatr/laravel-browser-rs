@@ -6,8 +6,17 @@
 // checks. Waiting inside the page and answering once is the idea of the native browser driver
 // proposed for Laravel's Rust framework (MIT, Copyright (c) Laravel Holdings Inc.).
 globalThis.__direct ??= (() => {
-  const { fail, normalize, find, textOf, outOf, closest, isVisible, isDisabled, checkedState, isReadonly } = __directSelectors;
+  class Failure extends Error {
+    constructor(kind, message) {
+      super(message);
+      this.kind = kind;
+    }
+  }
+  const fail = (kind, message) => {
+    throw new Failure(kind, message);
+  };
   const now = () => performance.now();
+  const normalize = (text) => (text ?? '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
   // such as a style sheet's animation or a field's value.
@@ -32,10 +41,127 @@ globalThis.__direct ??= (() => {
       });
     });
 
+  // What one look at the page found out about its elements. Nothing changes during it.
+  let memo = null;
+  const remember = (what, element, compute) => {
+    if (!memo) return compute();
+    const known = (memo[what] ??= new Map());
+    if (!known.has(element)) known.set(element, compute());
+    return known.get(element);
+  };
+  const during = (look) => {
+    if (memo) return look();
+    memo = {};
+    try {
+      return look();
+    } finally {
+      memo = null;
+    }
+  };
+
+  // --- The tree, across shadow roots --------------------------------------------------------------
+  const isElement = (node) => node.nodeType === Node.ELEMENT_NODE;
+  const isText = (node) => node.nodeType === Node.TEXT_NODE;
+  // In capitals for SVG too. A form's field may be called `tagName`.
+  const tagOf = (element) => (typeof element.tagName === 'string' ? element.tagName.toUpperCase() : 'FORM');
+  const outOf = (element) => element.parentElement ?? element.parentNode?.host ?? null;
+  const closest = (element, css) => {
+    for (let around = element; around; around = around.getRootNode().host) {
+      const found = around.closest(css);
+      if (found) return found;
+    }
+    return null;
+  };
+  const styleOf = (element, pseudo) => remember(`style${pseudo ?? ''}`, element, () => getComputedStyle(element, pseudo));
+  // The light tree of each root first, and then the shadow roots in it.
+  const everywhere = (scope, css) => {
+    const found = [];
+    const look = (root) => {
+      found.push(...root.querySelectorAll(css));
+      if (root.shadowRoot) look(root.shadowRoot);
+      for (const element of root.querySelectorAll('*')) if (element.shadowRoot) look(element.shadowRoot);
+    };
+    look(scope);
+    return found;
+  };
+
+  // --- What is seen -------------------------------------------------------------------------------
+  const isTextShown = (node) => {
+    const range = document.createRange();
+    range.selectNode(node);
+    const { width, height } = range.getBoundingClientRect();
+    return width > 0 && height > 0;
+  };
+  const isStyledVisible = (element) => element.checkVisibility() && styleOf(element).visibility === 'visible';
+  const isVisible = (element) => {
+    if (styleOf(element).display === 'contents') {
+      return [...element.childNodes].some((child) => (isElement(child) ? isVisible(child) : isText(child) && isTextShown(child)));
+    }
+    if (!isStyledVisible(element)) return false;
+    const { width, height } = element.getBoundingClientRect();
+    return width > 0 && height > 0;
+  };
+
+  // --- Texts --------------------------------------------------------------------------------------
+  const isSkipped = (element) => ['SCRIPT', 'NOSCRIPT', 'STYLE'].includes(element.nodeName) || !!document.head?.contains(element);
+  // All of an element's text, and each run of its own between two elements.
+  const textOf = (root) =>
+    remember('text', root, () => {
+      if (isSkipped(root)) return { full: '', runs: [] };
+      if (root instanceof HTMLInputElement && ['submit', 'button', 'reset'].includes(root.type)) return { full: root.value, runs: [root.value] };
+      let [full, run] = ['', ''];
+      const runs = [];
+      for (const child of root.childNodes) {
+        if (isText(child)) {
+          full += child.nodeValue;
+          run += child.nodeValue;
+        } else if (child.nodeType !== Node.COMMENT_NODE) {
+          if (run) runs.push(run);
+          run = '';
+          if (isElement(child)) full += textOf(child).full;
+        }
+      }
+      if (run) runs.push(run);
+      if (root.shadowRoot) full += textOf(root.shadowRoot).full;
+      return { full, runs };
+    });
+
+  // --- What needs `selectors.js` only sometimes ---------------------------------------------------
+  // The driver answers this failure by loading it, and runs the step again.
+  const selectors = () => __direct.selectors ?? fail('load', 'selectors.js is not here yet');
+  // One element's CSS, without anything that Playwright reads in a way of its own.
+  const SIMPLE = /^(?:css=)?(?=.)((?:[a-zA-Z][\w-]*)?(?:[#.][a-zA-Z_][\w-]*|\[[a-zA-Z_][\w-]*(?:=(?:"[^"\\\n\r\f]*"|[a-zA-Z_][\w-]*))?\])*)$/;
+  const find = (selector) => {
+    const [, css] = SIMPLE.exec(selector) ?? [];
+    return css ? everywhere(document, css) : selectors().find(selector);
+  };
+  const refsOf = (element, attribute) => {
+    const root = element.getRootNode();
+    const ids = (element.getAttribute(attribute) ?? '').split(/[ \t\n\f\r]+/).filter(Boolean);
+    return root.querySelector ? [...new Set(ids.map((id) => root.querySelector(`#${CSS.escape(id)}`)).filter(Boolean))] : [];
+  };
+  const isDisabledNatively = (element) => {
+    if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tagOf(element))) return false;
+    if (element.hasAttribute('disabled') || (tagOf(element) === 'OPTION' && element.closest('optgroup[disabled]'))) return true;
+    const group = element.closest('fieldset[disabled]');
+    return !!group && !group.querySelector(':scope > legend')?.contains(element);
+  };
+  const isDisabled = (element) => {
+    if (isDisabledNatively(element)) return true;
+    for (let around = element; around; around = outOf(around)) if (around.hasAttribute('aria-disabled')) return selectors().roles().isDisabled(element);
+    return false;
+  };
+  // Null when it is nothing that can be checked.
+  const checkedState = (element) =>
+    tagOf(element) === 'INPUT' && ['checkbox', 'radio'].includes(element.type) ? element.checked : selectors().roles().checkedState(element);
+  // Null when it is nothing that can be written to.
+  const isReadonly = (element) =>
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagOf(element)) ? element.hasAttribute('readonly') : selectors().roles().isReadonly(element);
+
   // --- Finding ------------------------------------------------------------------------------------
   const describe = (element) => {
     const attributes = [...element.attributes].slice(0, 4).map(({ name, value }) => ` ${name}="${value.slice(0, 40)}"`);
-    const text = normalize(textOf(element)).slice(0, 40);
+    const text = normalize(textOf(element).full).slice(0, 40);
     return `<${element.localName}${attributes.join('')}>${text}</${element.localName}>`;
   };
   const only = (selector) => {
@@ -473,6 +599,9 @@ globalThis.__direct ??= (() => {
   };
 
   return {
+    // What `selectors.js` takes from here, and where it goes.
+    base: { fail, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively },
+    selectors: null,
     carrier: () => upload.carrier,
     run: async (operation, argument) => {
       try {

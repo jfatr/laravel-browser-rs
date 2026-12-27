@@ -96,6 +96,22 @@ async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str,
     assert!(unexpected.is_empty(), "{unexpected:#?}");
 }
 
+/// The direct engine reads the document that a tab begins with only when a step asks for it.
+#[tokio::test]
+async fn a_step_before_the_first_page() {
+    let server = Server::start(1);
+    let browser = laravel_browser::direct::Browser::shared().unwrap();
+    let context = browser.context(&server.url).await.unwrap();
+    let page = context.page();
+    assert_eq!(page.count("body").await.unwrap(), 1);
+    assert_eq!(page.count("body:has(p)").await.unwrap(), 0);
+    context.visit("/about").await.unwrap();
+    page.click("internal:role=link[name=\"home\"i]")
+        .await
+        .unwrap();
+    page.assert_path("/").await.unwrap();
+}
+
 /// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]

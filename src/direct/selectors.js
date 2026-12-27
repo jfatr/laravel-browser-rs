@@ -6,62 +6,11 @@
 //
 // A selector that isn't read here is an error. It never matches nothing, because an assertion that
 // something is absent would pass.
-globalThis.__directSelectors ??= (() => {
-  class Failure extends Error {
-    constructor(kind, message) {
-      super(message);
-      this.kind = kind;
-    }
-  }
-  const fail = (kind, message) => {
-    throw new Failure(kind, message);
-  };
+//
+// It is loaded into a document when a step needs it first: a new process takes a millisecond to read it.
+// `page.js` finds the simplest selectors by itself, and has what both use.
+__direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively }) => {
   const refuse = (reason, source) => fail('selector', `${reason}: ${source}`);
-  const normalize = (text) => (text ?? '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
-
-  // What one look at the page found out about its elements. Nothing changes during it.
-  let memo = null;
-  const remember = (what, element, compute) => {
-    if (!memo) return compute();
-    const known = (memo[what] ??= new Map());
-    if (!known.has(element)) known.set(element, compute());
-    return known.get(element);
-  };
-  const during = (look) => {
-    if (memo) return look();
-    memo = {};
-    try {
-      return look();
-    } finally {
-      memo = null;
-    }
-  };
-
-  // --- The tree, across shadow roots --------------------------------------------------------------
-  const isElement = (node) => node.nodeType === Node.ELEMENT_NODE;
-  const isText = (node) => node.nodeType === Node.TEXT_NODE;
-  // In capitals for SVG too. A form's field may be called `tagName`.
-  const tagOf = (element) => (typeof element.tagName === 'string' ? element.tagName.toUpperCase() : 'FORM');
-  const outOf = (element) => element.parentElement ?? element.parentNode?.host ?? null;
-  const closest = (element, css) => {
-    for (let around = element; around; around = around.getRootNode().host) {
-      const found = around.closest(css);
-      if (found) return found;
-    }
-    return null;
-  };
-  const styleOf = (element, pseudo) => remember(`style${pseudo ?? ''}`, element, () => getComputedStyle(element, pseudo));
-  // The light tree of each root first, and then the shadow roots in it.
-  const everywhere = (scope, css) => {
-    const found = [];
-    const look = (root) => {
-      found.push(...root.querySelectorAll(css));
-      if (root.shadowRoot) look(root.shadowRoot);
-      for (const element of root.querySelectorAll('*')) if (element.shadowRoot) look(element.shadowRoot);
-    };
-    look(scope);
-    return found;
-  };
   const inOrder = (elements) => {
     const all = [...new Set(elements)];
     if (all.every((element) => element.getRootNode() === document)) {
@@ -84,46 +33,6 @@ globalThis.__directSelectors ??= (() => {
     });
   };
 
-  // --- What is seen -------------------------------------------------------------------------------
-  const isTextShown = (node) => {
-    const range = document.createRange();
-    range.selectNode(node);
-    const { width, height } = range.getBoundingClientRect();
-    return width > 0 && height > 0;
-  };
-  const isStyledVisible = (element) => element.checkVisibility() && styleOf(element).visibility === 'visible';
-  const isVisible = (element) => {
-    if (styleOf(element).display === 'contents') {
-      return [...element.childNodes].some((child) => (isElement(child) ? isVisible(child) : isText(child) && isTextShown(child)));
-    }
-    if (!isStyledVisible(element)) return false;
-    const { width, height } = element.getBoundingClientRect();
-    return width > 0 && height > 0;
-  };
-
-  // --- Texts --------------------------------------------------------------------------------------
-  const isSkipped = (element) => ['SCRIPT', 'NOSCRIPT', 'STYLE'].includes(element.nodeName) || !!document.head?.contains(element);
-  // All of an element's text, and each run of its own between two elements.
-  const textOf = (root) =>
-    remember('text', root, () => {
-      if (isSkipped(root)) return { full: '', runs: [] };
-      if (root instanceof HTMLInputElement && ['submit', 'button', 'reset'].includes(root.type)) return { full: root.value, runs: [root.value] };
-      let [full, run] = ['', ''];
-      const runs = [];
-      for (const child of root.childNodes) {
-        if (isText(child)) {
-          full += child.nodeValue;
-          run += child.nodeValue;
-        } else if (child.nodeType !== Node.COMMENT_NODE) {
-          if (run) runs.push(run);
-          run = '';
-          if (isElement(child)) full += textOf(child).full;
-        }
-      }
-      if (run) runs.push(run);
-      if (root.shadowRoot) full += textOf(root.shadowRoot).full;
-      return { full, runs };
-    });
   const flat = (text) => (text.flat ??= normalize(text.full));
   const contains = (wanted) => {
     const part = normalize(wanted).toLowerCase();
@@ -189,369 +98,372 @@ globalThis.__directSelectors ??= (() => {
     });
   };
 
-  // --- Roles --------------------------------------------------------------------------------------
   const words = (list) => new Set(list.split(' '));
-  const ROLES = words(
-    'alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox complementary ' +
-      'contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading img ' +
-      'insertion link list listbox listitem log main mark marquee math meter menu menubar menuitem menuitemcheckbox menuitemradio ' +
-      'navigation none note option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search ' +
-      'searchbox separator slider spinbutton status strong subscript superscript switch tab table tablist tabpanel term textbox time ' +
-      'timer toolbar tooltip tree treegrid treeitem',
-  );
-  // Global attributes give an element back the role that `presentation` took. Two don't count on these.
-  const GLOBAL = 'atomic busy controls current describedby details dropeffect flowto grabbed hidden keyshortcuts live owns relevant'.split(' ');
-  const UNLABELLED = words('caption code deletion emphasis generic insertion paragraph presentation strong subscript superscript');
-  const NAMELESS = words('caption code definition deletion emphasis generic insertion mark paragraph presentation strong subscript suggestion superscript term time');
-  const NAMED_BY_CONTENT = words('button cell checkbox columnheader gridcell heading link menuitem menuitemcheckbox menuitemradio option radio row rowheader switch tab tooltip treeitem');
-  // These give their content to the name of what they are in.
-  const CONTENT_INSIDE = new Set([
-    '',
-    ...words('caption code contentinfo definition deletion emphasis insertion list listitem mark none paragraph presentation region row rowgroup section strong subscript superscript table term time'),
-  ]);
-  const TAKES = {
-    checked: words('checkbox menuitemcheckbox option radio switch menuitemradio treeitem'),
-    pressed: words('button'),
-    selected: words('gridcell option row tab rowheader columnheader treeitem'),
-    expanded: words('application button checkbox combobox gridcell link listbox menuitem row rowheader tab treeitem columnheader menuitemcheckbox menuitemradio switch'),
-    level: words('heading listitem row treeitem'),
-    disabled: words(
-      'application button composite gridcell group input link menuitem scrollbar separator tab checkbox columnheader combobox grid listbox menu ' +
-        'menubar menuitemcheckbox menuitemradio option radio radiogroup row rowheader searchbox select slider spinbutton switch tablist textbox ' +
-        'toolbar tree treegrid treeitem',
-    ),
-    readonly: words('checkbox combobox grid gridcell listbox radiogroup slider spinbutton textbox columnheader rowheader searchbox switch treegrid'),
-  };
-
-  const refsOf = (element, attribute) => {
-    const root = element.getRootNode();
-    const ids = (element.getAttribute(attribute) ?? '').split(/[ \t\n\f\r]+/).filter(Boolean);
-    return root.querySelector ? [...new Set(ids.map((id) => root.querySelector(`#${CSS.escape(id)}`)).filter(Boolean))] : [];
-  };
-  const isLabelledExplicitly = (element) => element.hasAttribute('aria-label') || element.hasAttribute('aria-labelledby');
-  const hasTabIndex = (element) => element.hasAttribute('tabindex') && !Number.isNaN(Number(element.getAttribute('tabindex')));
-  const hasGlobal = (element, role) =>
-    GLOBAL.some((name) => element.hasAttribute(`aria-${name}`)) ||
-    (!UNLABELLED.has(role) && isLabelledExplicitly(element)) ||
-    (role !== 'generic' && element.hasAttribute('aria-roledescription'));
-  const isDisabledNatively = (element) => {
-    if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tagOf(element))) return false;
-    if (element.hasAttribute('disabled') || (tagOf(element) === 'OPTION' && element.closest('optgroup[disabled]'))) return true;
-    const group = element.closest('fieldset[disabled]');
-    return !!group && !group.querySelector(':scope > legend')?.contains(element);
-  };
-  const isFocusable = (element) => {
-    if (isDisabledNatively(element)) return false;
-    const tag = tagOf(element);
-    if (['BUTTON', 'DETAILS', 'SELECT', 'TEXTAREA'].includes(tag) || hasTabIndex(element)) return true;
-    return ['A', 'AREA'].includes(tag) ? element.hasAttribute('href') : tag === 'INPUT' && !element.hidden;
-  };
-
-  const SECTIONING =
-    'article:not([role]), aside:not([role]), main:not([role]), nav:not([role]), section:not([role]), [role=article], [role=complementary], [role=main], [role=navigation], [role=region]';
-  const landmark = (role) => (element) => (closest(element, SECTIONING) ? null : role);
-  const linked = (element) => (element.hasAttribute('href') ? 'link' : null);
-  const NATIVE = {
-    A: linked,
-    AREA: linked,
-    FOOTER: landmark('contentinfo'),
-    HEADER: landmark('banner'),
-    FORM: (element) => (isLabelledExplicitly(element) ? 'form' : null),
-    SECTION: (element) => (isLabelledExplicitly(element) ? 'region' : null),
-    IMG: (element) =>
-      element.getAttribute('alt') === '' && !element.getAttribute('title') && !hasGlobal(element) && !hasTabIndex(element) ? 'presentation' : 'img',
-    INPUT: (element) => {
-      const type = element.type.toLowerCase();
-      if (['email', 'search', 'tel', 'text', 'url', ''].includes(type)) {
-        const [list] = refsOf(element, 'list');
-        if (list && tagOf(list) === 'DATALIST') return 'combobox';
-        return type === 'search' ? 'searchbox' : 'textbox';
-      }
-      const roles = { hidden: null, number: 'spinbutton', range: 'slider', checkbox: 'checkbox', radio: 'radio' };
-      if (type in roles) return roles[type];
-      return ['file', 'button', 'image', 'reset', 'submit'].includes(type) ? 'button' : 'textbox';
-    },
-    SELECT: (element) => (element.multiple || element.size > 1 ? 'listbox' : 'combobox'),
-    TD: (element) => {
-      const table = closest(element, 'table');
-      return table && ['grid', 'treegrid'].includes(writtenRole(table)) ? 'gridcell' : 'cell';
-    },
-    TH: (element) => {
-      const scope = element.getAttribute('scope');
-      if (['col', 'colgroup'].includes(scope)) return 'columnheader';
-      if (['row', 'rowgroup'].includes(scope)) return 'rowheader';
-      const beside = [element.previousElementSibling, element.nextElementSibling];
-      const row = element.parentElement;
-      if (!beside[0] && !beside[1]) {
-        const table = row && tagOf(row) === 'TR' && closest(row, 'table');
-        return table && table.rows.length <= 1 ? null : 'columnheader';
-      }
-      if (beside.every((cell) => cell && tagOf(cell) === 'TH')) return 'columnheader';
-      const hasData = (cell) => cell && tagOf(cell) === 'TD' && (cell.textContent.trim() || cell.children.length > 0);
-      return beside.some(hasData) ? 'rowheader' : 'columnheader';
-    },
-  };
-  const FIXED = {
-    article: 'ARTICLE', complementary: 'ASIDE', blockquote: 'BLOCKQUOTE', button: 'BUTTON', caption: 'CAPTION', code: 'CODE', listbox: 'DATALIST',
-    definition: 'DD', deletion: 'DEL', group: 'DETAILS FIELDSET OPTGROUP', term: 'DFN DT', dialog: 'DIALOG', emphasis: 'EM', figure: 'FIGURE',
-    heading: 'H1 H2 H3 H4 H5 H6', separator: 'HR', document: 'HTML', insertion: 'INS', listitem: 'LI', main: 'MAIN', mark: 'MARK', math: 'MATH',
-    list: 'MENU OL UL', meter: 'METER', navigation: 'NAV', option: 'OPTION', status: 'OUTPUT', paragraph: 'P', progressbar: 'PROGRESS',
-    search: 'SEARCH', strong: 'STRONG', subscript: 'SUB', superscript: 'SUP', img: 'SVG', table: 'TABLE', rowgroup: 'TBODY TFOOT THEAD',
-    textbox: 'TEXTAREA', time: 'TIME', row: 'TR',
-  };
-  for (const [role, tags] of Object.entries(FIXED)) for (const tag of tags.split(' ')) NATIVE[tag] = () => role;
-  // A list or table that is only for show takes the roles of its parts with it.
-  const PARTS = {
-    DD: 'DL DIV', DIV: 'DL', DT: 'DL DIV', LI: 'OL UL', TBODY: 'TABLE', TD: 'TR', TFOOT: 'TABLE', TH: 'TR', THEAD: 'TABLE', TR: 'THEAD TBODY TFOOT TABLE',
-  };
-  const isForShow = (role) => role === 'none' || role === 'presentation';
-  const writtenRole = (element) => (element.getAttribute('role') ?? '').toLowerCase().split(' ').map((role) => role.trim()).find((role) => ROLES.has(role)) ?? null;
-  const keepsRole = (element, role) => hasGlobal(element, role) || isFocusable(element);
-  const nativeRole = (element) => {
-    const tag = tagOf(element);
-    const role = Object.hasOwn(NATIVE, tag) ? NATIVE[tag](element) : null;
-    if (!role) return null;
-    for (let part = element, whole = outOf(part); whole && PARTS[tagOf(part)]?.split(' ').includes(tagOf(whole)); part = whole, whole = outOf(part)) {
-      const written = writtenRole(whole);
-      if (isForShow(written) && !keepsRole(whole, written)) return written;
-    }
-    return role;
-  };
-  const roleOf = (element) =>
-    remember('role', element, () => {
-      const written = writtenRole(element);
-      if (!written) return nativeRole(element);
-      if (!isForShow(written)) return written;
-      const native = nativeRole(element);
-      return keepsRole(element, native) ? native : written;
+  const unescaped = (text) =>
+    text.replace(/\\(?:([0-9a-f]{1,6})\s?|(\r\n|[\n\r\f])|([\s\S]))/gi, (_, code, line, letter) => {
+      if (line) return '';
+      if (!code) return letter;
+      const point = parseInt(code, 16);
+      return point === 0 || point > 0x10ffff || (point >= 0xd800 && point < 0xe000) ? '\ufffd' : String.fromCodePoint(point);
     });
+  // A document that asks for no role doesn't pay for them.
+  let known = null;
+  const roles = () => (known ??= readRoles());
 
-  // --- States that roles have ---------------------------------------------------------------------
-  const isTrue = (value) => value?.toLowerCase() === 'true';
-  const isDisabled = (element) => {
-    if (isDisabledNatively(element)) return true;
-    if (!TAKES.disabled.has(roleOf(element))) return false;
-    for (let around = element; around; around = outOf(around)) {
-      const written = around.getAttribute('aria-disabled')?.toLowerCase();
-      if (written === 'true' || written === 'false') return written === 'true';
-    }
-    return false;
-  };
-  // Null when it is nothing that can be checked.
-  const checkedState = (element, mixed) => {
-    const isInput = tagOf(element) === 'INPUT';
-    if (mixed && isInput && element.indeterminate) return 'mixed';
-    if (isInput && ['checkbox', 'radio'].includes(element.type)) return element.checked;
-    if (!TAKES.checked.has(roleOf(element))) return null;
-    const written = element.getAttribute('aria-checked')?.toLowerCase();
-    return mixed && written === 'mixed' ? 'mixed' : written === 'true';
-  };
-  // Null when it is nothing that can be written to.
-  const isReadonly = (element) => {
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tagOf(element))) return element.hasAttribute('readonly');
-    if (TAKES.readonly.has(roleOf(element))) return isTrue(element.getAttribute('aria-readonly'));
-    return element.isContentEditable ? false : null;
-  };
-  const stateOf = {
-    checked: (element) => checkedState(element, true) ?? false,
-    pressed: (element) => {
-      const written = roleOf(element) === 'button' ? element.getAttribute('aria-pressed')?.toLowerCase() : null;
-      return written === 'mixed' ? written : written === 'true';
-    },
-    selected: (element) => (tagOf(element) === 'OPTION' ? element.selected : TAKES.selected.has(roleOf(element)) && isTrue(element.getAttribute('aria-selected'))),
-    // Undefined when nothing says it.
-    expanded: (element) => {
-      if (tagOf(element) === 'DETAILS') return element.open;
-      const written = TAKES.expanded.has(roleOf(element)) ? element.getAttribute('aria-expanded') : null;
-      return written === null ? undefined : isTrue(written);
-    },
-    level: (element) => {
-      const native = /^H([1-6])$/.exec(tagOf(element));
-      if (native) return Number(native[1]);
-      const written = TAKES.level.has(roleOf(element)) ? Number(element.getAttribute('aria-level') ?? NaN) : 0;
-      return Number.isInteger(written) && written >= 1 ? written : 0;
-    },
-    disabled: isDisabled,
-  };
-
-  // --- What assistive technology is told ----------------------------------------------------------
-  const isIgnored = (element) => ['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE'].includes(tagOf(element));
-  const isInHidden = (element) =>
-    remember('hidden', element, () => {
-      if (element.parentElement?.shadowRoot && !element.assignedSlot) return true;
-      if (styleOf(element).display === 'none' || isTrue(element.getAttribute('aria-hidden'))) return true;
-      const around = outOf(element);
-      return !!around && isInHidden(around);
-    });
-  const isHidden = (element) => {
-    if (isIgnored(element)) return true;
-    const isSlot = element.nodeName === 'SLOT';
-    if (styleOf(element).display === 'contents' && !isSlot) {
-      return ![...element.childNodes].some((child) => (isElement(child) ? !isHidden(child) : isText(child) && isTextShown(child)));
-    }
-    const isListed = element.nodeName === 'OPTION' && element.closest('select');
-    return (!isListed && !isSlot && !isStyledVisible(element)) || isInHidden(element);
-  };
-
-  // What isn't drawn, such as what is written inside a `<meter>`, has no style at all.
-  const isApart = ({ display }) => (display || 'inline') !== 'inline';
-
-  // The text that a style sheet adds. Undefined when there is none, or it isn't all text.
-  const generated = (element, pseudo) => {
-    const style = styleOf(element, pseudo);
-    if (!style.content || ['none', 'normal'].includes(style.content) || style.display === 'none' || style.visibility === 'hidden') return undefined;
-    let pieces = style.content.match(/"(?:[^"\\]|\\[\s\S])*"|attr\(\s*[\w-]+\s*\)|\S/g) ?? [];
-    // After a slash comes what to say instead. Without one an element's own content is a picture.
-    const slash = pieces.indexOf('/');
-    if (slash < 0 && !pseudo) return undefined;
-    pieces = pieces.slice(slash + 1);
-    let text = '';
-    for (const piece of pieces) {
-      const [, attribute] = /^attr\(\s*([\w-]+)/.exec(piece) ?? [];
-      if (attribute) text += element.getAttribute(attribute) ?? '';
-      else if (piece.length > 1) text += unescaped(piece.slice(1, -1));
-      else return undefined;
-    }
-    return pseudo && isApart(style) ? ` ${text} ` : text;
-  };
-
-  // The text that stands for an element in a name. `as` says what asked for it: the element's own name
-  // (`self`), that of something the element is in (`part`, or `caption-part` for its caption or legend), a
-  // `reference`, a `label` or a `description`. A hidden element that one of these names is read, with
-  // what is hidden in it: `open`.
-  const alternative = (element, how) => {
-    const { as, open, seen, all } = how;
-    if (seen.has(element)) return '';
-    if (!all && (isIgnored(element) || (!open && isHidden(element)))) {
-      seen.add(element);
-      return '';
-    }
-    const inside = as === 'self' ? { ...how, as: 'part' } : how;
-    const references = element.ariaLabelledByElements ?? refsOf(element, 'aria-labelledby');
-    const isReferred = references.length > 0;
-    if (as !== 'reference') {
-      const name = references.map((other) => alternative(other, { all, seen, as: 'reference', open: isHidden(other) })).join(' ');
-      if (name) return name;
-    }
-    const role = roleOf(element) ?? '';
-    const tag = tagOf(element);
-    const attribute = (name) => element.getAttribute(name) ?? '';
-    const given = (text) => {
-      seen.add(element);
-      return text ?? '';
-    };
-
-    // A control inside a name tells its value.
-    if (['reference', 'label', 'part', 'caption-part'].includes(as) && !(element.labels && [...element.labels].includes(element)) && !references.includes(element)) {
-      if (role === 'textbox' || role === 'searchbox') return given(['INPUT', 'TEXTAREA'].includes(tag) ? element.value : element.textContent);
-      if (role === 'combobox' || role === 'listbox') {
-        seen.add(element);
-        const owned = (around, css) => [
-          ...around.querySelectorAll(css),
-          ...refsOf(around, 'aria-owns').flatMap((other) => [...(other.matches(css) ? [other] : []), ...other.querySelectorAll(css)]),
-        ];
-        let chosen = [];
-        if (tag === 'SELECT') {
-          chosen = [...element.selectedOptions];
-          if (chosen.length === 0 && element.options.length > 0) chosen = [element.options[0]];
-        } else {
-          const list = role === 'listbox' ? element : owned(element, '*').find((part) => roleOf(part) === 'listbox');
-          if (list) chosen = owned(list, '[aria-selected="true" i]').filter((part) => roleOf(part) === 'option');
-        }
-        if (chosen.length === 0 && tag === 'INPUT') return element.value;
-        return chosen.map((option) => alternative(option, inside)).join(' ');
-      }
-      if (['progressbar', 'scrollbar', 'slider', 'spinbutton', 'meter'].includes(role)) {
-        return given(element.getAttribute('aria-valuetext') ?? element.getAttribute('aria-valuenow') ?? element.getAttribute('value'));
-      }
-      if (role === 'menu') return given('');
-    }
-    if (attribute('aria-label').trim()) return given(attribute('aria-label'));
-
-    if (!isForShow(role)) {
-      const labels = () =>
-        [...(element.labels ?? [])]
-          .map((label) => alternative(label, { all, seen, as: 'label', open: isHidden(label) }))
-          .filter(Boolean)
-          .join(' ');
-      const isLabelled = element.labels?.length > 0;
-      const firstText = (...names) => names.map(attribute).find((text) => text.trim());
-      const captionOr = (caption, other) => {
-        seen.add(element);
-        const child = [...element.children].find((part) => tagOf(part) === caption);
-        // What asked for this element still asks for its caption.
-        return child ? alternative(child, { ...inside, open: open || isHidden(child), as: inside.as === 'part' ? 'caption-part' : inside.as }) : other;
-      };
-      if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(element.type)) {
-        if (element.value.trim()) return given(element.value);
-        return given({ submit: 'Submit', reset: 'Reset' }[element.type] ?? attribute('title'));
-      }
-      if (tag === 'INPUT' && ['file', 'image'].includes(element.type)) {
-        seen.add(element);
-        if (isLabelled && as !== 'reference') return labels();
-        return element.type === 'file' ? 'Choose File' : (firstText('alt', 'title') ?? 'Submit');
-      }
-      if (!isReferred && ['BUTTON', 'OUTPUT', 'TEXTAREA', 'SELECT', 'INPUT', 'METER', 'PROGRESS'].includes(tag)) {
-        seen.add(element);
-        if (isLabelled) return labels();
-        const hasPlaceholder = tag === 'TEXTAREA' || (tag === 'INPUT' && ['text', 'password', 'number', 'search', 'tel', 'email', 'url'].includes(element.type));
-        if (tag !== 'BUTTON') return attribute('title') || (hasPlaceholder ? attribute('placeholder') : '');
-      }
-      if (!isReferred && tag === 'FIELDSET') return captionOr('LEGEND', attribute('title'));
-      if (!isReferred && tag === 'FIGURE') return captionOr('FIGCAPTION', attribute('title'));
-      if (tag === 'IMG' || tag === 'AREA') return given(attribute('alt').trim() ? attribute('alt') : attribute('title'));
-      if (tag === 'TABLE') {
-        const caption = captionOr('CAPTION', null);
-        if (caption !== null) return caption;
-        if (attribute('summary')) return attribute('summary');
-      }
-      if (tag === 'SVG' || element.ownerSVGElement) {
-        seen.add(element);
-        const title = [...element.children].find((child) => tagOf(child) === 'TITLE' && child.ownerSVGElement);
-        if (title) return alternative(title, { ...inside, as: 'reference', open: open || isHidden(title) });
-        if (element.ownerSVGElement && tag === 'A' && attribute('xlink:title').trim()) return attribute('xlink:title');
-      }
-    }
-
-    const isNamedByContent =
-      NAMED_BY_CONTENT.has(role) || (as.endsWith('part') && CONTENT_INSIDE.has(role)) || (tag === 'SUMMARY' && !isForShow(role)) || !['self', 'part'].includes(as);
-    if (isNamedByContent) {
-      seen.add(element);
-      const text = contentOf(element, inside);
-      if (as === 'self' ? text.trim() : text) return text;
-    }
-    seen.add(element);
-    return (!isForShow(role) || ['IFRAME', 'FRAME'].includes(tag)) && attribute('title').trim() ? attribute('title') : '';
-  };
-  const contentOf = (element, how) => {
-    let text = generated(element, '::before') ?? '';
-    const own = generated(element);
-    const read = (node, isSlotted) => {
-      if (node.assignedSlot && !isSlotted) return;
-      if (isElement(node)) {
-        const part = alternative(node, how);
-        text += isApart(styleOf(node)) || node.nodeName === 'BR' ? ` ${part} ` : part;
-      } else if (isText(node)) {
-        const around = node.parentElement;
-        const isShut = around && ((around.shadowRoot && !node.assignedSlot) || (tagOf(around) === 'DETAILS' && !around.open));
-        if (how.all || how.open || !isShut) text += node.nodeValue;
-      }
-    };
-    const slotted = element.nodeName === 'SLOT' ? element.assignedNodes() : [];
-    if (own !== undefined) text += own;
-    else if (slotted.length > 0) for (const node of slotted) read(node, true);
-    else for (const node of [...element.childNodes, ...(element.shadowRoot?.childNodes ?? []), ...refsOf(element, 'aria-owns')]) read(node, false);
-    return text + (generated(element, '::after') ?? '');
-  };
-  const nameOf = (element, all = false) =>
-    remember(all ? 'fullname' : 'name', element, () =>
-      NAMELESS.has(roleOf(element)) ? '' : normalize(alternative(element, { as: 'self', open: false, seen: new Set(), all })),
+  // --- Roles, their states and names --------------------------------------------------------------
+  function readRoles() {
+    const ROLES = words(
+      'alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox complementary ' +
+        'contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading img ' +
+        'insertion link list listbox listitem log main mark marquee math meter menu menubar menuitem menuitemcheckbox menuitemradio ' +
+        'navigation none note option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search ' +
+        'searchbox separator slider spinbutton status strong subscript superscript switch tab table tablist tabpanel term textbox time ' +
+        'timer toolbar tooltip tree treegrid treeitem',
     );
-  const descriptionOf = (element, all) => {
-    if (!element.hasAttribute('aria-describedby')) return normalize(element.getAttribute('aria-description') ?? element.getAttribute('title'));
-    const parts = refsOf(element, 'aria-describedby');
-    return normalize(parts.map((part) => alternative(part, { as: 'description', open: isHidden(part), seen: new Set(), all })).join(' '));
-  };
+    // Global attributes give an element back the role that `presentation` took. Two don't count on these.
+    const GLOBAL = 'atomic busy controls current describedby details dropeffect flowto grabbed hidden keyshortcuts live owns relevant'.split(' ');
+    const UNLABELLED = words('caption code deletion emphasis generic insertion paragraph presentation strong subscript superscript');
+    const NAMELESS = words('caption code definition deletion emphasis generic insertion mark paragraph presentation strong subscript suggestion superscript term time');
+    const NAMED_BY_CONTENT = words('button cell checkbox columnheader gridcell heading link menuitem menuitemcheckbox menuitemradio option radio row rowheader switch tab tooltip treeitem');
+    // These give their content to the name of what they are in.
+    const CONTENT_INSIDE = new Set([
+      '',
+      ...words('caption code contentinfo definition deletion emphasis insertion list listitem mark none paragraph presentation region row rowgroup section strong subscript superscript table term time'),
+    ]);
+    const TAKES = {
+      checked: words('checkbox menuitemcheckbox option radio switch menuitemradio treeitem'),
+      pressed: words('button'),
+      selected: words('gridcell option row tab rowheader columnheader treeitem'),
+      expanded: words('application button checkbox combobox gridcell link listbox menuitem row rowheader tab treeitem columnheader menuitemcheckbox menuitemradio switch'),
+      level: words('heading listitem row treeitem'),
+      disabled: words(
+        'application button composite gridcell group input link menuitem scrollbar separator tab checkbox columnheader combobox grid listbox menu ' +
+          'menubar menuitemcheckbox menuitemradio option radio radiogroup row rowheader searchbox select slider spinbutton switch tablist textbox ' +
+          'toolbar tree treegrid treeitem',
+      ),
+      readonly: words('checkbox combobox grid gridcell listbox radiogroup slider spinbutton textbox columnheader rowheader searchbox switch treegrid'),
+    };
+
+    const isLabelledExplicitly = (element) => element.hasAttribute('aria-label') || element.hasAttribute('aria-labelledby');
+    const hasTabIndex = (element) => element.hasAttribute('tabindex') && !Number.isNaN(Number(element.getAttribute('tabindex')));
+    const hasGlobal = (element, role) =>
+      GLOBAL.some((name) => element.hasAttribute(`aria-${name}`)) ||
+      (!UNLABELLED.has(role) && isLabelledExplicitly(element)) ||
+      (role !== 'generic' && element.hasAttribute('aria-roledescription'));
+    const isFocusable = (element) => {
+      if (isDisabledNatively(element)) return false;
+      const tag = tagOf(element);
+      if (['BUTTON', 'DETAILS', 'SELECT', 'TEXTAREA'].includes(tag) || hasTabIndex(element)) return true;
+      return ['A', 'AREA'].includes(tag) ? element.hasAttribute('href') : tag === 'INPUT' && !element.hidden;
+    };
+
+    const SECTIONING =
+      'article:not([role]), aside:not([role]), main:not([role]), nav:not([role]), section:not([role]), [role=article], [role=complementary], [role=main], [role=navigation], [role=region]';
+    const landmark = (role) => (element) => (closest(element, SECTIONING) ? null : role);
+    const linked = (element) => (element.hasAttribute('href') ? 'link' : null);
+    const NATIVE = {
+      A: linked,
+      AREA: linked,
+      FOOTER: landmark('contentinfo'),
+      HEADER: landmark('banner'),
+      FORM: (element) => (isLabelledExplicitly(element) ? 'form' : null),
+      SECTION: (element) => (isLabelledExplicitly(element) ? 'region' : null),
+      IMG: (element) =>
+        element.getAttribute('alt') === '' && !element.getAttribute('title') && !hasGlobal(element) && !hasTabIndex(element) ? 'presentation' : 'img',
+      INPUT: (element) => {
+        const type = element.type.toLowerCase();
+        if (['email', 'search', 'tel', 'text', 'url', ''].includes(type)) {
+          const [list] = refsOf(element, 'list');
+          if (list && tagOf(list) === 'DATALIST') return 'combobox';
+          return type === 'search' ? 'searchbox' : 'textbox';
+        }
+        const roles = { hidden: null, number: 'spinbutton', range: 'slider', checkbox: 'checkbox', radio: 'radio' };
+        if (type in roles) return roles[type];
+        return ['file', 'button', 'image', 'reset', 'submit'].includes(type) ? 'button' : 'textbox';
+      },
+      SELECT: (element) => (element.multiple || element.size > 1 ? 'listbox' : 'combobox'),
+      TD: (element) => {
+        const table = closest(element, 'table');
+        return table && ['grid', 'treegrid'].includes(writtenRole(table)) ? 'gridcell' : 'cell';
+      },
+      TH: (element) => {
+        const scope = element.getAttribute('scope');
+        if (['col', 'colgroup'].includes(scope)) return 'columnheader';
+        if (['row', 'rowgroup'].includes(scope)) return 'rowheader';
+        const beside = [element.previousElementSibling, element.nextElementSibling];
+        const row = element.parentElement;
+        if (!beside[0] && !beside[1]) {
+          const table = row && tagOf(row) === 'TR' && closest(row, 'table');
+          return table && table.rows.length <= 1 ? null : 'columnheader';
+        }
+        if (beside.every((cell) => cell && tagOf(cell) === 'TH')) return 'columnheader';
+        const hasData = (cell) => cell && tagOf(cell) === 'TD' && (cell.textContent.trim() || cell.children.length > 0);
+        return beside.some(hasData) ? 'rowheader' : 'columnheader';
+      },
+    };
+    const FIXED = {
+      article: 'ARTICLE', complementary: 'ASIDE', blockquote: 'BLOCKQUOTE', button: 'BUTTON', caption: 'CAPTION', code: 'CODE', listbox: 'DATALIST',
+      definition: 'DD', deletion: 'DEL', group: 'DETAILS FIELDSET OPTGROUP', term: 'DFN DT', dialog: 'DIALOG', emphasis: 'EM', figure: 'FIGURE',
+      heading: 'H1 H2 H3 H4 H5 H6', separator: 'HR', document: 'HTML', insertion: 'INS', listitem: 'LI', main: 'MAIN', mark: 'MARK', math: 'MATH',
+      list: 'MENU OL UL', meter: 'METER', navigation: 'NAV', option: 'OPTION', status: 'OUTPUT', paragraph: 'P', progressbar: 'PROGRESS',
+      search: 'SEARCH', strong: 'STRONG', subscript: 'SUB', superscript: 'SUP', img: 'SVG', table: 'TABLE', rowgroup: 'TBODY TFOOT THEAD',
+      textbox: 'TEXTAREA', time: 'TIME', row: 'TR',
+    };
+    for (const [role, tags] of Object.entries(FIXED)) for (const tag of tags.split(' ')) NATIVE[tag] = () => role;
+    // A list or table that is only for show takes the roles of its parts with it.
+    const PARTS = {
+      DD: 'DL DIV', DIV: 'DL', DT: 'DL DIV', LI: 'OL UL', TBODY: 'TABLE', TD: 'TR', TFOOT: 'TABLE', TH: 'TR', THEAD: 'TABLE', TR: 'THEAD TBODY TFOOT TABLE',
+    };
+    const isForShow = (role) => role === 'none' || role === 'presentation';
+    const writtenRole = (element) => (element.getAttribute('role') ?? '').toLowerCase().split(' ').map((role) => role.trim()).find((role) => ROLES.has(role)) ?? null;
+    const keepsRole = (element, role) => hasGlobal(element, role) || isFocusable(element);
+    const nativeRole = (element) => {
+      const tag = tagOf(element);
+      const role = Object.hasOwn(NATIVE, tag) ? NATIVE[tag](element) : null;
+      if (!role) return null;
+      for (let part = element, whole = outOf(part); whole && PARTS[tagOf(part)]?.split(' ').includes(tagOf(whole)); part = whole, whole = outOf(part)) {
+        const written = writtenRole(whole);
+        if (isForShow(written) && !keepsRole(whole, written)) return written;
+      }
+      return role;
+    };
+    const roleOf = (element) =>
+      remember('role', element, () => {
+        const written = writtenRole(element);
+        if (!written) return nativeRole(element);
+        if (!isForShow(written)) return written;
+        const native = nativeRole(element);
+        return keepsRole(element, native) ? native : written;
+      });
+
+    // States that roles have.
+    const isTrue = (value) => value?.toLowerCase() === 'true';
+    const isDisabled = (element) => {
+      if (isDisabledNatively(element)) return true;
+      if (!TAKES.disabled.has(roleOf(element))) return false;
+      for (let around = element; around; around = outOf(around)) {
+        const written = around.getAttribute('aria-disabled')?.toLowerCase();
+        if (written === 'true' || written === 'false') return written === 'true';
+      }
+      return false;
+    };
+    // Null when it is nothing that can be checked.
+    const checkedState = (element, mixed) => {
+      const isInput = tagOf(element) === 'INPUT';
+      if (mixed && isInput && element.indeterminate) return 'mixed';
+      if (isInput && ['checkbox', 'radio'].includes(element.type)) return element.checked;
+      if (!TAKES.checked.has(roleOf(element))) return null;
+      const written = element.getAttribute('aria-checked')?.toLowerCase();
+      return mixed && written === 'mixed' ? 'mixed' : written === 'true';
+    };
+    // Null when it is nothing that can be written to.
+    const isReadonly = (element) => {
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tagOf(element))) return element.hasAttribute('readonly');
+      if (TAKES.readonly.has(roleOf(element))) return isTrue(element.getAttribute('aria-readonly'));
+      return element.isContentEditable ? false : null;
+    };
+    const stateOf = {
+      checked: (element) => checkedState(element, true) ?? false,
+      pressed: (element) => {
+        const written = roleOf(element) === 'button' ? element.getAttribute('aria-pressed')?.toLowerCase() : null;
+        return written === 'mixed' ? written : written === 'true';
+      },
+      selected: (element) => (tagOf(element) === 'OPTION' ? element.selected : TAKES.selected.has(roleOf(element)) && isTrue(element.getAttribute('aria-selected'))),
+      // Undefined when nothing says it.
+      expanded: (element) => {
+        if (tagOf(element) === 'DETAILS') return element.open;
+        const written = TAKES.expanded.has(roleOf(element)) ? element.getAttribute('aria-expanded') : null;
+        return written === null ? undefined : isTrue(written);
+      },
+      level: (element) => {
+        const native = /^H([1-6])$/.exec(tagOf(element));
+        if (native) return Number(native[1]);
+        const written = TAKES.level.has(roleOf(element)) ? Number(element.getAttribute('aria-level') ?? NaN) : 0;
+        return Number.isInteger(written) && written >= 1 ? written : 0;
+      },
+      disabled: isDisabled,
+    };
+
+    // What assistive technology is told.
+    const isIgnored = (element) => ['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE'].includes(tagOf(element));
+    const isInHidden = (element) =>
+      remember('hidden', element, () => {
+        if (element.parentElement?.shadowRoot && !element.assignedSlot) return true;
+        if (styleOf(element).display === 'none' || isTrue(element.getAttribute('aria-hidden'))) return true;
+        const around = outOf(element);
+        return !!around && isInHidden(around);
+      });
+    const isHidden = (element) => {
+      if (isIgnored(element)) return true;
+      const isSlot = element.nodeName === 'SLOT';
+      if (styleOf(element).display === 'contents' && !isSlot) {
+        return ![...element.childNodes].some((child) => (isElement(child) ? !isHidden(child) : isText(child) && isTextShown(child)));
+      }
+      const isListed = element.nodeName === 'OPTION' && element.closest('select');
+      return (!isListed && !isSlot && !isStyledVisible(element)) || isInHidden(element);
+    };
+
+    // What isn't drawn, such as what is written inside a `<meter>`, has no style at all.
+    const isApart = ({ display }) => (display || 'inline') !== 'inline';
+
+    // The text that a style sheet adds. Undefined when there is none, or it isn't all text.
+    const generated = (element, pseudo) => {
+      const style = styleOf(element, pseudo);
+      if (!style.content || ['none', 'normal'].includes(style.content) || style.display === 'none' || style.visibility === 'hidden') return undefined;
+      let pieces = style.content.match(/"(?:[^"\\]|\\[\s\S])*"|attr\(\s*[\w-]+\s*\)|\S/g) ?? [];
+      // After a slash comes what to say instead. Without one an element's own content is a picture.
+      const slash = pieces.indexOf('/');
+      if (slash < 0 && !pseudo) return undefined;
+      pieces = pieces.slice(slash + 1);
+      let text = '';
+      for (const piece of pieces) {
+        const [, attribute] = /^attr\(\s*([\w-]+)/.exec(piece) ?? [];
+        if (attribute) text += element.getAttribute(attribute) ?? '';
+        else if (piece.length > 1) text += unescaped(piece.slice(1, -1));
+        else return undefined;
+      }
+      return pseudo && isApart(style) ? ` ${text} ` : text;
+    };
+
+    // The text that stands for an element in a name. `as` says what asked for it: the element's own name
+    // (`self`), that of something the element is in (`part`, or `caption-part` for its caption or legend), a
+    // `reference`, a `label` or a `description`. A hidden element that one of these names is read, with
+    // what is hidden in it: `open`.
+    const alternative = (element, how) => {
+      const { as, open, seen, all } = how;
+      if (seen.has(element)) return '';
+      if (!all && (isIgnored(element) || (!open && isHidden(element)))) {
+        seen.add(element);
+        return '';
+      }
+      const inside = as === 'self' ? { ...how, as: 'part' } : how;
+      const references = element.ariaLabelledByElements ?? refsOf(element, 'aria-labelledby');
+      const isReferred = references.length > 0;
+      if (as !== 'reference') {
+        const name = references.map((other) => alternative(other, { all, seen, as: 'reference', open: isHidden(other) })).join(' ');
+        if (name) return name;
+      }
+      const role = roleOf(element) ?? '';
+      const tag = tagOf(element);
+      const attribute = (name) => element.getAttribute(name) ?? '';
+      const given = (text) => {
+        seen.add(element);
+        return text ?? '';
+      };
+
+      // A control inside a name tells its value.
+      if (['reference', 'label', 'part', 'caption-part'].includes(as) && !(element.labels && [...element.labels].includes(element)) && !references.includes(element)) {
+        if (role === 'textbox' || role === 'searchbox') return given(['INPUT', 'TEXTAREA'].includes(tag) ? element.value : element.textContent);
+        if (role === 'combobox' || role === 'listbox') {
+          seen.add(element);
+          const owned = (around, css) => [
+            ...around.querySelectorAll(css),
+            ...refsOf(around, 'aria-owns').flatMap((other) => [...(other.matches(css) ? [other] : []), ...other.querySelectorAll(css)]),
+          ];
+          let chosen = [];
+          if (tag === 'SELECT') {
+            chosen = [...element.selectedOptions];
+            if (chosen.length === 0 && element.options.length > 0) chosen = [element.options[0]];
+          } else {
+            const list = role === 'listbox' ? element : owned(element, '*').find((part) => roleOf(part) === 'listbox');
+            if (list) chosen = owned(list, '[aria-selected="true" i]').filter((part) => roleOf(part) === 'option');
+          }
+          if (chosen.length === 0 && tag === 'INPUT') return element.value;
+          return chosen.map((option) => alternative(option, inside)).join(' ');
+        }
+        if (['progressbar', 'scrollbar', 'slider', 'spinbutton', 'meter'].includes(role)) {
+          return given(element.getAttribute('aria-valuetext') ?? element.getAttribute('aria-valuenow') ?? element.getAttribute('value'));
+        }
+        if (role === 'menu') return given('');
+      }
+      if (attribute('aria-label').trim()) return given(attribute('aria-label'));
+
+      if (!isForShow(role)) {
+        const labels = () =>
+          [...(element.labels ?? [])]
+            .map((label) => alternative(label, { all, seen, as: 'label', open: isHidden(label) }))
+            .filter(Boolean)
+            .join(' ');
+        const isLabelled = element.labels?.length > 0;
+        const firstText = (...names) => names.map(attribute).find((text) => text.trim());
+        const captionOr = (caption, other) => {
+          seen.add(element);
+          const child = [...element.children].find((part) => tagOf(part) === caption);
+          // What asked for this element still asks for its caption.
+          return child ? alternative(child, { ...inside, open: open || isHidden(child), as: inside.as === 'part' ? 'caption-part' : inside.as }) : other;
+        };
+        if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(element.type)) {
+          if (element.value.trim()) return given(element.value);
+          return given({ submit: 'Submit', reset: 'Reset' }[element.type] ?? attribute('title'));
+        }
+        if (tag === 'INPUT' && ['file', 'image'].includes(element.type)) {
+          seen.add(element);
+          if (isLabelled && as !== 'reference') return labels();
+          return element.type === 'file' ? 'Choose File' : (firstText('alt', 'title') ?? 'Submit');
+        }
+        if (!isReferred && ['BUTTON', 'OUTPUT', 'TEXTAREA', 'SELECT', 'INPUT', 'METER', 'PROGRESS'].includes(tag)) {
+          seen.add(element);
+          if (isLabelled) return labels();
+          const hasPlaceholder = tag === 'TEXTAREA' || (tag === 'INPUT' && ['text', 'password', 'number', 'search', 'tel', 'email', 'url'].includes(element.type));
+          if (tag !== 'BUTTON') return attribute('title') || (hasPlaceholder ? attribute('placeholder') : '');
+        }
+        if (!isReferred && tag === 'FIELDSET') return captionOr('LEGEND', attribute('title'));
+        if (!isReferred && tag === 'FIGURE') return captionOr('FIGCAPTION', attribute('title'));
+        if (tag === 'IMG' || tag === 'AREA') return given(attribute('alt').trim() ? attribute('alt') : attribute('title'));
+        if (tag === 'TABLE') {
+          const caption = captionOr('CAPTION', null);
+          if (caption !== null) return caption;
+          if (attribute('summary')) return attribute('summary');
+        }
+        if (tag === 'SVG' || element.ownerSVGElement) {
+          seen.add(element);
+          const title = [...element.children].find((child) => tagOf(child) === 'TITLE' && child.ownerSVGElement);
+          if (title) return alternative(title, { ...inside, as: 'reference', open: open || isHidden(title) });
+          if (element.ownerSVGElement && tag === 'A' && attribute('xlink:title').trim()) return attribute('xlink:title');
+        }
+      }
+
+      const isNamedByContent =
+        NAMED_BY_CONTENT.has(role) || (as.endsWith('part') && CONTENT_INSIDE.has(role)) || (tag === 'SUMMARY' && !isForShow(role)) || !['self', 'part'].includes(as);
+      if (isNamedByContent) {
+        seen.add(element);
+        const text = contentOf(element, inside);
+        if (as === 'self' ? text.trim() : text) return text;
+      }
+      seen.add(element);
+      return (!isForShow(role) || ['IFRAME', 'FRAME'].includes(tag)) && attribute('title').trim() ? attribute('title') : '';
+    };
+    const contentOf = (element, how) => {
+      let text = generated(element, '::before') ?? '';
+      const own = generated(element);
+      const read = (node, isSlotted) => {
+        if (node.assignedSlot && !isSlotted) return;
+        if (isElement(node)) {
+          const part = alternative(node, how);
+          text += isApart(styleOf(node)) || node.nodeName === 'BR' ? ` ${part} ` : part;
+        } else if (isText(node)) {
+          const around = node.parentElement;
+          const isShut = around && ((around.shadowRoot && !node.assignedSlot) || (tagOf(around) === 'DETAILS' && !around.open));
+          if (how.all || how.open || !isShut) text += node.nodeValue;
+        }
+      };
+      const slotted = element.nodeName === 'SLOT' ? element.assignedNodes() : [];
+      if (own !== undefined) text += own;
+      else if (slotted.length > 0) for (const node of slotted) read(node, true);
+      else for (const node of [...element.childNodes, ...(element.shadowRoot?.childNodes ?? []), ...refsOf(element, 'aria-owns')]) read(node, false);
+      return text + (generated(element, '::after') ?? '');
+    };
+    const nameOf = (element, all = false) =>
+      remember(all ? 'fullname' : 'name', element, () =>
+        NAMELESS.has(roleOf(element)) ? '' : normalize(alternative(element, { as: 'self', open: false, seen: new Set(), all })),
+      );
+    const descriptionOf = (element, all) => {
+      if (!element.hasAttribute('aria-describedby')) return normalize(element.getAttribute('aria-description') ?? element.getAttribute('title'));
+      const parts = refsOf(element, 'aria-describedby');
+      return normalize(parts.map((part) => alternative(part, { as: 'description', open: isHidden(part), seen: new Set(), all })).join(' '));
+    };
+    return { ROLES, TAKES, roleOf, stateOf, nameOf, descriptionOf, isHidden, isDisabled, checkedState, isReadonly };
+  }
 
   // --- `name[attribute="value"i]` -----------------------------------------------------------------
   const ATTRIBUTE =
@@ -598,6 +510,7 @@ globalThis.__directSelectors ??= (() => {
   };
 
   const roleEngine = (isInternal) => (source) => {
+    const { ROLES, TAKES, roleOf, stateOf, nameOf, descriptionOf, isHidden } = roles();
     const { name, attributes } = attributesOf(source);
     const role = name.toLowerCase();
     if (!ROLES.has(role)) refuse('unknown role', source);
@@ -628,13 +541,6 @@ globalThis.__directSelectors ??= (() => {
   };
 
   // --- CSS, with Playwright's own pseudo-classes and across shadow roots --------------------------
-  const unescaped = (text) =>
-    text.replace(/\\(?:([0-9a-f]{1,6})\s?|(\r\n|[\n\r\f])|([\s\S]))/gi, (_, code, line, letter) => {
-      if (line) return '';
-      if (!code) return letter;
-      const point = parseInt(code, 16);
-      return point === 0 || point > 0x10ffff || (point >= 0xd800 && point < 0xe000) ? '\ufffd' : String.fromCodePoint(point);
-    });
   const NAME = String.raw`(?:[\w\u0080-\uffff-]|\\(?:[0-9a-fA-F]{1,6}\s?|[^\n\r\f0-9a-fA-F]))+`;
   const TOKENS = {
     space: /\s+/y,
@@ -983,19 +889,11 @@ globalThis.__directSelectors ??= (() => {
   };
 
   return {
-    fail,
-    normalize,
+    roles,
     find: (selector) => {
       const steps = parse(selector);
       if (steps[0].each.isFilter) refuse('there is nothing yet for the first part to filter', selector);
       return during(() => run(steps, document));
     },
-    textOf: (element) => textOf(element).full,
-    outOf,
-    closest,
-    isVisible,
-    isDisabled: (element) => during(() => isDisabled(element)),
-    checkedState,
-    isReadonly,
   };
-})();
+})(__direct.base);

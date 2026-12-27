@@ -10,6 +10,10 @@ use super::page::ConsoleMessage;
 /// The world [`page.js`](page.js) runs in.
 pub(super) const WORLD: &str = "laravel-direct";
 
+/// What runs in it, and what a step loads into it when it needs more.
+pub(super) const SCRIPT: &str = include_str!("page.js");
+pub(super) const SELECTORS: &str = include_str!("selectors.js");
+
 /// What the events of a tab said so far. The pipe's thread writes it and the steps wait on it.
 #[derive(Debug)]
 pub(super) struct Tab {

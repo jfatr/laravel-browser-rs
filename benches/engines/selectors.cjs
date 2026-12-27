@@ -1,5 +1,5 @@
 // Reads random selectors on random pages with Playwright's own injected script and with
-// `src/direct/selectors.js`, in one browser, and prints where they differ:
+// ours, `src/direct/selectors.js` and what `page.js` finds by itself, in one browser, and prints where they differ:
 //   node benches/engines/selectors.cjs <folder of playwright-core> [seconds] [seed]
 // Roles, names, states and visibility of every element are compared too. A selector that only the direct
 // engine refuses is counted, not listed: `tests/engines/selectors.rs` holds those.
@@ -20,10 +20,10 @@ const strings = [...bundle.matchAll(/=\s*(['"`])((?:\\[\s\S]|(?!\1)[^\\]){20000,
 });
 const theirs = strings.filter((text) => text.includes('function getAriaRole(')).sort((a, b) => b.length - a.length)[0];
 if (!theirs) throw new Error('no injected script in this playwright-core');
-const ours = fs
-  .readFileSync(path.join(__dirname, '../../src/direct/selectors.js'), 'utf8')
-  .replace('globalThis.__directSelectors ??= ', 'globalThis.ours = ')
-  .replace('    outOf,\n', '    outOf, roleOf, nameOf, descriptionOf, isHidden, stateOf, during,\n');
+const source = (name) => fs.readFileSync(path.join(__dirname, '../../src/direct', name), 'utf8');
+const ours = `${source('page.js').replace('    base: { ', '    base: { find, ')}
+${source('selectors.js')}
+globalThis.ours = { ...__direct.base, ...__direct.selectors.roles(), find: __direct.base.find };`;
 const scripts = `globalThis.theirs = (() => {
   const module = { exports: {} };
   ${theirs}

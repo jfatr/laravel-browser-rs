@@ -64,7 +64,7 @@ what `migration/browser-ops.php` generates.
 | Tabs that the page opens | Hard | The same work as frames of another site, plus which one is the current page |
 | Accessibility (axe) | Easy | `evaluate` runs axe already; it needs `networkIdle` first |
 | `getByRole`, `getByText`, `getByLabel`, `getByTestId`, `getByAltText`, `getByTitle`, `getByPlaceholder`, `filter`, `and`, `or` | Covered | As the selectors that Playwright writes for them, `internal:role=` and the like |
-| CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js` |
+| CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js`, loaded into a document when a step needs it. `page.js` finds `#id`, `.class`, `tag` and `[name="x"]` by itself |
 | `:near()`, `:above()` and the like, `:light()`, `*` to capture a part, `internal:describe=` | Easy | They fail with an error here, never silently |
 | `internal:control=` (frames) | Hard | See frames |
 | Service workers | Hard | They are targets of their own, live across tabs of a context and answer requests before the network does |

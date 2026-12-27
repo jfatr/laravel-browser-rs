@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::chrome::Browser;
 use super::context::ContextOptions;
-use super::tab::{Tab, thrown};
+use super::tab::{SCRIPT, SELECTORS, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
@@ -190,6 +190,24 @@ impl Page {
             .send(Some(&self.session), method, params)
     }
 
+    /// This driver's world in the current document. The empty document that a tab begins with gets one
+    /// when a step asks for it, because most tests go somewhere else first.
+    async fn world(&self) -> Result<String, Error> {
+        let frame = {
+            let state = self.tab.state();
+            let is_first = state.commits == 0 && state.driver_world.is_none();
+            is_first.then(|| state.frame.clone())
+        };
+        if let Some(frame) = frame {
+            let created = json!({ "frameId": frame, "worldName": WORLD });
+            let created = self.send("Page.createIsolatedWorld", created).await?;
+            let script =
+                json!({ "expression": SCRIPT, "contextId": created["executionContextId"] });
+            self.send("Runtime.evaluate", script).await?;
+        }
+        self.tab.wait(|state| state.driver_world.clone()).await
+    }
+
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
     /// No operation acts on the page before it answers, except `fill` and `select`, which would
     /// have acted on a document that's gone.
@@ -202,7 +220,7 @@ impl Page {
         let deadline = Instant::now() + limit;
         let attempt = async {
             loop {
-                let world = self.tab.wait(|state| state.driver_world.clone()).await?;
+                let world = self.world().await?;
                 let left = deadline.saturating_duration_since(Instant::now());
                 argument["timeout"] = json!(left.as_secs_f64() * 1000.0);
                 let reply = self
@@ -219,6 +237,14 @@ impl Page {
                 match reply {
                     Err(error) if is_replaced(&error) => {
                         self.forget(&world);
+                    }
+                    // The step did nothing yet.
+                    Ok(reply) if reply["result"]["value"]["kind"] == "load" => {
+                        let script = json!({ "expression": SELECTORS, "uniqueContextId": world });
+                        match self.send("Runtime.evaluate", script).await {
+                            Err(error) if !is_replaced(&error) => return Err(error),
+                            _ => {}
+                        }
                     }
                     reply => return reply,
                 }
@@ -650,7 +676,7 @@ impl Page {
         if paths.is_empty() {
             return Ok(());
         }
-        let world = self.tab.wait(|state| state.driver_world.clone()).await?;
+        let world = self.world().await?;
         let carrier = self
             .send(
                 "Runtime.evaluate",
