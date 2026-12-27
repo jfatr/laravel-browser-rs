@@ -53,16 +53,20 @@ what `migration/browser-ops.php` generates.
 | Extra headers, HTTP credentials | Easy | `Network.setExtraHTTPHeaders` and `Fetch` |
 | `back`, `forward` | Covered | |
 | Cookies | Covered | |
-| `add_init_script` | Covered | |
+| `add_init_script` of a page and of a context | Covered | `Page::add_init_script`, `Context::add_init_script`. They run in the order they were added, where Playwright runs the context's first |
+| `scroll_into_view_if_needed`, `bounding_box`, `wait_for_element_state` | Covered | `Page::scroll_into_view`, `bounding_box` and `wait_for_state`, on the first element that matches at that moment, as playwright-rs does |
+| Picture of an element | Covered | `Page::screenshot_element`, the same bytes as Playwright's |
 | `add_style_tag`, `set_content` | Easy | |
 | Dialogs | Dismissed as Playwright does; answering them is easy | |
-| Uploads (`attach`, `setInputFiles`) | Easy | `DOM.setFileInputFiles`; the element has to cross from the page to the protocol as a handle, which nothing here does yet |
+| Uploads (`attach`, `setInputFiles`) | Covered | `Page::set_input_files`: one, several or none, to hidden and disabled inputs and by a label. The events and the types of the usual extensions are Playwright's. A text field is an error, where Playwright does nothing and goes on. Folders (`webkitdirectory`) are missing, as in playwright-rs |
 | Downloads | Hard | `Browser.setDownloadBehavior` for each context, following the events by identifier, keeping the file and deleting it: a folder and a lifetime to manage |
 | Frames (`withinFrame`) | Hard | Everything here follows one frame. Each frame needs its own world and lifecycle, points added up through its parents, and a frame of another site is another session (`Target.setAutoAttach`) |
 | Tabs that the page opens | Hard | The same work as frames of another site, plus which one is the current page |
 | Accessibility (axe) | Easy | `evaluate` runs axe already; it needs `networkIdle` first |
-| `getByRole` with every role and the whole name computation | Hard | `press` has the common sources of a name. Playwright's own implementation is thousands of lines and follows the specification |
-| Selectors beyond the list in `src/direct/page.rs` | Hard | `:has()` with Playwright's syntax, `:near()`, `>> internal:...`, regular expressions with every flag, CSS that crosses shadow roots. They fail with an error here, never silently |
+| `getByRole`, `getByText`, `getByLabel`, `getByTestId`, `getByAltText`, `getByTitle`, `getByPlaceholder`, `filter`, `and`, `or` | Covered | As the selectors that Playwright writes for them, `internal:role=` and the like |
+| CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js` |
+| `:near()`, `:above()` and the like, `:light()`, `*` to capture a part, `internal:describe=` | Easy | They fail with an error here, never silently |
+| `internal:control=` (frames) | Hard | See frames |
 | Service workers | Hard | They are targets of their own, live across tabs of a context and answer requests before the network does |
 | Screenshot comparison (`assertScreenshotMatches`) | Easy for the comparison, hard to match existing images | The comparison isn't the driver's. Images taken by Playwright differ in caret, animations and scale until those are the same |
 | JavaScript coverage (`src/coverage.rs`) | Easy | `Profiler` commands over the same session, but it is written against Playwright's types |

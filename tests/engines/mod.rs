@@ -120,6 +120,7 @@ impl From<pw::Error> for Failure {
             "is not a valid XPath",
             "engine expects",
             "Malformed selector",
+            "JSON.parse",
             "Malformed attribute selector",
             "Error while parsing",
             "Unexpected end of selector",

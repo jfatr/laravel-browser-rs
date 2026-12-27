@@ -114,7 +114,7 @@ One build of each, not medians.
 
 ## Behaviour
 
-`tests/engines.rs` runs over 100 pages that make a step wait, miss or fail on both engines. All end the same
+`tests/engines.rs` runs over 250 pages that make a step wait, miss or fail on both engines. All end the same
 but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth knowing:
 
 - Filling a date field with a text that isn't a date fails here. Playwright 1.65 empties the field and passes.
@@ -124,10 +124,15 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
   can see the stray click. When it is replaced all the time, they saw two clicks in 11 of 100 runs, and one here.
 - Frames fail here with an error.
 
+- Selectors: `selectors.cjs` reads random ones on random pages with Playwright's own script and with ours. 642,150
+  selectors, of which 76,965 match something, and the role, name and states of 63,734 elements: no difference. The
+  direct engine refuses some that Playwright takes, such as a role that doesn't exist, which would match nothing.
+
 ## Run it
 
 ```shell
 cargo test --features direct-chrome --test engines
+node benches/engines/selectors.cjs <folder of playwright-core>
 cargo build --release --features direct-chrome --example engine-bench
 python3 benches/engines/measure.py --output figures.json   # Linux, as root for its cgroup
 benches/engines/sizes.sh

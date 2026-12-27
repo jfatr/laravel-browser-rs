@@ -14,7 +14,7 @@ const LOG: &str = "<p id=log></p><script>const log = text => document.getElement
 
 pub type Case = (&'static str, &'static str, &'static str);
 
-/// A name, the page, and the steps: one a line, and the first that fails ends the case.
+/// A name, the page, and the steps: one a line, and the first that fails ends the case. `@NL@` is a line break.
 pub const CASES: &[Case] = &[
     ("missing element", "<p>Nothing</p>", "click #absent"),
     (
@@ -661,7 +661,8 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
     let result: Step = async {
         tab.html(&format!("{LOG}{page}")).await?;
         for line in steps.lines() {
-            let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let line = line.replace("@NL@", "\n");
+            let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
                 "fill" | "type" | "keys" | "select" | "see-in" => rest.split_once('|').unwrap(),
                 _ => (rest, ""),

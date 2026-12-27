@@ -309,6 +309,67 @@ pub const CASES: &[Case] = &[
         "<form id=f><button id=a type=button>Save</button></form><form id=g><button id=b type=button>Save</button></form>",
         "ids #g >> internal:role=button[name=\"Save\"i]\nclick #g >> internal:role=button[name=\"Save\"i]\nclick form >> nth=0 >> internal:role=button[name=\"Save\"i]\nclick internal:role=button[name=\"Save\"i] >> nth=1\nclick form >> internal:role=button[name=\"Save\"i]",
     ),
+    // --- Values that a helper puts between quotes as they come ------------------------------------
+    (
+        "value: with a quote",
+        "<button id=a>Say \"hi\"</button><button id=b>Say</button>",
+        "hidden internal:role=button[name=\"Say \"hi\"\"i]",
+    ),
+    (
+        "value: with a quote, in CSS",
+        "<p id=a>Say \"hi\"</p>",
+        "hidden p:has-text(\"Say \"hi\"\")",
+    ),
+    (
+        "value: with a quote, given",
+        "<p id=a>Say \"hi\"</p>",
+        "hidden internal:text=\"Say \"hi\"\"i",
+    ),
+    (
+        "value: that closes the quotes and adds a part",
+        "<button id=a>x</button><div id=b>y</div>",
+        "ids internal:role=button[name=\"x\"i] >> xpath=..\nids p:has-text(\"x\"), div:has-text(\"y\")\nhidden internal:role=button[name=\"x\"i] >> foo=bar\"i]",
+    ),
+    (
+        "value: with backslashes",
+        "<button id=a>C:\\new</button><button id=b>C:new</button><button id=c>\\</button>",
+        "ids internal:role=button[name=\"C:\\new\"i]\nids internal:role=button[name=\"C:\\\\new\"i]\nids button:has-text(\"C:\\\\new\")\nids button:has-text(\"C:\\new\")\nids text=\"C:\\new\"\nids internal:text=\"C:\\\\new\"s",
+    ),
+    (
+        "value: with a backslash at its end",
+        "<button id=a>x\\</button>",
+        "hidden internal:role=button[name=\"x\\\"i]",
+    ),
+    (
+        "value: with >>",
+        "<button id=a>a >> b</button><button id=b>a</button>",
+        "ids internal:role=button[name=\"a >> b\"i]\nids button:has-text(\"a >> b\")\nids text=\"a >> b\"\nids internal:text=\">>\"i",
+    ),
+    (
+        "value: with an apostrophe and brackets",
+        "<button id=a>it's [1] (2)</button>",
+        "ids internal:role=button[name=\"it's [1] (2)\"i]\nids button:has-text(\"it's [1] (2)\")\nids internal:text=\"it's [1] (2)\"s",
+    ),
+    (
+        "value: empty",
+        "<button id=a>x</button><button id=b></button>",
+        "ids internal:role=button[name=\"\"i]\nids internal:role=button[name=\"\"s]\nids button:has-text(\"\")\nids button:text-is(\"\")\nids button >> internal:has-text=\"\"s",
+    ),
+    (
+        "value: with a line break",
+        "<button id=a>a b</button>",
+        "ids internal:role=button[name=\"a@NL@b\"s]",
+    ),
+    (
+        "value: with a line break, in CSS",
+        "<button id=a>a b</button>",
+        "hidden button:has-text(\"a@NL@b\")",
+    ),
+    (
+        "value: with a line break, given",
+        "<button id=a>a b</button>",
+        "hidden internal:text=\"a@NL@b\"i",
+    ),
     // --- What nobody can read is an error, never nothing ------------------------------------------
     ("unknown: engine", "<p>A</p>", "hidden foo=bar"),
     (
