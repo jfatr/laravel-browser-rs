@@ -25,9 +25,71 @@ pub struct ConsoleMessage {
     pub text: String,
 }
 
+/// A button of the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Button {
+    /// The main one.
+    #[default]
+    Left,
+    /// The one of the context menu.
+    Right,
+    /// The wheel.
+    Middle,
+}
+
+/// How [`Page::click_with`] clicks.
+#[derive(Debug, Clone)]
+pub struct Click {
+    /// The button.
+    pub button: Button,
+    /// How many times, such as 2 for a double click.
+    pub count: u8,
+    /// Keys held meanwhile: `Alt`, `Control`, `Meta` or `Shift`.
+    pub modifiers: Vec<&'static str>,
+    /// Click without waiting until the element can take it.
+    pub force: bool,
+}
+
+impl Default for Click {
+    fn default() -> Self {
+        Self {
+            button: Button::Left,
+            count: 1,
+            modifiers: Vec::new(),
+            force: false,
+        }
+    }
+}
+
+/// How far a document has to be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ready {
+    /// The page shows it.
+    Commit,
+    /// Its `DOMContentLoaded` event.
+    DomContentLoaded,
+    /// Its `load` event.
+    #[default]
+    Load,
+    /// No request for half a second.
+    NetworkIdle,
+}
+
+impl Ready {
+    /// Chrome's name of the event. `commit` can come before the document is shown.
+    fn is_met(self, seen: &std::collections::HashSet<String>) -> bool {
+        match self {
+            Self::Commit => true,
+            Self::DomContentLoaded => seen.contains("DOMContentLoaded"),
+            Self::Load => seen.contains("load"),
+            Self::NetworkIdle => seen.contains("networkIdle"),
+        }
+    }
+}
+
 /// The tab of a [`Context`](super::Context). Selectors are the part of Playwright's syntax that
 /// `page.js` reads: CSS, `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `nth=`, `visible=`,
-/// joined by `>>`, and `:has-text()`, `:text()`, `:text-is()` and `:visible` at the end of CSS.
+/// `by-text=` with `{"text":"Save","exact":false}`, joined by `>>`, and `:has-text()`, `:text()`, `:text-is()` and `:visible` at the end of CSS.
 ///
 /// Every step waits for its element and fails with an [`Error`] when two match.
 #[derive(Debug)]
@@ -203,16 +265,87 @@ impl Page {
 
     /// Load `url` and wait for its `load` event.
     pub async fn goto(&self, url: &str) -> Result<(), Error> {
-        self.load(url, "Page.navigate", json!({ "url": url })).await
+        self.goto_until(url, Ready::Load, self.options.timeout)
+            .await
+    }
+
+    /// Load `url` and wait until it is `ready`, for up to `limit`.
+    pub async fn goto_until(&self, url: &str, ready: Ready, limit: Duration) -> Result<(), Error> {
+        self.load(url, "Page.navigate", json!({ "url": url }), ready, limit)
+            .await
+    }
+
+    /// Wait until the current document is `ready`.
+    pub async fn wait_until(&self, ready: Ready) -> Result<(), Error> {
+        let limit = self.options.timeout;
+        let reached = self
+            .tab
+            .wait(|state| ready.is_met(&state.lifecycle).then_some(()));
+        tokio::time::timeout(limit, reached)
+            .await
+            .map_err(|_| late(&format!("waiting until {ready:?}"), limit))?
+    }
+
+    /// Go back in the tab's history. Does nothing on its first page.
+    pub async fn back(&self) -> Result<(), Error> {
+        self.travel(-1).await
+    }
+
+    /// Go forward in the tab's history. Does nothing on its last page.
+    pub async fn forward(&self) -> Result<(), Error> {
+        self.travel(1).await
+    }
+
+    async fn travel(&self, steps: i64) -> Result<(), Error> {
+        let history = self.send("Page.getNavigationHistory", json!({})).await?;
+        let at = history["currentIndex"].as_i64().unwrap_or_default() + steps;
+        let entry = usize::try_from(at)
+            .ok()
+            .and_then(|at| history["entries"].get(at));
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let (commits, moves) = {
+            let state = self.tab.state();
+            (state.commits, state.moves)
+        };
+        let id = json!({ "entryId": entry["id"] });
+        let arrived = async {
+            self.send("Page.navigateToHistoryEntry", id).await?;
+            self.tab
+                .wait(|state| {
+                    let loaded = state.commits > commits && Ready::Load.is_met(&state.lifecycle);
+                    (loaded || state.moves > moves).then_some(())
+                })
+                .await
+        };
+        let limit = self.options.timeout;
+        tokio::time::timeout(limit, arrived)
+            .await
+            .map_err(|_| late("going through the history", limit))?
     }
 
     /// Load the page again.
     pub async fn reload(&self) -> Result<(), Error> {
         let url = self.url();
-        self.load(&url, "Page.reload", json!({})).await
+        self.load(
+            &url,
+            "Page.reload",
+            json!({}),
+            Ready::Load,
+            self.options.timeout,
+        )
+        .await
     }
 
-    async fn load(&self, url: &str, method: &'static str, params: Value) -> Result<(), Error> {
+    async fn load(
+        &self,
+        url: &str,
+        method: &'static str,
+        params: Value,
+        ready: Ready,
+        limit: Duration,
+    ) -> Result<(), Error> {
         let before = self.tab.state().commits;
         let loaded = async {
             let reply = self.send(method, params).await?;
@@ -225,17 +358,16 @@ impl Page {
             }
             self.tab
                 .wait(|state| {
-                    (state.commits > before && state.lifecycle.contains("load")).then_some(())
+                    (state.commits > before && ready.is_met(&state.lifecycle)).then_some(())
                 })
                 .await
         };
-        let limit = self.options.timeout;
         match tokio::time::timeout(limit, loaded).await {
             Ok(result) => result,
             Err(_) => {
                 drop(self.send("Page.stopLoading", json!({})));
                 Err(late(
-                    &format!("navigating to {url}, waiting until \"load\""),
+                    &format!("navigating to {url}, waiting until {ready:?}"),
                     limit,
                 ))
             }
@@ -264,11 +396,27 @@ impl Page {
 
     /// Click the element `selector` matches, once it is visible, enabled, still and not covered.
     pub async fn click(&self, selector: &str) -> Result<(), Error> {
+        self.click_with(selector, &Click::default()).await
+    }
+
+    /// Click with another button, more than once or with keys held.
+    pub async fn click_with(&self, selector: &str, click: &Click) -> Result<(), Error> {
+        let (down, up) = keyboard::hold(&click.modifiers)?;
+        let held = (click.modifiers.iter()).fold(0, |held, key| held | keyboard::modifier(key));
+        let button = match click.button {
+            Button::Left => "left",
+            Button::Right => "right",
+            Button::Middle => "middle",
+        };
         let deadline = Instant::now() + self.options.timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let aim =
-                json!({ "selector": selector, "steady": self.options.steady, "enabled": true });
+            let aim = json!({
+                "selector": selector,
+                "steady": self.options.steady,
+                "enabled": true,
+                "force": click.force,
+            });
             let aimed = self.run("aim", aim, left).await?;
             let mouse = |kind: &str, button: &str, count: u8| {
                 (
@@ -279,15 +427,18 @@ impl Page {
                         "y": aimed["point"][1],
                         "button": button,
                         "clickCount": count,
+                        "modifiers": held,
                     }),
                 )
             };
-            self.input(vec![
-                mouse("mouseMoved", "none", 0),
-                mouse("mousePressed", "left", 1),
-                mouse("mouseReleased", "left", 1),
-            ])
-            .await?;
+            let mut commands = key_commands(down.clone());
+            commands.push(mouse("mouseMoved", "none", 0));
+            for count in 1..=click.count {
+                commands.push(mouse("mousePressed", button, count));
+                commands.push(mouse("mouseReleased", button, count));
+            }
+            commands.extend(key_commands(up.clone()));
+            self.input(commands).await?;
             let landed = self.act("landed", json!({})).await?;
             self.arrive().await?;
             match landed.as_str() {
@@ -302,6 +453,26 @@ impl Page {
                 _ => return Ok(()),
             }
         }
+    }
+
+    /// Move the pointer over an element.
+    pub async fn hover(&self, selector: &str) -> Result<(), Error> {
+        let aim = json!({ "selector": selector, "steady": self.options.steady, "enabled": false });
+        let aimed = self.act("aim", aim).await?;
+        let point = &aimed["point"];
+        self.input(vec![(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": point[0], "y": point[1], "button": "none" }),
+        )])
+        .await?;
+        self.settle().await
+    }
+
+    /// Give an element the focus.
+    pub async fn focus(&self, selector: &str) -> Result<(), Error> {
+        self.act("focus", json!({ "selector": selector, "keep": true }))
+            .await
+            .map(drop)
     }
 
     /// Click the button or link whose accessible name contains `text`.
@@ -336,6 +507,22 @@ impl Page {
         let events = keyboard::press(keys)?;
         self.act("focus", json!({ "selector": selector })).await?;
         self.input(key_commands(events)).await?;
+        self.settle().await
+    }
+
+    /// Type `text` as [`Page::type_text`] does, with a pause after each letter.
+    pub async fn type_slowly(
+        &self,
+        selector: &str,
+        text: &str,
+        pause: Duration,
+    ) -> Result<(), Error> {
+        self.act("focus", json!({ "selector": selector })).await?;
+        for letter in text.chars() {
+            self.input(keyboard::type_text(letter.encode_utf8(&mut [0; 4])))
+                .await?;
+            tokio::time::sleep(pause).await;
+        }
         self.settle().await
     }
 
@@ -396,6 +583,31 @@ impl Page {
         Ok(string(&self.read(selector, "text", "").await?))
     }
 
+    /// The text of an element and of all it contains, hidden or not.
+    pub async fn text_content(&self, selector: &str) -> Result<String, Error> {
+        Ok(string(&self.read(selector, "content", "").await?))
+    }
+
+    /// The markup inside an element.
+    pub async fn inner_html(&self, selector: &str) -> Result<String, Error> {
+        Ok(string(&self.read(selector, "html", "").await?))
+    }
+
+    /// The selector of the field that `name` names: by its id, else by its name, else by its whole text.
+    pub async fn field(&self, name: &str) -> Result<String, Error> {
+        Ok(string(&self.act("field", json!({ "name": name })).await?))
+    }
+
+    /// Whether one of the elements has the focus.
+    pub async fn is_focused(&self, selector: &str) -> Result<bool, Error> {
+        Ok(self.act("focused", json!({ "selector": selector })).await? == true)
+    }
+
+    /// Whether a checkbox is neither checked nor unchecked.
+    pub async fn is_indeterminate(&self, selector: &str) -> Result<bool, Error> {
+        Ok(self.read(selector, "indeterminate", "").await? == true)
+    }
+
     /// The value of a field.
     pub async fn value(&self, selector: &str) -> Result<String, Error> {
         Ok(string(&self.read(selector, "value", "").await?))
@@ -439,19 +651,15 @@ impl Page {
     }
 
     /// Run a script of the test in the page and await its value: an expression, or a function,
-    /// which is called with `argument`.
+    /// which is called with `argument`. The value is the one playwright-rs gives.
     pub async fn evaluate(&self, script: &str, argument: Option<&Value>) -> Result<Value, Error> {
-        let called = |argument: &Value| format!("({script})({argument})");
-        let source = argument.map_or_else(|| script.to_owned(), called);
-        let result = self.evaluate_source(&source).await?;
-        if result["type"] == "function" {
-            return Ok(self.evaluate_source(&called(&Value::Null)).await?["value"].take());
-        }
-        Ok(result["value"].clone())
-    }
-
-    async fn evaluate_source(&self, source: &str) -> Result<Value, Error> {
         let limit = self.options.timeout;
+        let source = format!(
+            "({})({}, {})",
+            include_str!("evaluate.js"),
+            Value::from(script),
+            argument.unwrap_or(&Value::Null)
+        );
         let evaluated = async {
             let world = self.tab.wait(|state| state.page_world.clone()).await?;
             self.send(
@@ -467,7 +675,7 @@ impl Page {
             .await
         };
         // Never run it again: a script may have acted before its document went away.
-        let mut reply = tokio::time::timeout(limit, evaluated)
+        let reply = tokio::time::timeout(limit, evaluated)
             .await
             .map_err(|_| late("evaluating a script", limit))?
             .map_err(|error| {
@@ -477,17 +685,64 @@ impl Page {
                             .into(),
                     );
                 }
-                match error {
-                    // Such as a value that refers to itself.
-                    Error::Protocol { message, .. } => Error::Script(message),
-                    error => error,
-                }
+                error
             })?;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
-        Ok(reply["result"].take())
+        let written = reply["result"]["value"].as_str().unwrap_or("null");
+        serde_json::from_str(written).map_err(|error| Error::Script(error.to_string()))
     }
+
+    // --- The tab ----------------------------------------------------------------------------------
+
+    /// Run `script` in each later document of the tab, before its own scripts.
+    pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
+        self.send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": script }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The size of the window, and how many pixels of the screen make one of its own.
+    pub async fn resize(&self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
+        self.send(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
+                "screenWidth": width, "screenHeight": height,
+            }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The time zone that scripts see, such as `Europe/Madrid`.
+    pub async fn set_timezone(&self, zone: &str) -> Result<(), Error> {
+        self.send(
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": zone }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Cut the tab off from the network, or connect it again.
+    pub async fn set_offline(&self, offline: bool) -> Result<(), Error> {
+        self.send("Network.enable", json!({})).await?;
+        self.send(
+            "Network.emulateNetworkConditions",
+            json!({
+                "offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
+            }),
+        )
+        .await
+        .map(drop)
+    }
+
+    // --- What the page left -----------------------------------------------------------------------
 
     /// What the page wrote to its console since the context opened.
     pub fn console_messages(&self) -> Vec<ConsoleMessage> {
@@ -506,6 +761,28 @@ impl Page {
         }
         let metrics = self.send("Page.getLayoutMetrics", json!({})).await?;
         self.capture_clip(&metrics["cssContentSize"]).await
+    }
+
+    /// A PNG of the window, or of the whole page, with one pixel for each of CSS, no caret and no
+    /// animation under way. Documents in frames keep theirs.
+    pub async fn still_screenshot(&self, full: bool) -> Result<Vec<u8>, Error> {
+        let still = self.act("still", json!({})).await?;
+        let area = if full {
+            self.send("Page.getLayoutMetrics", json!({})).await?["cssContentSize"].take()
+        } else {
+            still.clone()
+        };
+        let shot = self
+            .capture(json!({
+                "captureBeyondViewport": full,
+                "clip": {
+                    "x": area["x"], "y": area["y"], "width": area["width"], "height": area["height"],
+                    "scale": still["scale"],
+                },
+            }))
+            .await;
+        self.act("moving", json!({})).await?;
+        shot
     }
 
     /// A PNG of one element.

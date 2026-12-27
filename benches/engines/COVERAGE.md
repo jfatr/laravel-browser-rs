@@ -14,13 +14,13 @@ what `migration/browser-ops.php` generates.
 |---|---|---|
 | `browser_value`, `browser_string`, `browser_trim`, `browser_trim_cells`, `browser_split_list`, `browser_digit_count`, `browser_option_label`, `browser_script_subset` | Covered | They only change values and touch no browser |
 | `browser_frontend_path`, `browser_route_segment`, `browser_invalid_frontend_path`, `browser_explicit` | Covered | They only read strings |
-| `browser_script`, `browser_script_until`, `browser_poll_script` | Covered | `Page::evaluate`. A date, a cycle or a DOM node comes back as JSON gives it, not as Playwright does: easy to add |
+| `browser_script`, `browser_script_until`, `browser_poll_script` | Covered | `Page::evaluate` gives the value that playwright-rs gives, dates, nodes and cycles included |
 | `until_held!`, `hold!`, `hold_eq!`, `hold_ne!` | Easy | `until_held!` downcasts Playwright's `Error` and would read `direct::Error` |
 | `browser_check_document` | Covered | Console messages and uncaught errors, in order and complete once a page has loaded |
-| `browser_capture` | Easy | The window, the whole page and one element are covered. Missing: hiding the caret, stopping animations and the CSS scale on a denser screen |
-| `browser_timezone` | Easy | The same `Emulation.setTimezoneOverride` |
+| `browser_capture` | Covered | `Page::still_screenshot`: no caret, animations at their end and one pixel for each of CSS. Documents in frames keep their animations |
+| `browser_timezone` | Covered | `Page::set_timezone` |
 | `browser_select` | Covered | By value or label, one or several, waiting for late options |
-| `browser_fields`, `browser_field`, `browser_click` | Easy | The order id, name, text is one more operation of `page.js` instead of two round trips |
+| `browser_fields`, `browser_field`, `browser_click` | Covered | `Page::field` gives the selector: by id, else by name, else by the whole text |
 | `browser_text_probe`, `browser_wait_text` | Covered | `assert_see` goes on by itself in the next document |
 | `browser_first_number` | Covered | `text` with `nth=0` |
 
@@ -31,27 +31,30 @@ what `migration/browser-ops.php` generates.
 | `assert_visibility` | Covered | Also waits while two elements match |
 | `assert_enabled`, `expect_enabled` | Covered | |
 | `first_visible`, `first_enabled`, `sample_visible`, `sample_enabled`, `sample_count` | Covered | `nth=0`; one answer from one document, so the checks against a navigation in between aren't needed |
-| `poll_visibility`, `wait_until_gone`, `optional_visibility` | Easy | `assert_visibility` waits in the page already, with the time limit of the context: these need one for each call. Their interval would be ignored |
-| `locator_count`, `field_locator`, `locator_visible` | Covered, but for `field_locator` (easy, as `browser_fields`) | |
+| `poll_visibility`, `wait_until_gone`, `optional_visibility` | Covered | laravel-testing-rs repeats `is_visible`, with the limit and the interval of each call |
+| `locator_count`, `field_locator`, `locator_visible` | Covered | |
 | `goto_frontend` | Covered | Waits for `load` |
-| `goto_frontend_with_options` | Easy | `commit` and `DOMContentLoaded` are events the tab already receives; `networkIdle` too, as Chrome counts it |
+| `goto_frontend_with_options` | Covered | `Page::goto_until`, with network idle as Chrome counts it |
 
 ## What the generated tests call beyond that
 
 | Operation | State | Reason |
 |---|---|---|
 | `click`, `press`, `fill`, `type`, `keys`, `check`, `uncheck`, `radio`, `select`, `clear`, `append` | Covered | |
-| `typeSlowly` | Covered without its delay (easy) | |
-| Click with a button, modifiers, position, count or force; `rightClick`, `doubleClick`, `hover`, `focus` | Easy | Fields of the same mouse events |
+| `typeSlowly` | Covered | |
+| Click with a button, modifiers, count or force; `rightClick`, `doubleClick`, `hover`, `focus` | Covered | `Page::click_with`. The position, delay, trial and time limit of a click are easy |
 | `withKeyDown` | Easy | The page would remember the keys that are down |
 | `drag` | Easy for mouse events, hard for HTML drag and drop | Chrome hands a native drag to the browser: `Input.setInterceptDrags` and replaying it |
 | `assertSee`, `assertDontSee`, `assertPathIs`, `assertVisible`, `assertMissing`, `assertCount`, `assertValue`, `assertChecked`, `assertEnabled`, `assertScript` | Covered | |
-| Other URL, attribute, source, title and link assertions | Easy | They read what `text`, `attribute`, `url` and `evaluate` give |
-| `resize`, `offline`, dark mode, locale, user agent, geolocation, touch | Easy | One `Emulation` or `Network` command each |
-| Extra headers, HTTP credentials, the proxy of `Browse::connect_case` | Easy | `Network.setExtraHTTPHeaders`, `Fetch`, and `proxyServer` of `Target.createBrowserContext` |
-| `back`, `forward` | Easy | `Page.navigateToHistoryEntry` |
+| Other URL, attribute, source, title and link assertions | Covered | They read what `text`, `attribute`, `url` and `evaluate` give |
+| `resize`, `offline`, the time zone | Covered | |
+| Dark mode, locale, user agent, geolocation, touch | Easy | One `Emulation` command each |
+| The proxy of `Browse::connect_case` | Covered | `ContextOptions::proxy`, with `CaseProxy` |
+| Extra headers, HTTP credentials | Easy | `Network.setExtraHTTPHeaders` and `Fetch` |
+| `back`, `forward` | Covered | |
 | Cookies | Covered | |
-| `add_init_script`, `add_style_tag`, `set_content` | Easy | |
+| `add_init_script` | Covered | |
+| `add_style_tag`, `set_content` | Easy | |
 | Dialogs | Dismissed as Playwright does; answering them is easy | |
 | Uploads (`attach`, `setInputFiles`) | Easy | `DOM.setFileInputFiles`; the element has to cross from the page to the protocol as a handle, which nothing here does yet |
 | Downloads | Hard | `Browser.setDownloadBehavior` for each context, following the events by identifier, keeping the file and deleting it: a folder and a lifetime to manage |

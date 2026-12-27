@@ -105,7 +105,9 @@ globalThis.__direct ??= (() => {
   // The deepest elements whose text matches. An exact text is that of the element or of one of its own runs.
   const byText = (scope, source) => {
     const { exact, matches } = matcher(source);
-    const test = (element) => matches(textOf(element)) || (exact && ownText(element).some(matches));
+    return deepest(scope, (element) => matches(textOf(element)) || (exact && ownText(element).some(matches)));
+  };
+  const deepest = (scope, test) => {
     const own = scope.nodeType === Node.ELEMENT_NODE ? [scope] : [];
     return [...own, ...query(scope, '*')].filter(
       (element) => !skipped(element) && test(element) && ![...element.children, ...(element.shadowRoot?.children ?? [])].some((child) => !skipped(child) && test(child)),
@@ -221,6 +223,13 @@ globalThis.__direct ??= (() => {
     role: byRole,
     // What `press` clicks: Playwright's `getByRole('button', { name }).or(getByRole('link', { name }))`.
     'button-or-link': (scope, name) => inOrder([...new Set(['button', 'link'].flatMap((role) => byRole(scope, `${role}[name=${name}i]`)))]),
+    // Playwright's `getByText`: the deepest elements that contain a text, or whose whole text it is.
+    'by-text': (scope, source) => {
+      const { text, exact } = JSON.parse(source);
+      const wanted = normalize(text);
+      const matches = exact ? (shown) => normalize(shown) === wanted : (shown) => normalize(shown).toLowerCase().includes(wanted.toLowerCase());
+      return deepest(scope, (element) => matches(textOf(element)));
+    },
     id: (scope, id) => query(scope, `[id=${JSON.stringify(id)}]`),
     'data-testid': (scope, id) => query(scope, `[data-testid=${JSON.stringify(id)}]`),
     xpath: (scope, path) => {
@@ -405,14 +414,19 @@ globalThis.__direct ??= (() => {
   };
   const shownText = (element) => normalize(element.innerText ?? element.textContent);
 
+  let moving = null;
   const operations = {
-    aim: ({ selector, timeout, steady, enabled }) => {
+    aim: ({ selector, timeout, steady, enabled, force }) => {
       // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
       let time = 15;
       return waiting(
         `click ${selector}`,
         timeout,
         strictly(selector, [], async (element, round) => {
+          if (force) {
+            element.scrollIntoViewIfNeeded(true);
+            return { point: pointOf(element) ?? fail('element', isVisible(element) ? 'Element is outside of the viewport' : 'Element is not visible') };
+          }
           if (steady && !(await isSteady(element, time))) {
             if (element.isConnected) time = 60;
             return 'element is not stable';
@@ -460,7 +474,7 @@ globalThis.__direct ??= (() => {
         }),
       ),
     // A field that takes the focus here has its caret at the start, and one that had it keeps its caret.
-    focus: ({ selector, timeout }) =>
+    focus: ({ selector, timeout, keep }) =>
       waiting(
         `focus ${selector}`,
         timeout,
@@ -468,7 +482,7 @@ globalThis.__direct ??= (() => {
           const control = controlOf(element);
           const had = control.getRootNode().activeElement === control;
           control.focus();
-          if (!had && control instanceof HTMLInputElement && typed.includes(control.type)) {
+          if (!had && !keep && control instanceof HTMLInputElement && typed.includes(control.type)) {
             // An email or number field has no selection to set.
             try {
               control.setSelectionRange(0, 0);
@@ -513,6 +527,8 @@ globalThis.__direct ??= (() => {
           const read = {
             text: () => element.innerText ?? fail('element', 'Node is not an HTMLElement'),
             content: () => element.textContent,
+            html: () => element.innerHTML,
+            indeterminate: () => element.indeterminate === true && !element.checked,
             attribute: () => element.getAttribute(name),
             value: () => ('value' in controlOf(element) ? controlOf(element).value : fail('element', 'Node is not an <input>, <textarea> or <select> element')),
             checked: () => isChecked(element),
@@ -522,6 +538,14 @@ globalThis.__direct ??= (() => {
         }),
       ),
     count: ({ selector }) => find(selector).length,
+    focused: ({ selector }) => find(selector).some((element) => element.getRootNode().activeElement === element),
+    // What a field without a selector names: an id, a name, or else a text.
+    field: ({ name }) => {
+      const found = query(document, `[id=${JSON.stringify(name)}], [name=${JSON.stringify(name)}]`);
+      if (found.some((element) => element.getAttribute('id') === name)) return `[id=${JSON.stringify(name)}]`;
+      if (found.length > 0) return `[name=${JSON.stringify(name)}]`;
+      return `by-text=${JSON.stringify({ text: name, exact: true })}`;
+    },
     texts: ({ selector }) => find(selector).map((element) => element.innerText ?? element.textContent),
     visible: ({ selector }) => {
       const element = only(selector);
@@ -582,6 +606,37 @@ globalThis.__direct ??= (() => {
         },
         'assertion',
       ),
+    // For a picture: no caret, and animations at their end or, when they have none, at their start.
+    still: () => {
+      const style = document.createElement('style');
+      style.textContent = '* { caret-color: transparent !important }';
+      document.documentElement.append(style);
+      const endless = [];
+      for (const animation of document.getAnimations()) {
+        if (animation.playState === 'idle' || animation.playbackRate === 0) continue;
+        if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? 0)) {
+          try {
+            animation.finish();
+          } catch {}
+        } else {
+          const at = animation.currentTime;
+          animation.cancel();
+          endless.push(() => {
+            animation.play();
+            animation.currentTime = at;
+          });
+        }
+      }
+      moving = () => {
+        style.remove();
+        for (const again of endless) again();
+      };
+      return { scale: 1 / devicePixelRatio, width: innerWidth, height: innerHeight, x: scrollX, y: scrollY };
+    },
+    moving: () => {
+      moving?.();
+      moving = null;
+    },
     box: ({ selector, timeout }) =>
       waiting(
         `screenshot ${selector}`,

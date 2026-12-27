@@ -27,7 +27,7 @@ mod server;
 mod shared;
 pub use shared::SharedChromium;
 
-pub use self::browse::{Browse, BrowsesFrontend};
+pub use self::browse::{Browse, BrowsesFrontend, CaseProxy};
 pub use self::error::Error;
 pub use self::frontend::Frontend;
 pub use self::lane::HEADER as LANE_HEADER;

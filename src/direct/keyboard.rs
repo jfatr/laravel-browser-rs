@@ -86,7 +86,7 @@ fn key(name: &str) -> Option<Key> {
     })
 }
 
-const fn modifier(name: &str) -> u8 {
+pub(super) const fn modifier(name: &str) -> u8 {
     match name.as_bytes() {
         b"Alt" => 1,
         b"Control" => 2,
@@ -142,6 +142,16 @@ pub(super) fn press(keys: &str) -> Result<Vec<Value>, Error> {
         events.push(event("keyUp", key, held));
     }
     Ok(events)
+}
+
+/// The events of holding keys down, and those of releasing them.
+pub(super) fn hold(keys: &[&str]) -> Result<(Vec<Value>, Vec<Value>), Error> {
+    if keys.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut down = press(&keys.join("+"))?;
+    let up = down.split_off(keys.len());
+    Ok((down, up))
 }
 
 /// The commands of typing `text` letter by letter. What no key types is inserted.
