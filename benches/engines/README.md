@@ -124,8 +124,8 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
   can see the stray click. When it is replaced all the time, they saw two clicks in 11 of 100 runs, and one here.
 - Frames fail here with an error.
 
-- Selectors: `selectors.cjs` reads random ones on random pages with Playwright's own script and with ours. 642,150
-  selectors, of which 76,965 match something, and the role, name and states of 63,734 elements: no difference. The
+- Selectors: `selectors.cjs` reads random ones on random pages with Playwright's own script and with ours. 2,710,800
+  selectors, of which 332,410 match something, and the role, name and states of 275,196 elements: no difference. The
   direct engine refuses some that Playwright takes, such as a role that doesn't exist, which would match nothing.
 
 ## Run it

@@ -368,7 +368,7 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
             const list = role === 'listbox' ? element : owned(element, '*').find((part) => roleOf(part) === 'listbox');
             if (list) chosen = owned(list, '[aria-selected="true" i]').filter((part) => roleOf(part) === 'option');
           }
-          if (chosen.length === 0 && tag === 'INPUT') return element.value;
+          if (chosen.length === 0 && tag === 'INPUT') return given(element.value);
           return chosen.map((option) => alternative(option, inside)).join(' ');
         }
         if (['progressbar', 'scrollbar', 'slider', 'spinbutton', 'meter'].includes(role)) {
