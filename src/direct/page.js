@@ -19,26 +19,40 @@ globalThis.__direct ??= (() => {
   const normalize = (text) => (text ?? '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
-  // such as a style sheet's animation or a field's value. Not before `rest`, though.
-  const change = (limit, rest) =>
+  // such as a style sheet's animation or a field's value.
+  //
+  // The last look took `cost`. A page that changes in many small steps, as a framework that renders does,
+  // would spend its time on our looks if one came after each step, and never finish. So the next one waits
+  // until the page is quiet for as long as a look takes, or for eight times that, up to 100 ms.
+  // It never waits beyond `left`.
+  const change = (limit, cost, left) =>
     new Promise((resolve) => {
-      let [isRested, isChanged] = [rest <= 0, false];
+      const start = now();
+      const rest = Math.min(8 * cost, 100, left);
+      const quiet = Math.min(Math.max(cost, 10), rest);
+      let [last, timer] = [null, 0];
       const done = () => {
         clearTimeout(timer);
-        clearTimeout(pause);
         observer.disconnect();
         resolve();
       };
+      const check = () => {
+        const due = last === null ? start + Math.max(limit, rest) : Math.min(last + quiet, start + rest);
+        const early = due - now();
+        if (early <= 0) done();
+        else timer = setTimeout(check, early);
+      };
       const observer = new MutationObserver(() => {
-        isChanged = true;
-        if (isRested) done();
+        const isFirst = last === null;
+        last = now();
+        if (rest === 0) done();
+        else if (isFirst) {
+          clearTimeout(timer);
+          check();
+        }
       });
-      const timer = setTimeout(done, Math.max(limit, rest));
-      const pause = isRested ? 0 : setTimeout(() => {
-        isRested = true;
-        if (isChanged) done();
-      }, rest);
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      check();
     });
   // A hidden tab may never run an animation frame.
   const frame = () =>
@@ -199,22 +213,20 @@ globalThis.__direct ??= (() => {
     return null;
   };
 
-  // Tries `attempt` until it gives something other than a reason to wait. A page that changes in many small
-  // steps, as a framework that renders does, would spend its time on our looks if one came after each step,
-  // and never finish. So after a look the page has four times what it took, up to 100 ms.
+  // Tries `attempt` until it gives something other than a reason to wait.
   const waiting = async (what, timeout, attempt, kind = 'timeout') => {
     const deadline = now() + timeout;
     for (let round = 0, reason = null; ; round++) {
       const start = now();
       // What it waits for later, such as frames, takes nothing from the page.
       const looking = attempt(round);
-      const rest = Math.min(4 * (now() - start), 100);
+      const cost = now() - start;
       const result = await looking;
       if (typeof result !== 'string') return result;
       reason = result;
       const left = deadline - now();
       if (left <= 0) return fail(kind, `${what}: ${Math.round(timeout)} ms exceeded, ${reason}`);
-      await change(Math.min(left, 50), Math.min(left, rest));
+      await change(Math.min(left, 50), cost, left);
     }
   };
 
