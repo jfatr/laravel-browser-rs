@@ -201,14 +201,14 @@ globalThis.__direct ??= (() => {
 
   // Tries `attempt` until it gives something other than a reason to wait. A page that changes in many small
   // steps, as a framework that renders does, would spend its time on our looks if one came after each step,
-  // and never finish. So after a look the page has twice the time that it took, up to 100 ms.
+  // and never finish. So after a look the page has four times what it took, up to 100 ms.
   const waiting = async (what, timeout, attempt, kind = 'timeout') => {
     const deadline = now() + timeout;
     for (let round = 0, reason = null; ; round++) {
       const start = now();
       // What it waits for later, such as frames, takes nothing from the page.
       const looking = attempt(round);
-      const rest = Math.min(2 * (now() - start), 100);
+      const rest = Math.min(4 * (now() - start), 100);
       const result = await looking;
       if (typeof result !== 'string') return result;
       reason = result;
