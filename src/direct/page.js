@@ -20,16 +20,44 @@ globalThis.__direct ??= (() => {
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
   // such as a style sheet's animation or a field's value.
-  const change = (limit) =>
+  //
+  // The last look took `cost`. A page that changes in many small steps, as a framework that renders does,
+  // would spend its time on our looks if one came after each step, and never finish. So the next one waits
+  // until the page is quiet for as long as a look takes, or for eight times that, up to 100 ms.
+  // It never waits beyond `left`.
+  const TAKEN = 'another step has the pointer';
+  // The waits of the aims that found the pointer taken, which end when it is let go.
+  const queue = new Set();
+  const change = (limit, cost, left, isQueued) =>
     new Promise((resolve) => {
+      const start = now();
+      const rest = Math.min(8 * cost, 100, left);
+      const quiet = Math.min(Math.max(cost, 10), rest);
+      let [last, timer] = [null, 0];
       const done = () => {
         clearTimeout(timer);
         observer.disconnect();
+        queue.delete(done);
         resolve();
       };
-      const observer = new MutationObserver(done);
-      const timer = setTimeout(done, limit);
+      if (isQueued) queue.add(done);
+      const check = () => {
+        const due = last === null ? start + Math.max(limit, rest) : Math.min(last + quiet, start + rest);
+        const early = due - now();
+        if (early <= 0) done();
+        else timer = setTimeout(check, early);
+      };
+      const observer = new MutationObserver(() => {
+        const isFirst = last === null;
+        last = now();
+        if (rest === 0) done();
+        else if (isFirst) {
+          clearTimeout(timer);
+          check();
+        }
+      });
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      check();
     });
   // A hidden tab may never run an animation frame.
   const frame = () =>
@@ -194,17 +222,29 @@ globalThis.__direct ??= (() => {
   const waiting = async (what, timeout, attempt, kind = 'timeout') => {
     const deadline = now() + timeout;
     for (let round = 0, reason = null; ; round++) {
-      const result = await attempt(round);
+      const start = now();
+      // What it waits for later, such as frames, takes nothing from the page.
+      const looking = attempt(round);
+      const cost = now() - start;
+      const result = await looking;
       if (typeof result !== 'string') return result;
       reason = result;
       const left = deadline - now();
       if (left <= 0) return fail(kind, `${what}: ${Math.round(timeout)} ms exceeded, ${reason}`);
-      await change(Math.min(left, 50));
+      await change(Math.min(left, 50), cost, left, reason === TAKEN);
     }
   };
 
   // --- Clicking -----------------------------------------------------------------------------------
+  // One pointer step at a time has it, from its last look at the element until it knows where its input landed.
+  // Another one that aims meanwhile waits, or each would judge the input of the other.
   let guard = null;
+  const free = () => {
+    guard = null;
+    for (const done of [...queue]) done();
+  };
+  // The aims that are looking. One whose step ended meanwhile is out, and leaves no guard.
+  const aiming = new Set();
   const hit = ([x, y], target) => {
     let element = document.elementFromPoint(x, y);
     while (element?.shadowRoot) {
@@ -215,12 +255,17 @@ globalThis.__direct ??= (() => {
     for (let around = element; around; around = around.assignedSlot ?? outOf(around)) if (around === target) return null;
     return element ? `${describe(element)} intercepts pointer events` : 'element is outside of the viewport';
   };
-  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu']) {
+  // What each kind of step looks at. The moves of a click or a drag are of no concern, as in Playwright.
+  const guarded = {
+    mouse: ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'],
+    hover: ['mousemove'],
+  };
+  for (const [kind, type] of Object.entries(guarded).flatMap(([kind, types]) => types.map((type) => [kind, type]))) {
     // Registered before any script of the page runs, so a click that would land elsewhere reaches nothing.
     addEventListener(
       type,
       (event) => {
-        if (!guard || !event.isTrusted) return;
+        if (guard?.kind !== kind || !event.isTrusted) return;
         guard.result ??= hit([event.clientX, event.clientY], guard.target) ?? 'done';
         if (guard.result !== 'done') {
           event.preventDefault();
@@ -295,43 +340,65 @@ globalThis.__direct ??= (() => {
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
   let upload = null;
+  let dragging = null;
   const operations = {
-    aim: ({ selector, timeout, steady, enabled, force }) => {
+    aim: async ({ selector, timeout, steady, enabled, force, events, step }) => {
       // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
       let time = 15;
-      return waiting(
-        `click ${selector}`,
-        timeout,
-        strictly(selector, [], async (element, round) => {
-          if (force) {
-            element.scrollIntoViewIfNeeded(true);
-            return { point: pointOf(element) ?? fail('element', isVisible(element) ? 'Element is outside of the viewport' : 'Element is not visible') };
-          }
-          if (steady && !(await isSteady(element, time))) {
-            if (element.isConnected) time = 60;
-            return 'element is not stable';
-          }
-          const reason = missing(element, enabled ? ['visible', 'enabled', 'interactive'] : ['visible']);
-          if (reason) return reason;
-          const scroll = SCROLLS[round % SCROLLS.length];
-          if (scroll) element.scrollIntoView({ ...scroll, behavior: 'instant' });
-          else element.scrollIntoViewIfNeeded(true);
-          const point = pointOf(element);
-          if (!point) return 'element is outside of the viewport';
-          const isField = element.matches('input, textarea, select') || element.isContentEditable;
-          const target = (!isField && element.closest('button, [role=button], a, [role=link]')) || element;
-          const obstacle = hit(point, target);
-          if (obstacle) return obstacle;
-          guard = { target, result: null };
-          return { point };
-        }),
-      );
+      let turns = 0;
+      const isTaken = () => guard !== null && guard.step !== step && ++turns > 0;
+      const take = (target, kind) => {
+        if (aiming.has(step)) guard = { target, step, kind, result: null };
+      };
+      if (events) aiming.add(step);
+      try {
+        return await waiting(
+          `click ${selector}`,
+          timeout,
+          strictly(selector, [], async (element, round) => {
+            if (force) {
+              if (isTaken()) return TAKEN;
+              element.scrollIntoViewIfNeeded(true);
+              const point = pointOf(element) ?? fail('element', isVisible(element) ? 'Element is outside of the viewport' : 'Element is not visible');
+              // Its input lands wherever it lands.
+              take(element, null);
+              return { point };
+            }
+            if (steady && !(await isSteady(element, time))) {
+              if (element.isConnected) time = 60;
+              return 'element is not stable';
+            }
+            const reason = missing(element, enabled ? ['visible', 'enabled', 'interactive'] : ['visible']);
+            if (reason) return reason;
+            // Before it scrolls, which would move the page under the input of the other step.
+            if (isTaken()) return TAKEN;
+            const scroll = SCROLLS[(round - turns) % SCROLLS.length];
+            if (scroll) element.scrollIntoView({ ...scroll, behavior: 'instant' });
+            else element.scrollIntoViewIfNeeded(true);
+            const point = pointOf(element);
+            if (!point) return 'element is outside of the viewport';
+            const isField = element.matches('input, textarea, select') || element.isContentEditable;
+            const target = (!isField && element.closest('button, [role=button], a, [role=link]')) || element;
+            const obstacle = hit(point, target);
+            if (obstacle) return obstacle;
+            take(target, events);
+            return { point };
+          }),
+        );
+      } finally {
+        aiming.delete(step);
+      }
     },
     // No timer here: Chrome holds a page's timers back until the frame after an input.
-    landed: () => {
-      const result = guard?.result ?? 'done';
-      guard = null;
+    landed: ({ step }) => {
+      if (!step || guard?.step !== step) return 'done';
+      const result = guard.result ?? 'done';
+      free();
       return result;
+    },
+    leave: ({ step }) => {
+      aiming.delete(step);
+      if (guard?.step === step) free();
     },
     fill: ({ selector, value, timeout }) =>
       waiting(
@@ -393,7 +460,6 @@ globalThis.__direct ??= (() => {
           }
           if (left.length > 0) return 'did not find some options';
           if (chosen.some(isDisabled)) return 'option being selected is not enabled';
-          control.focus();
           control.value = undefined;
           for (const option of chosen) option.selected = true;
           announce(control);
@@ -452,6 +518,11 @@ globalThis.__direct ??= (() => {
             value: () => valueOf(element),
             checked: () => isChecked(element),
             enabled: () => !isDisabled(controlOf(element)),
+            editable: () => {
+              const control = controlOf(element);
+              const isFixed = isReadonly(control) ?? fail('element', 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]');
+              return !isDisabled(control) && !isFixed;
+            },
           }[what];
           return { value: read() };
         }),
@@ -465,6 +536,36 @@ globalThis.__direct ??= (() => {
       if (found.length > 0) return `[name=${JSON.stringify(name)}]`;
       return `internal:text=${JSON.stringify(name)}s`;
     },
+    contents: ({ selector }) => find(selector).map((element) => element.textContent ?? ''),
+    // Whether one of the first hundred is visible: Pest looks at no more.
+    seen: ({ selector }) => find(selector).slice(0, 100).some(isVisible),
+    title: () => document.title,
+    source: () => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + (document.documentElement?.outerHTML ?? ''),
+    // Until the first match is there, visible, or none of these. Two matches of a strict one end the wait.
+    await: ({ selector, state, strict, timeout }) =>
+      waiting(`wait for ${selector} to be ${state}`, timeout, () => {
+        const element = strict ? only(selector) : (find(selector)[0] ?? null);
+        const holds = {
+          attached: () => element !== null,
+          detached: () => element === null,
+          visible: () => element !== null && isVisible(element),
+          hidden: () => element === null || !isVisible(element),
+        }[state]();
+        return holds ? {} : `element is not ${state}`;
+      }),
+    // Whether the next move of the pointer begins a drag of the browser, that the page didn't prevent.
+    watchDrag: () => {
+      let begun = null;
+      const onDrag = (event) => (begun = event);
+      const onMove = () =>
+        (dragging = new Promise((resolve) => {
+          addEventListener('dragstart', onDrag, { once: true, capture: true });
+          setTimeout(() => resolve(begun !== null && !begun.defaultPrevented), 0);
+        }).finally(() => removeEventListener('dragstart', onDrag, { capture: true })));
+      dragging = null;
+      addEventListener('mousemove', onMove, { once: true, capture: true });
+    },
+    dragged: async () => (await dragging) ?? false,
     texts: ({ selector }) => find(selector).map((element) => element.innerText ?? ''),
     visible: ({ selector }) => {
       const element = only(selector);

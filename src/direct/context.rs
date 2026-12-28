@@ -1,12 +1,13 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::Error;
-use super::chrome::{Browser, Chrome, children, limited};
-use super::page::Page;
+use super::chrome::{Browser, Chrome, children, limited, received};
+use super::page::{self, Page};
 use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
@@ -24,6 +25,107 @@ pub struct ContextOptions {
     pub steady: bool,
     /// The proxy of every request, local ones too, such as `http://127.0.0.1:8899`.
     pub proxy: Option<String>,
+    /// Whether it counts the requests of the page, of its frames and of their workers, to wait for a quiet
+    /// network as Playwright does. Without it Chrome says when, which is later and leaves those out.
+    pub follows_network: bool,
+    /// The device that shows the page, instead of a window of the computer.
+    pub device: Option<Device>,
+    /// The language of the page and of its requests, such as `es-ES`.
+    pub locale: Option<String>,
+    /// The time zone of the page, such as `Europe/Madrid`.
+    pub timezone: Option<String>,
+    /// `dark` or `light`, for `prefers-color-scheme`.
+    pub color_scheme: Option<String>,
+    /// The name that the browser gives itself.
+    pub user_agent: Option<String>,
+    /// The latitude and longitude that the page finds, once it has the permission.
+    pub geolocation: Option<(f64, f64)>,
+    /// What every page can do without asking, in Chrome's words, such as `geolocation`.
+    pub permissions: Vec<String>,
+}
+
+/// The device of a [`Context`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    /// How many pixels of the screen make one of CSS.
+    pub scale: f64,
+    /// Whether it is a phone or a tablet, which reads the page's `viewport`.
+    pub is_mobile: bool,
+    /// Whether it has a touch screen.
+    pub has_touch: bool,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            is_mobile: false,
+            has_touch: false,
+        }
+    }
+}
+
+/// What tells Chrome the size and the kind of the screen, as Playwright does.
+pub(super) fn metrics((width, height): (u32, u32), device: &Device) -> Value {
+    let (angle, kind) = match (device.is_mobile, width > height) {
+        (true, true) => (90, "landscapePrimary"),
+        (true, false) => (0, "portraitPrimary"),
+        _ => (0, "landscapePrimary"),
+    };
+    json!({
+        "width": width, "height": height, "screenWidth": width, "screenHeight": height,
+        "deviceScaleFactor": device.scale, "mobile": device.is_mobile,
+        "screenOrientation": { "angle": angle, "type": kind },
+    })
+}
+
+/// What a page can ask of the browser about itself, read from its name.
+fn about(agent: &str, is_mobile: bool) -> Value {
+    let after = |mark: &str, separator: char| {
+        let rest = &agent[agent.find(mark)? + mark.len()..];
+        let is_part = |letter: char| letter.is_ascii_digit() || letter == separator;
+        let version: String = rest.chars().take_while(|letter| is_part(*letter)).collect();
+        let version = version.trim_end_matches(separator).to_owned();
+        (!version.is_empty()).then_some(version)
+    };
+    let windows = || {
+        let rest = &agent[agent.find("Windows")? + 7..];
+        let rest = rest.trim_start_matches(|letter: char| !letter.is_ascii_digit());
+        let version: String = (rest.chars())
+            .take_while(|letter| letter.is_ascii_digit() || *letter == '.')
+            .collect();
+        (!version.is_empty()).then_some(version)
+    };
+    let (platform, version, architecture) = if let Some(version) = after("Android ", '.') {
+        ("Android", version, "arm")
+    } else if let Some(version) = after("iPhone OS ", '_').or_else(|| after("iPad; CPU OS ", '_')) {
+        ("iOS", version, "arm")
+    } else if let Some(version) = after("Mac OS X ", '_') {
+        (
+            "macOS",
+            version,
+            if agent.contains("Intel") {
+                "x86"
+            } else {
+                "arm"
+            },
+        )
+    } else if let Some(version) = windows() {
+        ("Windows", version, "x86")
+    } else if agent.to_lowercase().contains("linux") {
+        ("Linux", String::new(), "x86")
+    } else {
+        ("Windows", String::new(), "x86")
+    };
+    let architecture = if agent.contains("ARM") {
+        "arm"
+    } else {
+        architecture
+    };
+    json!({
+        "mobile": is_mobile, "model": "", "architecture": architecture, "platform": platform,
+        "platformVersion": version,
+    })
 }
 
 impl Default for ContextOptions {
@@ -34,7 +136,70 @@ impl Default for ContextOptions {
             assertion_timeout: Duration::from_secs(5),
             steady: true,
             proxy: None,
+            follows_network: false,
+            device: None,
+            locale: None,
+            timezone: None,
+            color_scheme: None,
+            user_agent: None,
+            geolocation: None,
+            permissions: Vec::new(),
         }
+    }
+}
+
+impl ContextOptions {
+    /// What sets the device, the language and the like in a tab.
+    fn commands(&self) -> Vec<(&'static str, Value)> {
+        let mut commands = Vec::new();
+        if self.follows_network {
+            commands.push(("Network.enable", json!({})));
+        }
+        if self.device.as_ref().is_some_and(|device| device.has_touch) {
+            commands.push((
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": true }),
+            ));
+        }
+        if self.user_agent.is_some() || self.locale.is_some() {
+            let mut named = json!({ "userAgent": self.user_agent.as_deref().unwrap_or_default() });
+            if let Some(locale) = &self.locale {
+                named["acceptLanguage"] = json!(locale);
+            }
+            if let Some(agent) = self.user_agent.as_deref().filter(|agent| !agent.is_empty()) {
+                let is_mobile = self.device.as_ref().is_some_and(|device| device.is_mobile);
+                named["userAgentMetadata"] = about(agent, is_mobile);
+            }
+            commands.push(("Emulation.setUserAgentOverride", named));
+        }
+        if let Some(locale) = &self.locale {
+            commands.push(("Emulation.setLocaleOverride", json!({ "locale": locale })));
+        }
+        if let Some(zone) = &self.timezone {
+            commands.push((
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": zone }),
+            ));
+        }
+        if let Some((latitude, longitude)) = self.geolocation {
+            commands.push((
+                "Emulation.setGeolocationOverride",
+                json!({ "latitude": latitude, "longitude": longitude, "accuracy": 0 }),
+            ));
+        }
+        if let Some(scheme) = &self.color_scheme {
+            let features = json!([
+                { "name": "prefers-color-scheme", "value": scheme },
+                { "name": "prefers-reduced-motion", "value": "no-preference" },
+                { "name": "forced-colors", "value": "none" },
+                { "name": "prefers-contrast", "value": "no-preference" },
+            ]);
+            commands.push((
+                "Emulation.setEmulatedMedia",
+                json!({ "media": "", "features": features }),
+            ));
+        }
+        commands
     }
 }
 
@@ -109,19 +274,53 @@ struct Isolated {
     browser: Browser,
     id: String,
     is_disposed: AtomicBool,
+    /// The answer to disposing of it, until somebody waits for it.
+    answer: Mutex<Option<oneshot::Receiver<Result<Value, Error>>>>,
 }
 
+/// Why the steps of a context that was closed are errors.
+pub(super) const DROPPED: &str = "its context was dropped";
+
 impl Isolated {
+    /// Dispose of it, once. Nobody has to wait for the answer: the next test has a context of its own.
     fn dispose(&self) {
-        if self.is_disposed.swap(true, Ordering::Relaxed) {
-            return;
+        if !self.is_disposed.swap(true, Ordering::Relaxed) {
+            let id = json!({ "browserContextId": self.id });
+            let answer = (self.browser.chrome).begin(None, "Target.disposeBrowserContext", id);
+            *self.kept() = Some(answer);
         }
-        // Nobody waits for the answer: the next test has a context of its own.
-        drop(self.browser.chrome.send(
-            None,
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": self.id }),
-        ));
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Option<oneshot::Receiver<Result<Value, Error>>>> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Dispose of it, and wait until the browser did.
+    async fn disposed(&self) -> Result<(), Error> {
+        self.dispose();
+        let answer = self.kept().take();
+        match answer {
+            Some(answer) => limited("closing a context", received(answer))
+                .await
+                .map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// An error once it is closed. A tab that crashed or closed itself doesn't end its context.
+    fn check(&self) -> Result<(), Error> {
+        if self.is_disposed.load(Ordering::Relaxed) {
+            return Err(Error::Closed(DROPPED.into()));
+        }
+        Ok(())
+    }
+
+    /// What Chrome answered. When it refuses a command because the context went meanwhile, that is the error.
+    fn answered<T>(&self, answer: Result<T, Error>) -> Result<T, Error> {
+        if matches!(answer, Err(Error::Protocol { .. })) {
+            self.check()?;
+        }
+        answer
     }
 }
 
@@ -161,12 +360,17 @@ impl Context {
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
             .make(
+                None,
                 "Target.createBrowserContext",
                 options.proxy.as_ref().map_or_else(
                     || json!({}),
                     // Chrome leaves local hosts out unless told otherwise.
                     |proxy| json!({ "proxyServer": proxy, "proxyBypassList": "<-loopback>" }),
                 ),
+                |chrome, _, made| {
+                    let context = json!({ "browserContextId": made["browserContextId"] });
+                    drop(chrome.send(None, "Target.disposeBrowserContext", context));
+                },
             )
             .await?;
         // From here on it goes if anything fails, or if nobody waits for it any more.
@@ -174,6 +378,7 @@ impl Context {
             browser: browser.clone(),
             id: text(&created, "browserContextId"),
             is_disposed: AtomicBool::new(false),
+            answer: Mutex::default(),
         };
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
@@ -185,7 +390,12 @@ impl Context {
             params: families.clone(),
         });
 
-        let (width, height) = options.viewport;
+        let window = chrome
+            .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
+            .await?;
+        let window = window["windowId"].clone();
+        let device = options.device.clone().unwrap_or_default();
+        let [bounds, metrics] = page::size(&window, options.viewport, &device);
         let set_up = [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
@@ -202,17 +412,28 @@ impl Context {
                 "Emulation.setFocusEmulationEnabled",
                 json!({ "enabled": true }),
             ),
-            (
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
-            ),
+            bounds,
+            metrics,
         ]
         .map(|(method, params)| chrome.send(Some(&session), method, params));
         for done in set_up {
             done.await?;
         }
+        for (method, params) in options.commands() {
+            let kept = params.clone();
+            tab.state().keep(Setting {
+                method,
+                params: kept,
+            });
+            chrome.send(Some(&session), method, params).await?;
+        }
+        if !options.permissions.is_empty() {
+            let granted =
+                json!({ "browserContextId": isolated.id, "permissions": options.permissions });
+            chrome.ask("Browser.grantPermissions", granted).await?;
+        }
         Ok(Self {
-            page: Page::new(browser, session, tab, options),
+            page: Page::new(browser, session, window, tab, options),
             isolated,
             base_url: base_url.trim_end_matches('/').to_owned(),
         })
@@ -224,6 +445,21 @@ impl Context {
             .goto(&format!("{}{path}", self.base_url))
             .await
             .map(|()| &self.page)
+    }
+
+    /// Close the tab and forget the cookies and the storage now, whoever still has the context. Every later step
+    /// is an [`Error::Closed`].
+    pub fn close(&self) {
+        self.chrome().remove_tab(self.page.session());
+        self.page.closed();
+        self.isolated.dispose();
+    }
+
+    /// The same, and wait until the browser did it. After that the page asks nothing more of its server.
+    pub async fn close_and_wait(self) -> Result<(), Error> {
+        self.chrome().remove_tab(self.page.session());
+        self.page.closed();
+        self.isolated.disposed().await
     }
 
     /// The context's tab.
@@ -359,8 +595,10 @@ impl Context {
     }
 
     async fn storage(&self, method: &'static str, mut params: Value) -> Result<Value, Error> {
+        self.isolated.check()?;
         params["browserContextId"] = json!(self.isolated.id);
-        self.isolated.browser.chrome.ask(method, params).await
+        let answer = self.chrome().ask(method, params).await;
+        self.isolated.answered(answer)
     }
 }
 
@@ -380,7 +618,9 @@ impl<'a> Blank<'a> {
 
     async fn set_up(context: &'a Context) -> Result<Self, Error> {
         let chrome = context.chrome();
-        let target = open_tab(chrome, &context.isolated.id).await?;
+        context.isolated.check()?;
+        let target = open_tab(chrome, &context.isolated.id).await;
+        let target = context.isolated.answered(target)?;
         // From here on dropping it closes the tab.
         let mut blank = Self {
             context,
@@ -388,7 +628,8 @@ impl<'a> Blank<'a> {
             target,
             session: String::new(),
         };
-        blank.session = attach(chrome, &blank.target).await?;
+        let session = attach(chrome, &blank.target).await;
+        blank.session = context.isolated.answered(session)?;
         chrome.add_tab(&blank.session, Arc::clone(&blank.tab));
         for (method, params) in [
             ("Page.enable", json!({})),
@@ -403,8 +644,13 @@ impl<'a> Blank<'a> {
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, Error> {
-        let chrome = self.context.chrome();
-        limited(method, chrome.send(Some(&self.session), method, params)).await
+        let isolated = &self.context.isolated;
+        isolated.check()?;
+        let answer = self
+            .context
+            .chrome()
+            .send(Some(&self.session), method, params);
+        isolated.answered(limited(method, answer).await)
     }
 
     /// Run `script` at `origin` and give its value.
@@ -452,7 +698,12 @@ impl Drop for Blank<'_> {
 /// Open a tab in a context, and give its target. The main frame of a tab has the identifier of its target.
 async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> {
     let target = json!({ "url": "about:blank", "browserContextId": context });
-    let target = chrome.make("Target.createTarget", target).await?;
+    let target = chrome
+        .make(None, "Target.createTarget", target, |chrome, _, made| {
+            let target = json!({ "targetId": made["targetId"] });
+            drop(chrome.send(None, "Target.closeTarget", target));
+        })
+        .await?;
     Ok(text(&target, "targetId"))
 }
 
@@ -488,9 +739,7 @@ fn written(cookies: &[Cookie]) -> Result<Value, Error> {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        self.chrome().remove_tab(self.page.session());
-        self.page.closed();
-        self.isolated.dispose();
+        self.close();
     }
 }
 

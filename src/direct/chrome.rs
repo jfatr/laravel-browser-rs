@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use super::Error;
 use super::context::{Context, ContextOptions};
-use super::tab::{Setting, Tab};
+use super::tab::{Setting, Source, Tab};
 
 /// The switches Playwright 1.65 starts Chromium with, so both engines run the same browser.
 const SWITCHES: &[&str] = &[
@@ -129,6 +129,11 @@ impl Browser {
         }
     }
 
+    /// Whether it still runs.
+    pub fn is_running(&self) -> bool {
+        !self.chrome.has_quit()
+    }
+
     /// The browser's name and version, such as `HeadlessChrome/159.0.8154.112`.
     pub async fn version(&self) -> Result<String, Error> {
         let version = self.chrome.ask("Browser.getVersion", json!({})).await?;
@@ -204,11 +209,32 @@ fn newest_shell(browsers: &Path) -> Option<PathBuf> {
 
 type Reply = Result<Value, Error>;
 
+/// Takes away what a command made, from its answer, in the session that the command was for.
+pub(super) type Undo = fn(&Chrome, Option<&str>, &Value);
+
+/// An answer to come. It is never dropped while the routes are locked: that may ask for the state of a tab,
+/// which is locked before them.
 #[derive(Debug)]
 struct Pending {
     method: &'static str,
     session: Option<String>,
     sender: oneshot::Sender<Reply>,
+    /// For what the command makes, when nobody takes the answer.
+    undo: Option<Undo>,
+    /// Who is gone once it came, or once it never will.
+    gone: Gone,
+}
+
+/// Sessions of a frame that ended. The tab forgets them when this goes.
+#[derive(Debug, Default)]
+struct Gone(Vec<(String, Arc<Tab>)>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        for (session, tab) in self.0.drain(..) {
+            tab.forget(&session);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -223,6 +249,10 @@ struct Routes {
 struct Inner {
     tab: Arc<Tab>,
     is_frame: bool,
+    /// The frame that it is, or the one that a worker is in.
+    frame: String,
+    /// The session that said it is there.
+    parent: String,
 }
 
 impl Routes {
@@ -231,6 +261,21 @@ impl Routes {
         self.children
             .retain(|_, child| !Arc::ptr_eq(&child.tab, &tab));
         Some(tab)
+    }
+
+    /// Take away a child session and those that came with it.
+    fn remove_child(&mut self, session: &str) -> Vec<(String, Arc<Tab>)> {
+        let mut gone: Vec<(String, Arc<Tab>)> = (self.children.remove(session).into_iter())
+            .map(|child| (session.to_owned(), child.tab))
+            .collect();
+        let inside: Vec<String> = (self.children.iter())
+            .filter(|(_, child)| child.parent == session)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in inside {
+            gone.extend(self.remove_child(&session));
+        }
+        gone
     }
 
     /// Take the replies that a session still owes.
@@ -312,14 +357,26 @@ impl Chrome {
         params: Value,
     ) -> impl Future<Output = Reply> + Send + use<> {
         let receiver = self.begin(session, method, params);
-        async move { receiver.await.unwrap_or_else(|_| Err(quit())) }
+        received(receiver)
     }
 
-    fn begin(
+    /// Send a command, whose answer [`received`] awaits.
+    pub(super) fn begin(
         &self,
         session: Option<&str>,
         method: &'static str,
         params: Value,
+    ) -> oneshot::Receiver<Reply> {
+        self.begin_with(session, method, params, None, Gone::default())
+    }
+
+    fn begin_with(
+        &self,
+        session: Option<&str>,
+        method: &'static str,
+        params: Value,
+        undo: Option<Undo>,
+        gone: Gone,
     ) -> oneshot::Receiver<Reply> {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut message = json!({ "id": id, "method": method, "params": params });
@@ -336,12 +393,15 @@ impl Chrome {
                 method,
                 session: session.map(str::to_owned),
                 sender,
+                undo,
+                gone,
             },
         );
         let sent = self.commands.send(message).is_ok();
         // Quitting drops every pending reply, which may have happened before this one was added.
         if !sent || self.has_quit() {
-            self.routes().replies.remove(&id);
+            let unanswered = self.routes().replies.remove(&id);
+            drop(unanswered);
         }
         receiver
     }
@@ -387,31 +447,35 @@ impl Chrome {
         limited(method, self.send(None, method, params)).await
     }
 
-    /// Send a command that makes a context or a target. What it makes goes again when nobody takes the
-    /// answer, such as when the test that asked for it ended.
-    pub(super) async fn make(self: &Arc<Self>, method: &'static str, params: Value) -> Reply {
+    /// Send a command that makes something, which `undo` takes away when nobody takes the answer, such as when
+    /// the test that asked for it ended.
+    pub(super) async fn make(
+        self: &Arc<Self>,
+        session: Option<&str>,
+        method: &'static str,
+        params: Value,
+        undo: Undo,
+    ) -> Reply {
         let mut making = Making {
             chrome: Arc::clone(self),
-            method,
-            answer: self.begin(None, method, params),
+            session: session.map(str::to_owned),
+            undo,
+            answer: self.begin_with(session, method, params, Some(undo), Gone::default()),
         };
         (&mut making.answer).await.unwrap_or_else(|_| Err(quit()))
-    }
-
-    /// Take away what a command made.
-    fn undo(&self, method: &str, made: &Value) {
-        let (undo, name) = match method {
-            "Target.createBrowserContext" => ("Target.disposeBrowserContext", "browserContextId"),
-            "Target.createTarget" => ("Target.closeTarget", "targetId"),
-            _ => return,
-        };
-        drop(self.send(None, undo, json!({ name: made[name] })));
     }
 
     fn receive(&self, mut message: Value) {
         if let Some(id) = message["id"].as_u64() {
             let pending = self.routes().replies.remove(&id);
-            if let Some(Pending { method, sender, .. }) = pending {
+            if let Some(Pending {
+                method,
+                session,
+                sender,
+                undo,
+                gone,
+            }) = pending
+            {
                 let answer = match message["error"]["message"].as_str() {
                     Some(error) => Err(Error::Protocol {
                         method,
@@ -419,9 +483,10 @@ impl Chrome {
                     }),
                     None => Ok(message["result"].take()),
                 };
-                if let Err(Ok(made)) = sender.send(answer) {
-                    self.undo(method, &made);
+                if let (Err(Ok(made)), Some(undo)) = (sender.send(answer), undo) {
+                    undo(self, session.as_deref(), &made);
                 }
+                drop(gone);
             }
             return;
         }
@@ -436,36 +501,59 @@ impl Chrome {
             }
             return;
         };
-        let (tab, is_child) = {
+        let (tab, source) = {
             let routes = self.routes();
             match (routes.tabs.get(session), routes.children.get(session)) {
-                (Some(tab), _) => (Arc::clone(tab), false),
-                (None, Some(child)) => (Arc::clone(&child.tab), true),
+                (Some(tab), _) => (Arc::clone(tab), Source::default()),
+                (None, Some(child)) => {
+                    let source = Source {
+                        session: Some(session.to_owned()),
+                        frame: child.frame.clone(),
+                    };
+                    (Arc::clone(&child.tab), source)
+                }
                 (None, None) => return,
             }
         };
         match event {
-            "Target.attachedToTarget" => self.attach_child(&message["params"], &tab),
+            "Target.attachedToTarget" => {
+                self.attach_child(session, &source, &message["params"], &tab);
+            }
             "Target.detachedFromTarget" => {
                 let child = message["params"]["sessionId"].as_str().unwrap_or_default();
-                let owed = {
+                let (is_frame, gone, owed) = {
                     let mut routes = self.routes();
-                    routes.children.remove(child);
-                    routes.owed(child)
+                    let is_frame = (routes.children.get(child)).is_some_and(|child| child.is_frame);
+                    let gone = routes.remove_child(child);
+                    let owed: Vec<_> = (gone.iter())
+                        .flat_map(|(session, _)| routes.owed(session))
+                        .collect();
+                    (is_frame, Gone(gone), owed)
                 };
                 drop(owed);
+                // One that came back to the process of the page says so after this. As Playwright, wait for
+                // what the page says until it answers.
+                if is_frame {
+                    let nothing = json!({});
+                    drop(self.begin_with(Some(session), "Page.enable", nothing, None, gone));
+                }
             }
             // The rest of what a child says is about its own documents, not about the tab's.
-            _ if is_child => {
+            _ if source.session.is_some() => {
                 if [
                     "Runtime.consoleAPICalled",
                     "Runtime.exceptionThrown",
                     "Log.entryAdded",
                     "Page.frameNavigated",
+                    "Page.frameAttached",
+                    "Page.frameDetached",
+                    "Network.requestWillBeSent",
+                    "Network.loadingFinished",
+                    "Network.loadingFailed",
                 ]
                 .contains(&event)
                 {
-                    tab.receive(event, &message["params"]);
+                    tab.receive(&source, event, &message["params"]);
                 }
             }
             // Playwright dismisses the dialogs that nobody listens to.
@@ -489,13 +577,13 @@ impl Chrome {
                 }),
             )),
             "Inspector.targetCrashed" => self.end_session(session, "it crashed"),
-            _ => tab.receive(event, &message["params"]),
+            _ => tab.receive(&source, event, &message["params"]),
         }
     }
 
     /// Hear what a worker, or a frame in another process, writes and throws. It waits for this before it
     /// runs anything, as with Playwright.
-    fn attach_child(&self, params: &Value, tab: &Arc<Tab>) {
+    fn attach_child(&self, parent: &str, source: &Source, params: &Value, tab: &Arc<Tab>) {
         let Some(session) = params["sessionId"].as_str() else {
             return;
         };
@@ -505,12 +593,26 @@ impl Chrome {
                 drop(self.send(Some(session), method, json!({})));
             }
         }
-        let child = Inner {
-            tab: Arc::clone(tab),
-            is_frame,
-        };
+        let target = &params["targetInfo"];
         {
-            let state = tab.state();
+            let mut state = tab.state();
+            let within = [target["parentFrameId"].as_str(), Some(&source.frame)];
+            let within = (within.into_iter().flatten())
+                .find(|frame| state.frames.contains_key(*frame))
+                .map_or_else(|| state.frame.clone(), str::to_owned);
+            let frame = if is_frame {
+                let frame = target["targetId"].as_str().unwrap_or_default();
+                state.settle(frame, Some(within), &Some(session.to_owned()));
+                frame.to_owned()
+            } else {
+                within
+            };
+            let child = Inner {
+                tab: Arc::clone(tab),
+                is_frame,
+                frame,
+                parent: parent.to_owned(),
+            };
             self.routes().children.insert(session.to_owned(), child);
             for setting in &state.settings {
                 if is_frame || setting.is_for_workers() {
@@ -545,6 +647,11 @@ pub(super) fn children() -> Value {
     })
 }
 
+/// The answer to a command that [`Chrome::begin`] sent.
+pub(super) async fn received(answer: oneshot::Receiver<Reply>) -> Reply {
+    answer.await.unwrap_or_else(|_| Err(quit()))
+}
+
 fn quit() -> Error {
     Error::Chrome("Chrome quit".into())
 }
@@ -562,7 +669,8 @@ pub(super) async fn limited<T>(
 /// The answer to [`Chrome::make`], which is undone if it came and nobody took it.
 struct Making {
     chrome: Arc<Chrome>,
-    method: &'static str,
+    session: Option<String>,
+    undo: Undo,
     answer: oneshot::Receiver<Reply>,
 }
 
@@ -571,7 +679,7 @@ impl Drop for Making {
         // One that comes from now on is undone by who receives it.
         self.answer.close();
         if let Ok(Ok(made)) = self.answer.try_recv() {
-            self.chrome.undo(self.method, &made);
+            (self.undo)(&self.chrome, self.session.as_deref(), &made);
         }
     }
 }

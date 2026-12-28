@@ -463,6 +463,38 @@ pub const CASES: &[Case] = &[
     ),
     ("unknown: place", "<p>A</p><b>B</b>", "hidden p:near(i)"),
     ("unknown: capture", "<p>A</p>", "hidden *css=i >> b"),
+    ("unknown: end of a comment", "<p>A</p>", "hidden -->b"),
+    ("unknown: no letter", "<p>A</p>", "hidden .a\\0"),
+    (
+        "unknown: a sign that is escaped",
+        "<p>A</p>",
+        "hidden p, .\\-",
+    ),
+    (
+        "unknown: no letter in a text",
+        "<p>A</p>",
+        "hidden p[title=\"\\0\"]",
+    ),
+    (
+        "letters by their number",
+        KNOWN,
+        "ids #\\6c 1\nids #\\00006c1\nids li[class=\"\\61\"]",
+    ),
+    (
+        "css: places among the elements of a list",
+        KNOWN,
+        "ids li:nth-child(1 of .a, :not(.a))\nids li:nth-child(2 of .a, #l4)\nids li:nth-last-child(odd of :is(.a, #l2))\nids :nth-child(1 of form > input, ul > li.a)\nids li:nth-child(1 of :has(b), #l3):visible\nids li:nth-child(even of li:nth-child(n + 2 of li))\nids ul:has(> :nth-child(1 of #l4))\nids li:nth-child(1 of #l2) + li",
+    ),
+    (
+        "unknown: Playwright's own class among the elements of a list",
+        "<ul><li>A</li></ul>",
+        "hidden li:nth-child(1 of :visible)",
+    ),
+    (
+        "unknown: Playwright's own text among the elements of a list",
+        "<ul><li>A</li></ul>",
+        "hidden li:nth-last-child(1 of li:has-text(\"B\"))",
+    ),
 ];
 
 /// Selectors that Playwright takes and this engine refuses, so that a mistake can't pass for an absence.
@@ -472,6 +504,8 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
     ("unknown: visible", "[]", "Selector []"),
     ("unknown: filter in front", "[]", "Selector []"),
     ("unknown: text= of a given text", "[]", "Selector []"),
+    ("unknown: no letter", "[]", "Selector []"),
+    ("unknown: no letter in a text", "[]", "Selector []"),
     // Not covered.
     ("unknown: place", "[]", "Selector []"),
     ("unknown: capture", "[]", "Selector []"),
