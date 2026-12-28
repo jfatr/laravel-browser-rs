@@ -51,8 +51,6 @@ pub(super) struct State {
     pub(super) closed: Option<String>,
     /// The origins of the documents that any frame showed.
     pub(super) origins: Vec<String>,
-    /// What the test set in the tab, for its workers and its frames in another process.
-    pub(super) settings: Vec<Setting>,
     /// The frames that this session has, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
     /// Whether a frame went to another process, where this session can't follow it.
@@ -63,6 +61,8 @@ pub(super) struct State {
     pub(super) heard: Vec<(String, String)>,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
+    /// What the test set in the tab, for its workers and its frames in another process.
+    pub(super) settings: Vec<Setting>,
 }
 
 /// How long a frame asks for nothing before Playwright says that its network is idle.
@@ -162,7 +162,7 @@ pub(super) struct Setting {
 
 impl Setting {
     pub(super) fn is_for_workers(&self) -> bool {
-        self.method.starts_with("Network.")
+        self.method.starts_with("Network.") || self.method == "Emulation.setUserAgentOverride"
     }
 }
 
@@ -274,6 +274,7 @@ impl State {
                 let id = text(&params["frame"]["id"]);
                 if id == self.frame {
                     self.has_far_frames = false;
+                    self.frames.retain(|frame, _| *frame == id);
                 }
                 let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
                 (self.frames.entry(id))

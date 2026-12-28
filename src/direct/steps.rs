@@ -55,7 +55,7 @@ impl Page {
         let to = self.point_of(to, deadline).await?;
         self.tab.state().dragged = None;
         self.act("watchDrag", json!({})).await?;
-        self.send("Input.setInterceptDrags", json!({ "enabled": true }))
+        self.ask("Input.setInterceptDrags", json!({ "enabled": true }))
             .await?;
         let moved = self
             .input(vec![self.mouse("mouseMoved", &to, "left", 1)])
@@ -79,7 +79,7 @@ impl Page {
             Ok(false) => Ok(None),
             Err(error) => Err(error),
         };
-        self.send("Input.setInterceptDrags", json!({ "enabled": false }))
+        self.ask("Input.setInterceptDrags", json!({ "enabled": false }))
             .await?;
         let Some(data) = data? else {
             return self
@@ -184,7 +184,7 @@ impl Page {
     /// Whether `source` can be read as an expression, a function included. Nothing of it runs.
     pub async fn is_expression(&self, source: &str) -> Result<bool, Error> {
         let compiled = json!({ "expression": format!("({source}\n)"), "sourceURL": "", "persistScript": false });
-        let compiled = self.send("Runtime.compileScript", compiled).await?;
+        let compiled = self.ask("Runtime.compileScript", compiled).await?;
         Ok(compiled["exceptionDetails"].is_null())
     }
 
@@ -269,7 +269,7 @@ impl Page {
             let evaluated = json!({
                 "expression": script, "uniqueContextId": world,
             });
-            let reply = self.send("Runtime.evaluate", evaluated).await?;
+            let reply = self.ask("Runtime.evaluate", evaluated).await?;
             if !reply["exceptionDetails"].is_null() {
                 return Err(Error::Script(thrown(&reply["exceptionDetails"])));
             }
@@ -284,7 +284,7 @@ impl Page {
 
     /// Give each document a function `name` that takes a text and tells it to [`heard`](Self::heard).
     pub async fn listen(&self, name: &str) -> Result<(), Error> {
-        self.send("Runtime.addBinding", json!({ "name": name }))
+        self.ask("Runtime.addBinding", json!({ "name": name }))
             .await
             .map(drop)
     }
@@ -301,7 +301,7 @@ impl Page {
     /// The size of the window, on the device that the context has.
     pub async fn set_viewport(&self, width: u32, height: u32) -> Result<(), Error> {
         let device = self.options.device.clone().unwrap_or_default();
-        self.send(
+        self.ask(
             "Emulation.setDeviceMetricsOverride",
             metrics((width, height), &device),
         )

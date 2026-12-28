@@ -393,11 +393,12 @@ impl Context {
             done.await?;
         }
         for (method, params) in options.commands() {
-            chrome.send(Some(&session), method, params.clone()).await?;
-            // The size is the window's, and the rest is of its frames too.
-            if method != "Emulation.setDeviceMetricsOverride" {
+            // The size is of the page, and its requests are counted without those of other processes.
+            if !["Emulation.setDeviceMetricsOverride", "Network.enable"].contains(&method) {
+                let params = params.clone();
                 tab.state().keep(Setting { method, params });
             }
+            chrome.send(Some(&session), method, params).await?;
         }
         if !options.permissions.is_empty() {
             let granted =

@@ -108,8 +108,7 @@ pub enum Ready {
 
 impl Ready {
     /// Chrome's name of the event. `commit` can come before the document is shown.
-    pub(super) fn is_met(self, state: &super::tab::State) -> bool {
-        let seen = &state.lifecycle;
+    pub(super) fn is_met(self, seen: &std::collections::HashSet<String>) -> bool {
         match self {
             Self::Commit => true,
             Self::DomContentLoaded => seen.contains("DOMContentLoaded"),
@@ -242,7 +241,7 @@ impl Page {
     }
 
     /// Send a command that is no step of its own, and wait for its answer as long as a step does.
-    async fn ask(&self, method: &'static str, params: Value) -> Result<Value, Error> {
+    pub(super) async fn ask(&self, method: &'static str, params: Value) -> Result<Value, Error> {
         let limit = self.timeout();
         tokio::time::timeout(limit + MARGIN, self.send(method, params))
             .await
@@ -449,7 +448,7 @@ impl Page {
                 return self.tab.quiet().await;
             }
             self.tab
-                .wait(|state| ready.is_met(state).then_some(()))
+                .wait(|state| ready.is_met(&state.lifecycle).then_some(()))
                 .await
         };
         tokio::time::timeout(limit, reached)
@@ -486,7 +485,7 @@ impl Page {
                 .await??;
             // Within the document too, which may still be loading.
             self.tab
-                .wait(|state| Ready::Load.is_met(state).then_some(()))
+                .wait(|state| Ready::Load.is_met(&state.lifecycle).then_some(()))
                 .await
         };
         let limit = self.navigation_timeout();
@@ -517,7 +516,6 @@ impl Page {
         limit: Duration,
     ) -> Result<(), Error> {
         let is_followed = ready == Ready::NetworkIdle && self.options.follows_network;
-        let first = if is_followed { Ready::Commit } else { ready };
         let before = self.tab.state().before();
         let loaded = async {
             let reply = self.send(method, params).await?;
@@ -545,14 +543,12 @@ impl Page {
                 })
                 .await??;
             // The page may have gone on to another document since, which is the one to wait for then.
-            self.tab
-                .wait(|state| first.is_met(state).then_some(()))
-                .await?;
-            if is_followed && loader.is_some() {
-                self.tab.quiet().await
-            } else {
-                Ok(())
+            if is_followed {
+                return self.tab.quiet().await;
             }
+            self.tab
+                .wait(|state| ready.is_met(&state.lifecycle).then_some(()))
+                .await
         };
         match tokio::time::timeout(or_forever(limit), loaded).await {
             Ok(result) => result,
