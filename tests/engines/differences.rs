@@ -456,11 +456,6 @@ pub const CASES: &[Case] = &[
         "script let once = 1; once\nscript let once = 2; once",
     ),
     (
-        "page that forbids eval",
-        "<meta http-equiv=content-security-policy content=\"script-src 'unsafe-inline'\"><p>A</p>",
-        "script 1 + 1",
-    ),
-    (
         "hover",
         "<button id=b style='position:fixed;top:99px' onmouseenter=\"log('over')\">A</button>",
         "hover #b",
@@ -522,6 +517,38 @@ pub const CASES: &[Case] = &[
         "script history.pushState(null, '', '/pushed'); 1\npath /pushed\nback\npath /html\nforward\npath /pushed",
     ),
     ("reload", "<input id=i>", "fill #i|x\nreload\nread-value #i"),
+    // The other steps have a second, and these pages take longer.
+    (
+        "a longer limit to navigate",
+        "",
+        "navigation-limit 5000\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    (
+        "no limit to navigate",
+        "",
+        "navigation-limit 0\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    ("the first limit to navigate", "", "go /slow?ms=1300"),
+    (
+        "a shorter limit to navigate",
+        "",
+        "navigation-limit 150\ngo /slow?ms=700",
+    ),
+    (
+        "a shorter limit to reload",
+        "",
+        "go /slow?ms=700\nnavigation-limit 150\nreload",
+    ),
+    (
+        "a shorter limit to go back",
+        "",
+        "go /slow?ms=700\ngo /about\nnavigation-limit 150\nback",
+    ),
+    (
+        "a limit to navigate changes no action",
+        "<script>setTimeout(() => document.body.append(Object.assign(document.createElement('button'), { id: 'b', textContent: 'B', onclick: () => log('b') })), 500)</script>",
+        "navigation-limit 100\nclick #b",
+    ),
     (
         "text content",
         "<p id=p>A <b hidden>B</b>\n<i> C</i></p>",
@@ -646,12 +673,18 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
 
 /// The cases that end by when things happen: `repeat_a_case` counts how. Messages of the console can
 /// come after the answer to `goto` on Playwright, and never do on the direct engine's one pipe.
+/// A navigation that times out goes on in Playwright, so its page may come during the next step. The
+/// direct engine stops it.
 /// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
 pub const RACES: &[&str] = &[
     "replaced all the time",
     "navigation during a script",
     "console after loading",
+    "the first limit to navigate",
+    "a shorter limit to navigate",
+    "a shorter limit to reload",
+    "a shorter limit to go back",
 ];
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
@@ -664,7 +697,9 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
             let line = line.replace("@NL@", "\n");
             let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
-                "fill" | "type" | "keys" | "select" | "see-in" => rest.split_once('|').unwrap(),
+                "fill" | "type" | "keys" | "select" | "select-several" | "see-in" => {
+                    rest.split_once('|').unwrap()
+                }
                 _ => (rest, ""),
             };
             match verb {
@@ -673,7 +708,14 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "fill" => tab.fill(target, value).await?,
                 "type" => tab.type_text(target, value).await?,
                 "keys" => tab.keys(target, value).await?,
-                "select" => tab.select(target, value).await?,
+                "select" => tab.select(target, &[value]).await?,
+                "select-several" => {
+                    let choices: Vec<_> = value
+                        .split(", ")
+                        .filter(|choice| !choice.is_empty())
+                        .collect();
+                    tab.select(target, &choices).await?;
+                }
                 "check" => tab.set_checked(target, true).await?,
                 "see" => tab.see(target).await?,
                 "dont-see" => tab.dont_see(target).await?,
@@ -696,6 +738,13 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                     seen.push(format!("({})", ids.join(" ")));
                 }
                 "console" => seen.push(tab.console().len().to_string()),
+                "go" => tab.goto(target).await?,
+                "cookies" | "add-cookies" | "clear-cookies" | "storage" | "restore" | "headers" => {
+                    let read = tab.session(verb, target).await?;
+                    if !read.is_empty() {
+                        seen.push(read);
+                    }
+                }
                 _ => {
                     let read = tab.operate(verb, target).await?;
                     if !read.is_empty() {

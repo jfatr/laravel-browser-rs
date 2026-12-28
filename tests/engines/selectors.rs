@@ -5,7 +5,30 @@ use super::differences::Case;
 const NAMES: &str = "<button id=exact>Save</button><button id=longer>Save all</button><button id=other>Safe</button>\
     <button id=lower>save</button><a id=link href=#>Save</a><div id=text>Save</div>";
 
+const KNOWN: &str = "<form><input id=i1 type=radio name=r checked><input id=i2 type=number min=1 max=5 value=3><input id=i3 type=number min=1 max=5 value=9><button id=b1 name=save>Save</button></form><details id=d1 open><summary>S</summary></details><details id=d2></details><p id=p1 lang=es dir=rtl>Uno</p><p id=p2 lang=es-MX>Dos</p><ul><li id=l1 class=a>A</li><li id=l2>B</li><li id=l3 class=a>C</li><li id=l4>D</li></ul><b id=x1 data-testid=row:1></b><b id=x2 data-testid='row 1'></b><b id=x3 data-test=a.b></b><b id=x4 data-test-id=a/b></b><b id=a:b></b><a id=a1 href=/panel title='Open it'>Panel</a><label>User name <input id=i4 placeholder='Your name'></label>";
+
 pub const CASES: &[Case] = &[
+    // --- What browser-selectors.php of laravel-testing-rs admits ----------------------------------
+    (
+        "css: states and places that the browser knows",
+        KNOWN,
+        "ids input:default\nids input:in-range\nids input:out-of-range\nids input:autofill\nids input:user-invalid\nids input:user-valid\nids details:open\nids details:modal\nids p:lang(es)\nids p:lang(es-MX)\nids p:dir(rtl)\nids li:nth-child(2 of .a)\nids li:nth-last-child(1 of li.a)\nids a:visited",
+    ),
+    (
+        "css: names of the browser in any case",
+        KNOWN,
+        "ids li:nth-child(2N)\nids li:nth-child(EVEN)\nids LI:FIRST-CHILD\nids li:Nth-Child(2)\nids input:CHECKED",
+    ),
+    (
+        "attributes with any value",
+        KNOWN,
+        "ids data-testid=row:1\nids data-testid=row 1\nids data-test=a.b\nids data-test-id=a/b\nids id=a:b\nids data-testid=row:2",
+    ),
+    (
+        "expressions in every engine",
+        KNOWN,
+        "ids role=button[name=/^s/i]\nids internal:role=link[name=/^s/i]\nids internal:label=/user NAME/i\nids internal:label=/user NAME/\nids internal:attr=[title=/^open/i]\nids internal:attr=[placeholder=/name$/]\nids internal:testid=[data-testid=/row.1/]\nids li >> internal:has-text=/^(a|b)$/i\nids internal:text=/^d(os)?$/i\nids p >> internal:has-not-text=/u/i",
+    ),
     // --- A button by its name --------------------------------------------------------------------
     (
         "role: part of a name, in any case",

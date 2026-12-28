@@ -23,10 +23,11 @@ impl Upload {
         let failed = |error: std::io::Error| refuse(&error.to_string());
         let whole = std::path::absolute(path).map_err(failed)?;
         // Chrome takes any path, and gives the page no file when it can't read it.
-        let mut file = std::fs::File::open(&whole).map_err(failed)?;
-        if !file.metadata().map_err(failed)?.is_file() {
+        // Opening a named pipe would wait for somebody to write to it.
+        if !std::fs::metadata(&whole).map_err(failed)?.is_file() {
             return Err(refuse("it isn't a file"));
         }
+        let mut file = std::fs::File::open(&whole).map_err(failed)?;
         let name = path.file_name().and_then(|name| name.to_str());
         let name = name
             .ok_or_else(|| refuse("its name isn't text"))?

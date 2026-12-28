@@ -185,7 +185,7 @@ globalThis.__direct ??= (() => {
       if (state === 'visible' && !isVisible(element)) return 'element is not visible';
       if (state === 'enabled' && isDisabled(controlOf(element))) return 'element is not enabled';
       if (state === 'editable' && isReadonly(controlOf(element))) return 'element is not editable';
-      if (state === 'interactive' && closest(element, '[inert]')) return 'element is inert';
+      if (state === 'interactive' && closest(controlOf(element), '[inert]')) return 'element is inert';
     }
     return null;
   };
@@ -283,7 +283,14 @@ globalThis.__direct ??= (() => {
     element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
-  const shownText = (element) => normalize(element.innerText ?? element.textContent);
+  // An assertion reads text as playwright-rs does: only white space counts for nothing, not the invisible
+  // letters that a selector leaves out too.
+  const collapsed = (text) => text.split(/[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/).filter(Boolean).join(' ');
+  const innerText = (element) => element.innerText ?? fail('element', 'Node is not an HTMLElement');
+  const valueOf = (element) => {
+    const control = controlOf(element);
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(control.nodeName) ? control.value : fail('element', 'Node is not an <input>, <textarea> or <select> element');
+  };
 
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
@@ -330,7 +337,7 @@ globalThis.__direct ??= (() => {
       waiting(
         `fill ${selector}`,
         timeout,
-        strictly(selector, ['visible', 'enabled', 'editable'], (element) => {
+        strictly(selector, ['visible', 'enabled', 'editable', 'interactive'], (element) => {
           const control = editable(element);
           if (control instanceof HTMLInputElement && !typed.includes(control.type)) {
             if (!setDirectly.includes(control.type)) fail('element', `Input of type "${control.type}" cannot be filled`);
@@ -369,7 +376,7 @@ globalThis.__direct ??= (() => {
       waiting(
         `select ${selector}`,
         timeout,
-        strictly(selector, ['visible', 'enabled'], (element) => {
+        strictly(selector, ['visible', 'enabled', 'interactive'], (element) => {
           const control = controlOf(element);
           if (!(control instanceof HTMLSelectElement)) fail('element', 'Element is not a <select> element');
           let left = [...choices];
@@ -385,7 +392,7 @@ globalThis.__direct ??= (() => {
             }
           }
           if (left.length > 0) return 'did not find some options';
-          if (chosen.some((option) => option.matches(':disabled'))) return 'option being selected is not enabled';
+          if (chosen.some(isDisabled)) return 'option being selected is not enabled';
           control.focus();
           control.value = undefined;
           for (const option of chosen) option.selected = true;
@@ -437,12 +444,12 @@ globalThis.__direct ??= (() => {
         timeout,
         strictly(selector, [], (element) => {
           const read = {
-            text: () => element.innerText ?? fail('element', 'Node is not an HTMLElement'),
+            text: () => innerText(element),
             content: () => element.textContent,
             html: () => element.innerHTML,
             indeterminate: () => element.indeterminate === true && !element.checked,
             attribute: () => element.getAttribute(name),
-            value: () => ('value' in controlOf(element) ? controlOf(element).value : fail('element', 'Node is not an <input>, <textarea> or <select> element')),
+            value: () => valueOf(element),
             checked: () => isChecked(element),
             enabled: () => !isDisabled(controlOf(element)),
           }[what];
@@ -458,18 +465,18 @@ globalThis.__direct ??= (() => {
       if (found.length > 0) return `[name=${JSON.stringify(name)}]`;
       return `internal:text=${JSON.stringify(name)}s`;
     },
-    texts: ({ selector }) => find(selector).map((element) => element.innerText ?? element.textContent),
+    texts: ({ selector }) => find(selector).map((element) => element.innerText ?? ''),
     visible: ({ selector }) => {
       const element = only(selector);
       return element !== null && isVisible(element);
     },
     expectText: ({ selector, text, not, timeout }) => {
-      const wanted = normalize(text);
+      const wanted = collapsed(text);
       return waiting(
         `expected ${selector} ${not ? 'not ' : ''}to contain ${JSON.stringify(wanted)}`,
         timeout,
         strictly(selector, [], (element) => {
-          const shown = shownText(element);
+          const shown = collapsed(innerText(element));
           return shown.includes(wanted) !== not ? {} : `but its text was ${JSON.stringify(shown.slice(0, 200))}`;
         }),
         'assertion',
@@ -502,8 +509,7 @@ globalThis.__direct ??= (() => {
         `expected ${selector} to have ${what} ${JSON.stringify(wanted)}`,
         timeout,
         strictly(selector, [], (element) => {
-          const control = controlOf(element);
-          const actual = { value: () => control.value, checked: () => isChecked(element), enabled: () => !isDisabled(control) }[what]();
+          const actual = { value: () => valueOf(element), checked: () => isChecked(element), enabled: () => !isDisabled(controlOf(element)) }[what]();
           return actual === wanted ? {} : `but it was ${JSON.stringify(actual)}`;
         }),
         'assertion',
