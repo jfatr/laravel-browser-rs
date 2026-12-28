@@ -246,11 +246,18 @@ impl Page {
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
     /// No operation acts on the page before it answers, except `fill` and `select`, which would
     /// have acted on a document that's gone.
-    async fn run(
+    async fn run(&self, operation: &str, argument: Value, limit: Duration) -> Result<Value, Error> {
+        self.run_until(operation, argument, limit, limit + MARGIN)
+            .await
+    }
+
+    /// The same, for a page that may take until `answer` to say what it saw within `limit`.
+    async fn run_until(
         &self,
         operation: &str,
         mut argument: Value,
         limit: Duration,
+        answer: Duration,
     ) -> Result<Value, Error> {
         let deadline = Instant::now() + limit;
         let attempt = async {
@@ -271,6 +278,9 @@ impl Page {
                     .await;
                 match reply {
                     Err(error) if is_replaced(&error) => {
+                        if Instant::now() >= deadline {
+                            return Err(late(&format!("{operation}, the page left"), limit));
+                        }
                         self.forget(&world);
                     }
                     // The step did nothing yet.
@@ -285,9 +295,9 @@ impl Page {
                 }
             }
         };
-        let reply = tokio::time::timeout(limit + MARGIN, attempt)
+        let reply = tokio::time::timeout(answer, attempt)
             .await
-            .map_err(|_| late(&format!("{operation}, the page didn't answer"), limit))??;
+            .map_err(|_| late(&format!("{operation}, the page didn't answer"), answer))??;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
@@ -318,8 +328,13 @@ impl Page {
         self.run(operation, argument, self.options.timeout).await
     }
 
+    /// An assertion looks for the last time once its time is over. A page that is busy just then, as one that
+    /// renders on a loaded machine is, has the time of an action to answer: Playwright waits for the look that
+    /// it began, too.
     async fn expect(&self, operation: &str, argument: Value) -> Result<(), Error> {
-        self.run(operation, argument, self.options.assertion_timeout)
+        let limit = self.options.assertion_timeout;
+        let answer = limit.max(self.options.timeout) + MARGIN;
+        self.run_until(operation, argument, limit, answer)
             .await
             .map(drop)
     }

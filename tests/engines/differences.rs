@@ -603,21 +603,23 @@ pub const CASES: &[Case] = &[
         "<div style='height:2000px;background:linear-gradient(red,blue)'>A</div>",
         "script scrollTo(0, 500)\npicture window",
     ),
+    // While it loads, Chrome sometimes says 0 for `outerWidth`, on either engine.
     (
         "size of the window",
-        "<script>log([innerWidth, outerWidth, outerHeight, screen.width, screen.availHeight])</script>",
+        "<script>log([innerWidth, innerHeight, screen.width, screen.availHeight])</script>",
         concat!("script ", size!()),
     ),
     (
         "size of the window once it changes",
-        "<script>addEventListener('resize', () => log([innerWidth, innerHeight, outerWidth, outerHeight, screen.width]))</script>",
+        "<script>addEventListener('resize', () => document.getElementById('log').textContent = [innerWidth, innerHeight, outerWidth, outerHeight, screen.width])</script>",
         concat!(
             "resize 1728x1117\nscript ",
             size!(),
             "\nresize 500x900\nscript ",
             size!(),
             "\nresize 500x900\nresize 1280x720\nscript ",
-            size!()
+            size!(),
+            "\nscript new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(1))))"
         ),
     ),
     (

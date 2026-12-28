@@ -117,6 +117,45 @@ switch ($path) {
         usleep((int) ($_GET['ms'] ?? 0) * 1000);
         $page('Slow', '<p>Slow page</p>');
         break;
+    case '/renders':
+        // Pages that show their text late: as a framework does, in many small steps or in one long one, after a
+        // request, or after some time.
+        $page('Late', <<<'HTML'
+            <main id="app">Loading</main>
+            <script>
+              const app = document.getElementById('app');
+              const row = (at) => `<section class="card"><h3>Row ${at}</h3><p>Some <b>text</b> of ${at}</p><button>Open</button></section>`;
+              const done = () => { app.insertAdjacentHTML('beforeend', '<p>All done</p>'); window.rendered = performance.now() };
+              const ways = {
+                rows: () => {
+                  let at = 0;
+                  const { port1, port2 } = new MessageChannel();
+                  port1.onmessage = () => {
+                    app.insertAdjacentHTML('beforeend', row(at));
+                    if (++at < 1500) port2.postMessage(0); else done();
+                  };
+                  port2.postMessage(0);
+                },
+                tree: () => setTimeout(() => {
+                  const end = performance.now() + 400;
+                  let html = '';
+                  for (let at = 0; performance.now() < end; at++) html = Array.from({ length: 200 }, (_, one) => row(at + one)).join('');
+                  app.innerHTML = html;
+                  done();
+                }, 50),
+                request: async () => { for (let at = 0; at < 5; at++) await (await fetch('/slow?ms=60')).text(); done() },
+                // Busy from 400 ms on, for longer than an assertion waits. It shows its text at the end, or a moment later.
+                busy: (until) => setTimeout(() => { while (performance.now() < until); done() }, 400),
+                after: (until) => setTimeout(() => { while (performance.now() < until); setTimeout(done, 200) }, 400),
+                timer: (at) => setTimeout(done, at || 300),
+                frames: () => { let left = 30; const next = () => (left-- > 0 ? requestAnimationFrame(next) : done()); next() },
+                idle: () => requestIdleCallback(() => requestIdleCallback(done)),
+              };
+              const [way, time] = location.search.slice(1).split('-');
+              ways[way](Number(time ?? 0));
+            </script>
+            HTML);
+        break;
     case '/nothing':
         http_response_code(204);
         break;

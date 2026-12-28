@@ -19,16 +19,25 @@ globalThis.__direct ??= (() => {
   const normalize = (text) => (text ?? '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
-  // such as a style sheet's animation or a field's value.
-  const change = (limit) =>
+  // such as a style sheet's animation or a field's value. Not before `rest`, though.
+  const change = (limit, rest) =>
     new Promise((resolve) => {
+      let [isRested, isChanged] = [rest <= 0, false];
       const done = () => {
         clearTimeout(timer);
+        clearTimeout(pause);
         observer.disconnect();
         resolve();
       };
-      const observer = new MutationObserver(done);
-      const timer = setTimeout(done, limit);
+      const observer = new MutationObserver(() => {
+        isChanged = true;
+        if (isRested) done();
+      });
+      const timer = setTimeout(done, Math.max(limit, rest));
+      const pause = isRested ? 0 : setTimeout(() => {
+        isRested = true;
+        if (isChanged) done();
+      }, rest);
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
     });
   // A hidden tab may never run an animation frame.
@@ -190,16 +199,22 @@ globalThis.__direct ??= (() => {
     return null;
   };
 
-  // Tries `attempt` until it gives something other than a reason to wait.
+  // Tries `attempt` until it gives something other than a reason to wait. A page that changes in many small
+  // steps, as a framework that renders does, would spend its time on our looks if one came after each step,
+  // and never finish. So after a look the page has twice the time that it took, up to 100 ms.
   const waiting = async (what, timeout, attempt, kind = 'timeout') => {
     const deadline = now() + timeout;
     for (let round = 0, reason = null; ; round++) {
-      const result = await attempt(round);
+      const start = now();
+      // What it waits for later, such as frames, takes nothing from the page.
+      const looking = attempt(round);
+      const rest = Math.min(2 * (now() - start), 100);
+      const result = await looking;
       if (typeof result !== 'string') return result;
       reason = result;
       const left = deadline - now();
       if (left <= 0) return fail(kind, `${what}: ${Math.round(timeout)} ms exceeded, ${reason}`);
-      await change(Math.min(left, 50));
+      await change(Math.min(left, 50), Math.min(left, rest));
     }
   };
 

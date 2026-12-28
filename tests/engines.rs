@@ -132,6 +132,43 @@ async fn the_size_of_the_first_document() {
     assert_eq!(sizes[0], sizes[1]);
 }
 
+/// While an assertion waits, a page that renders in many small steps has to get to its end, and one that is
+/// busy when the time is over is looked at once more. What comes later isn't seen on either engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assertion_lets_the_page_render() {
+    let server = &Server::start(4);
+    let limits = Limits {
+        assertion: std::time::Duration::from_secs(1),
+        ..Limits::default()
+    };
+    for (page, text, is_seen) in [
+        ("rows", "All done", None),
+        ("busy-2000", "All done", Some(true)),
+        ("busy-2000", "Not done", Some(false)),
+        ("after-2000", "All done", Some(false)),
+        ("timer-2000", "All done", Some(false)),
+    ] {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let limits = if is_seen.is_some() {
+                limits
+            } else {
+                Limits::default()
+            };
+            let tab = Tab::open(engine, &server.url, limits).await;
+            tab.goto(&format!("/renders?{page}")).await.unwrap();
+            let selector = format!("internal:text=\"{text}\"i >> visible=true >> nth=0");
+            let seen = tab.assert_visible(&selector, true).await;
+            assert_eq!(
+                seen.is_ok(),
+                is_seen.unwrap_or(true),
+                "{text} in {page} on {}: {seen:?}",
+                engine.name()
+            );
+            tab.close().await;
+        }
+    }
+}
+
 /// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
@@ -159,5 +196,65 @@ async fn repeat_a_case() {
             *counts.entry(outcome).or_insert(0) += 1;
         }
         println!("{}: {counts:?}", engine.name());
+    }
+}
+
+/// How long a text that comes late takes to be seen, with other work on the machine:
+/// `LATE_PAGE=rows LATE_RUNS=100 LATE_WORKERS=4 LATE_LOAD=8`. `LATE_LOAD` is how many processes keep it busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures"]
+async fn a_text_that_comes_late() {
+    use futures_util::StreamExt as _;
+    use std::time::Instant;
+
+    let read = |name: &str, or: usize| {
+        std::env::var(name).map_or(or, |value| value.parse().expect("a number"))
+    };
+    let (runs, workers) = (read("LATE_RUNS", 100), read("LATE_WORKERS", 4));
+    let pages = std::env::var("LATE_PAGE").unwrap_or_else(|_| "rows,tree,request,timer".into());
+    let server = &Server::start(workers.max(2));
+    let mut load: Vec<_> = (0..read("LATE_LOAD", 0))
+        .map(|_| {
+            let mut busy = std::process::Command::new("/bin/sh");
+            busy.args(["-c", "while :; do :; done"]).spawn().unwrap()
+        })
+        .collect();
+    for page in pages.split(',') {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let mut took: Vec<(bool, f64, f64)> = futures_util::stream::iter(0..runs)
+                .map(|_| async move {
+                    let tab = Tab::open(engine, &server.url, Limits::default()).await;
+                    tab.goto(&format!("/renders?{page}")).await.unwrap();
+                    let loaded = Instant::now();
+                    let text = "internal:text=\"All done\"i >> visible=true >> nth=0";
+                    let seen = tab.assert_visible(text, true).await.is_ok();
+                    let waited = loaded.elapsed().as_secs_f64() * 1000.0;
+                    let rendered = tab.script("window.rendered ?? -1").await;
+                    let rendered = rendered.ok().and_then(|at| at.as_f64()).unwrap_or(-1.0);
+                    tab.close().await;
+                    (seen, waited, rendered)
+                })
+                .buffer_unordered(workers)
+                .collect()
+                .await;
+            took.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let missed = took.iter().filter(|(seen, ..)| !seen).count();
+            let at = |part: usize| took[(took.len() - 1) * part / 100].1;
+            let mut rendered: Vec<f64> = took.iter().map(|(.., at)| *at).collect();
+            rendered.sort_by(f64::total_cmp);
+            println!(
+                "{page} {}: {missed} of {runs} not seen; waited {:.0} ms (p90 {:.0}, most {:.0}); the page rendered at {:.0} (most {:.0})",
+                engine.name(),
+                at(50),
+                at(90),
+                at(100),
+                rendered[rendered.len() / 2],
+                rendered[rendered.len() - 1],
+            );
+        }
+    }
+    for busy in &mut load {
+        busy.kill().unwrap();
+        busy.wait().unwrap();
     }
 }
