@@ -4,6 +4,7 @@
 pub mod differences;
 pub mod scenarios;
 pub mod selectors;
+pub mod sessions;
 pub mod uploads;
 
 use std::cell::RefCell;
@@ -867,6 +868,22 @@ impl Tab {
         };
         cookies.sort();
         Ok(cookies)
+    }
+
+    /// The operations on the session of the context, by the name of its step. `@` is the server.
+    pub async fn session(&self, verb: &str, target: &str) -> Step<String> {
+        let (target, base) = (target.to_owned(), self.base.clone());
+        let read = match &*self.driver {
+            Driver::Playwright { context, .. } => {
+                let (context, verb) = (context.clone(), verb.to_owned());
+                laravel_browser::run(async move {
+                    sessions::playwright(&context, &verb, &target, &base).await
+                })
+                .await?
+            }
+            Driver::Direct(context) => sessions::direct(context, verb, &target, &base).await?,
+        };
+        Ok(read.replace(&self.base, "@"))
     }
 
     pub fn url(&self) -> String {

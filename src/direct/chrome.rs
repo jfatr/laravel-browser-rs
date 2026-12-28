@@ -338,6 +338,17 @@ impl Chrome {
                     json!({ "accept": accept }),
                 ));
             }
+            // Only the tabs that read and write the storage of an origin ask for this.
+            "Fetch.requestPaused" => drop(self.send(
+                Some(session),
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": message["params"]["requestId"], "responseCode": 200,
+                    "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+                    // <html></html>
+                    "body": "PGh0bWw+PC9odG1sPg==",
+                }),
+            )),
             "Inspector.targetCrashed" => self.end_session(session, "it crashed"),
             _ => tab.receive(event, &message["params"]),
         }

@@ -180,6 +180,25 @@ impl Page {
         self.tab.close("its context was dropped");
     }
 
+    pub(super) const fn timeout(&self) -> Duration {
+        self.options.timeout
+    }
+
+    /// The origins of the documents that the tab showed.
+    pub(super) fn origins(&self) -> Vec<String> {
+        self.tab.state().origins.clone()
+    }
+
+    pub(super) fn set_origins(&self, origins: Vec<String>) {
+        self.tab.state().origins = origins;
+    }
+
+    pub(super) async fn clear_cache(&self) -> Result<(), Error> {
+        self.send("Network.clearBrowserCache", json!({}))
+            .await
+            .map(drop)
+    }
+
     fn send(
         &self,
         method: &'static str,
@@ -893,6 +912,19 @@ impl Page {
         )
         .await
         .map(drop)
+    }
+
+    /// Send these headers with every later request of the tab, in the place of the ones given before.
+    pub async fn set_extra_headers(&self, headers: &[(String, String)]) -> Result<(), Error> {
+        let headers: serde_json::Map<String, Value> = headers
+            .iter()
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect();
+        self.send("Network.enable", json!({})).await?;
+        let headers = json!({ "headers": headers });
+        self.send("Network.setExtraHTTPHeaders", headers)
+            .await
+            .map(drop)
     }
 
     // --- What the page left -----------------------------------------------------------------------

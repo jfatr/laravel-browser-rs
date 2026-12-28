@@ -96,6 +96,15 @@ switch ($path) {
         setcookie('user', '', ['expires' => 1, 'path' => '/']);
         $redirect('/login');
         break;
+    case '/headers':
+        echo '<p id="log">'.htmlspecialchars(($_SERVER['HTTP_X_ROLE'] ?? 'none').' '.($_SERVER['HTTP_COOKIE'] ?? 'no cookies')).'</p>';
+        break;
+    case '/remember':
+        echo '<script>localStorage.setItem("role","admin");sessionStorage.setItem("tab","1")</script>';
+        break;
+    case '/remembered':
+        echo '<p id="log"></p><script>document.getElementById("log").textContent=JSON.stringify([{...localStorage},{...sessionStorage}])</script>';
+        break;
     case '/console':
         $page('Console', '<button id="break">Break</button><script>console.log("loaded", 1); console.error("bad thing"); document.getElementById("break").onclick = () => { throw new Error("broken button") }</script>');
         break;

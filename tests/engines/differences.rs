@@ -696,6 +696,13 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                     seen.push(format!("({})", ids.join(" ")));
                 }
                 "console" => seen.push(tab.console().len().to_string()),
+                "go" => tab.goto(target).await?,
+                "cookies" | "add-cookies" | "clear-cookies" | "storage" | "restore" | "headers" => {
+                    let read = tab.session(verb, target).await?;
+                    if !read.is_empty() {
+                        seen.push(read);
+                    }
+                }
                 _ => {
                     let read = tab.operate(verb, target).await?;
                     if !read.is_empty() {

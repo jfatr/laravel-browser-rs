@@ -45,6 +45,8 @@ pub(super) struct State {
     pub(super) console: Vec<ConsoleMessage>,
     pub(super) errors: Vec<String>,
     pub(super) closed: Option<String>,
+    /// The origins of the documents that any frame showed.
+    pub(super) origins: Vec<String>,
 }
 
 impl State {
@@ -135,7 +137,13 @@ impl Tab {
             }
             "Page.frameNavigated" => {
                 let frame = &params["frame"];
-                if !is_main(&frame["id"]) {
+                let is_main = is_main(&frame["id"]);
+                if let Some(origin) = origin(frame["url"].as_str().unwrap_or_default())
+                    && !state.origins.contains(&origin)
+                {
+                    state.origins.push(origin);
+                }
+                if !is_main {
                     return;
                 }
                 let loader = frame["loaderId"].as_str().unwrap_or_default();
@@ -238,6 +246,16 @@ impl Tab {
         drop(state);
         self.changed.send_replace(());
     }
+}
+
+/// The origin of an HTTP(S) URL. Chrome wrote it, so its host is in lower case and has no default port.
+fn origin(url: &str) -> Option<String> {
+    let scheme = ["http://", "https://"]
+        .into_iter()
+        .find(|scheme| url.starts_with(scheme))?;
+    let host = url[scheme.len()..].split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?;
+    Some(format!("{scheme}{host}"))
 }
 
 fn shown(argument: &Value) -> String {

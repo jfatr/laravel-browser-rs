@@ -46,6 +46,13 @@ async fn both_engines_upload_alike() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for cookies, storage and headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_keep_the_same_session() {
+    use engines::sessions::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
 async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
     use engines::differences::{RACES, run};
     use futures_util::StreamExt as _;
@@ -116,7 +123,7 @@ async fn a_step_before_the_first_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, selectors, uploads};
+    use engines::{differences, differences::run, selectors, sessions, uploads};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -124,7 +131,8 @@ async fn repeat_a_case() {
     let mut cases = differences::CASES
         .iter()
         .chain(selectors::CASES)
-        .chain(uploads::CASES);
+        .chain(uploads::CASES)
+        .chain(sessions::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {
