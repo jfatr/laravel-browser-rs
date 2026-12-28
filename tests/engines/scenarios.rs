@@ -35,7 +35,7 @@ pub async fn run(name: &str, tab: &Tab) -> Step {
             tab.goto("/form").await?;
             tab.fill("#name", "Quarter report").await?;
             tab.fill("#notes", "First line").await?;
-            tab.select("#lang", "English").await?;
+            tab.select("#lang", &["English"]).await?;
             tab.set_checked("#urgent", true).await?;
             tab.set_checked("#copy", false).await?;
             tab.set_checked("[name=side][value=R]", true).await?;

@@ -104,11 +104,11 @@ The smallest program that clicks a link, release, from nothing:
 
 | | crates | build | binary | stripped |
 |---|---|---|---|---|
-| playwright-rs | 175 | 41.3 s | 5162 KiB | 3254 KiB |
-| `src/direct` | 19 | 6.4 s | 1367 KiB | 1045 KiB |
+| playwright-rs | 145 | 41.3 s | 5162 KiB | 3254 KiB |
+| `src/direct` | 16 | 6.4 s | 1367 KiB | 1045 KiB |
 
 Playwright also needs its driver, which isn't in those sizes. This crate takes 134.4 s to build and 135.1 s
-with the feature. Removing playwright-rs from it would drop 21 of 406 crates, since `laravel-rust` brings the
+with the feature. Removing playwright-rs from it would drop 39 of 333 crates, since `laravel-rust` brings the
 rest: that build wasn't made, because coverage, `SharedChromium` and `Page` are written on Playwright's types.
 One build of each, not medians.
 
@@ -131,7 +131,7 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
 ## Run it
 
 ```shell
-cargo test --features direct-chrome --test engines
+cargo test --features direct-chrome --test engines --test direct_chrome
 node benches/engines/selectors.cjs <folder of playwright-core>
 cargo build --release --features direct-chrome --example engine-bench
 python3 benches/engines/measure.py --output figures.json   # Linux, as root for its cgroup
