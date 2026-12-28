@@ -599,7 +599,7 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
         : STRINGS.has(name)
           ? isText(first) && (given.length === 1 || (name === 'text-matches' && given.length === 2 && isText(second)))
           : name === 'nth-match'
-            ? given.length > 1 && given.at(-1) >= 1 && given.slice(0, -1).every((value) => typeof value === 'object')
+            ? given.length > 1 && Number.isInteger(given.at(-1)) && given.at(-1) >= 1 && given.slice(0, -1).every((value) => typeof value === 'object')
             : given.length === 0;
       if (!isValid) refuse(`wrong argument of :${name}`, source);
     };
@@ -608,6 +608,8 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
       let css = '';
       const functions = [];
       for (;;) {
+        // A sign of CSS that no selector has, though a name could begin like it.
+        if (source.startsWith('-->', at)) unexpected();
         const simple = take('simple') ?? take('attribute');
         if (simple) css += simple[0];
         else if (eat(':')) {
@@ -651,6 +653,11 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
         parts.push(compound());
       }
     }
+    // Playwright writes names again for the browser, which takes these for something else then. Ours would match
+    // nothing.
+    if (/^(?:[^\\]|\\[^])*?\\(?:0{6}|0{1,5}(?![0-9a-f]))/i.test(source)) refuse('a selector has no \\0', source);
+    const unquoted = source.replace(/"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'/g, '""');
+    if (unquoted.match(new RegExp(NAME, 'g'))?.some((name) => name.includes('\\') && unescaped(name) === '-')) refuse('a selector has no name -', source);
     const selectors = list(argument);
     if (at < source.length || selectors.some((selector) => typeof selector !== 'object')) unexpected();
     return selectors;

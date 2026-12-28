@@ -101,6 +101,202 @@ const PAD: &[(&str, &str, u32, &str, u32)] = &[
     ("NumpadDecimal", "Delete", 46, ".", 110),
 ];
 
+/// What macOS edits with each combination, by the keys' `code`. Its Chrome does it only when told, while on
+/// other systems it knows its own shortcuts. This is Playwright's table, `macEditingCommands.ts` (Apache-2.0,
+/// Copyright (c) Microsoft Corporation), which a test below compares with the one of its driver.
+const MAC_COMMANDS: &[(&str, &[&str])] = &[
+    ("Backspace", &["deleteBackward"]),
+    ("Enter", &["insertNewline"]),
+    ("NumpadEnter", &["insertNewline"]),
+    ("Escape", &["cancelOperation"]),
+    ("ArrowUp", &["moveUp"]),
+    ("ArrowDown", &["moveDown"]),
+    ("ArrowLeft", &["moveLeft"]),
+    ("ArrowRight", &["moveRight"]),
+    ("F5", &["complete"]),
+    ("Delete", &["deleteForward"]),
+    ("Home", &["scrollToBeginningOfDocument"]),
+    ("End", &["scrollToEndOfDocument"]),
+    ("PageUp", &["scrollPageUp"]),
+    ("PageDown", &["scrollPageDown"]),
+    ("Shift+Backspace", &["deleteBackward"]),
+    ("Shift+Enter", &["insertNewline"]),
+    ("Shift+NumpadEnter", &["insertNewline"]),
+    ("Shift+Escape", &["cancelOperation"]),
+    ("Shift+ArrowUp", &["moveUpAndModifySelection"]),
+    ("Shift+ArrowDown", &["moveDownAndModifySelection"]),
+    ("Shift+ArrowLeft", &["moveLeftAndModifySelection"]),
+    ("Shift+ArrowRight", &["moveRightAndModifySelection"]),
+    ("Shift+F5", &["complete"]),
+    ("Shift+Delete", &["deleteForward"]),
+    (
+        "Shift+Home",
+        &["moveToBeginningOfDocumentAndModifySelection"],
+    ),
+    ("Shift+End", &["moveToEndOfDocumentAndModifySelection"]),
+    ("Shift+PageUp", &["pageUpAndModifySelection"]),
+    ("Shift+PageDown", &["pageDownAndModifySelection"]),
+    ("Shift+Numpad5", &["delete"]),
+    ("Control+Tab", &["selectNextKeyView"]),
+    ("Control+Enter", &["insertLineBreak"]),
+    ("Control+NumpadEnter", &["insertLineBreak"]),
+    ("Control+Quote", &["insertSingleQuoteIgnoringSubstitution"]),
+    ("Control+KeyA", &["moveToBeginningOfParagraph"]),
+    ("Control+KeyB", &["moveBackward"]),
+    ("Control+KeyD", &["deleteForward"]),
+    ("Control+KeyE", &["moveToEndOfParagraph"]),
+    ("Control+KeyF", &["moveForward"]),
+    ("Control+KeyH", &["deleteBackward"]),
+    ("Control+KeyK", &["deleteToEndOfParagraph"]),
+    ("Control+KeyL", &["centerSelectionInVisibleArea"]),
+    ("Control+KeyN", &["moveDown"]),
+    (
+        "Control+KeyO",
+        &["insertNewlineIgnoringFieldEditor", "moveBackward"],
+    ),
+    ("Control+KeyP", &["moveUp"]),
+    ("Control+KeyT", &["transpose"]),
+    ("Control+KeyV", &["pageDown"]),
+    ("Control+KeyY", &["yank"]),
+    (
+        "Control+Backspace",
+        &["deleteBackwardByDecomposingPreviousCharacter"],
+    ),
+    ("Control+ArrowUp", &["scrollPageUp"]),
+    ("Control+ArrowDown", &["scrollPageDown"]),
+    ("Control+ArrowLeft", &["moveToLeftEndOfLine"]),
+    ("Control+ArrowRight", &["moveToRightEndOfLine"]),
+    ("Shift+Control+Enter", &["insertLineBreak"]),
+    ("Shift+Control+NumpadEnter", &["insertLineBreak"]),
+    ("Shift+Control+Tab", &["selectPreviousKeyView"]),
+    (
+        "Shift+Control+Quote",
+        &["insertDoubleQuoteIgnoringSubstitution"],
+    ),
+    (
+        "Shift+Control+KeyA",
+        &["moveToBeginningOfParagraphAndModifySelection"],
+    ),
+    ("Shift+Control+KeyB", &["moveBackwardAndModifySelection"]),
+    (
+        "Shift+Control+KeyE",
+        &["moveToEndOfParagraphAndModifySelection"],
+    ),
+    ("Shift+Control+KeyF", &["moveForwardAndModifySelection"]),
+    ("Shift+Control+KeyN", &["moveDownAndModifySelection"]),
+    ("Shift+Control+KeyP", &["moveUpAndModifySelection"]),
+    ("Shift+Control+KeyV", &["pageDownAndModifySelection"]),
+    (
+        "Shift+Control+Backspace",
+        &["deleteBackwardByDecomposingPreviousCharacter"],
+    ),
+    ("Shift+Control+ArrowUp", &["scrollPageUp"]),
+    ("Shift+Control+ArrowDown", &["scrollPageDown"]),
+    (
+        "Shift+Control+ArrowLeft",
+        &["moveToLeftEndOfLineAndModifySelection"],
+    ),
+    (
+        "Shift+Control+ArrowRight",
+        &["moveToRightEndOfLineAndModifySelection"],
+    ),
+    ("Alt+Backspace", &["deleteWordBackward"]),
+    ("Alt+Enter", &["insertNewlineIgnoringFieldEditor"]),
+    ("Alt+NumpadEnter", &["insertNewlineIgnoringFieldEditor"]),
+    ("Alt+Escape", &["complete"]),
+    (
+        "Alt+ArrowUp",
+        &["moveBackward", "moveToBeginningOfParagraph"],
+    ),
+    ("Alt+ArrowDown", &["moveForward", "moveToEndOfParagraph"]),
+    ("Alt+ArrowLeft", &["moveWordLeft"]),
+    ("Alt+ArrowRight", &["moveWordRight"]),
+    ("Alt+Delete", &["deleteWordForward"]),
+    ("Alt+PageUp", &["pageUp"]),
+    ("Alt+PageDown", &["pageDown"]),
+    ("Shift+Alt+Backspace", &["deleteWordBackward"]),
+    ("Shift+Alt+Enter", &["insertNewlineIgnoringFieldEditor"]),
+    (
+        "Shift+Alt+NumpadEnter",
+        &["insertNewlineIgnoringFieldEditor"],
+    ),
+    ("Shift+Alt+Escape", &["complete"]),
+    (
+        "Shift+Alt+ArrowUp",
+        &["moveParagraphBackwardAndModifySelection"],
+    ),
+    (
+        "Shift+Alt+ArrowDown",
+        &["moveParagraphForwardAndModifySelection"],
+    ),
+    ("Shift+Alt+ArrowLeft", &["moveWordLeftAndModifySelection"]),
+    ("Shift+Alt+ArrowRight", &["moveWordRightAndModifySelection"]),
+    ("Shift+Alt+Delete", &["deleteWordForward"]),
+    ("Shift+Alt+PageUp", &["pageUp"]),
+    ("Shift+Alt+PageDown", &["pageDown"]),
+    ("Control+Alt+KeyB", &["moveWordBackward"]),
+    ("Control+Alt+KeyF", &["moveWordForward"]),
+    ("Control+Alt+Backspace", &["deleteWordBackward"]),
+    (
+        "Shift+Control+Alt+KeyB",
+        &["moveWordBackwardAndModifySelection"],
+    ),
+    (
+        "Shift+Control+Alt+KeyF",
+        &["moveWordForwardAndModifySelection"],
+    ),
+    ("Shift+Control+Alt+Backspace", &["deleteWordBackward"]),
+    ("Meta+NumpadSubtract", &["cancel"]),
+    ("Meta+Backspace", &["deleteToBeginningOfLine"]),
+    ("Meta+ArrowUp", &["moveToBeginningOfDocument"]),
+    ("Meta+ArrowDown", &["moveToEndOfDocument"]),
+    ("Meta+ArrowLeft", &["moveToLeftEndOfLine"]),
+    ("Meta+ArrowRight", &["moveToRightEndOfLine"]),
+    ("Shift+Meta+NumpadSubtract", &["cancel"]),
+    ("Shift+Meta+Backspace", &["deleteToBeginningOfLine"]),
+    (
+        "Shift+Meta+ArrowUp",
+        &["moveToBeginningOfDocumentAndModifySelection"],
+    ),
+    (
+        "Shift+Meta+ArrowDown",
+        &["moveToEndOfDocumentAndModifySelection"],
+    ),
+    (
+        "Shift+Meta+ArrowLeft",
+        &["moveToLeftEndOfLineAndModifySelection"],
+    ),
+    (
+        "Shift+Meta+ArrowRight",
+        &["moveToRightEndOfLineAndModifySelection"],
+    ),
+    ("Meta+KeyA", &["selectAll"]),
+    ("Meta+KeyC", &["copy"]),
+    ("Meta+KeyX", &["cut"]),
+    ("Meta+KeyV", &["paste"]),
+    ("Meta+KeyZ", &["undo"]),
+    ("Shift+Meta+KeyZ", &["redo"]),
+];
+
+/// The commands of a key on macOS. Those that insert something are left to the key's own text, as Playwright
+/// leaves them.
+fn mac_commands(code: &str, modifiers: u8) -> Vec<&'static str> {
+    let mut shortcut = String::new();
+    for name in ["Shift", "Control", "Alt", "Meta"] {
+        if modifiers & modifier(name) != 0 {
+            shortcut += name;
+            shortcut.push('+');
+        }
+    }
+    shortcut += code;
+    let known = MAC_COMMANDS.iter().find(|(keys, _)| *keys == shortcut);
+    known
+        .into_iter()
+        .flat_map(|(_, commands)| commands.iter().copied())
+        .filter(|command| !command.starts_with("insert"))
+        .collect()
+}
+
 struct Key {
     name: String,
     code: String,
@@ -265,13 +461,7 @@ impl Held {
 
     /// The events of pressing keys together, such as `Enter` or `Control+A`.
     pub(super) fn press(&mut self, keys: &str) -> Result<Vec<Value>, Error> {
-        let mut names = vec![String::new()];
-        for letter in keys.chars() {
-            match names.last_mut() {
-                Some(name) if letter != '+' || name.is_empty() => name.push(letter),
-                _ => names.push(String::new()),
-            }
-        }
+        let names = names(keys);
         // Nothing is held when one of them is unknown.
         let mut after = self.clone();
         let mut events = (names.iter())
@@ -286,6 +476,10 @@ impl Held {
 }
 
 fn event(kind: &str, key: &Key, modifiers: u8) -> Value {
+    event_on(cfg!(target_os = "macos"), kind, key, modifiers)
+}
+
+fn event_on(is_mac: bool, kind: &str, key: &Key, modifiers: u8) -> Value {
     let mut event = json!({
         "type": kind,
         "key": key.name,
@@ -302,12 +496,31 @@ fn event(kind: &str, key: &Key, modifiers: u8) -> Value {
         } else {
             event["text"] = key.text.as_str().into();
         }
-        // Chrome's shortcuts for editing are commands of the browser, which a page's keys don't reach.
-        if modifiers == 2 && key.code == "KeyA" {
-            event["commands"] = json!(["selectAll"]);
+        let commands = if is_mac {
+            mac_commands(&key.code, modifiers)
+        } else {
+            Vec::new()
+        };
+        if !commands.is_empty() {
+            event["commands"] = json!(commands);
         }
     }
     event
+}
+
+/// The names of keys written together, as Playwright reads them: a `+` where a name would begin is the key
+/// itself, and what ends in a `+` between names ends in an empty one, which is no key.
+fn names(keys: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut start = 0;
+    for (at, _) in keys.match_indices('+') {
+        if at > start {
+            names.push(&keys[start..at]);
+            start = at + 1;
+        }
+    }
+    names.push(&keys[start..]);
+    names
 }
 
 /// The events of holding keys down, and those of releasing them, besides the ones that are down already.
@@ -372,8 +585,9 @@ mod tests {
         let press = |keys| Held::default().press(keys);
         assert_eq!(press("+").unwrap()[0]["code"], "Equal");
         assert_eq!(press("Control++").unwrap()[1]["key"], "+");
-        assert!(press("Nothing").is_err());
-        assert!(press("a+").is_err());
+        for nothing in ["Nothing", "Control+", "++", ""] {
+            assert!(press(nothing).is_err(), "{nothing}");
+        }
     }
 
     #[test]
@@ -400,5 +614,90 @@ mod tests {
         let key = "Input.dispatchKeyEvent";
         assert_eq!(methods, [key, key, "Input.insertText", key, key]);
         assert_eq!(commands[3].1["text"], "\r");
+    }
+
+    /// The type and the commands of the last key of a combination, as it goes down.
+    fn on_mac(keys: &str) -> (String, Value) {
+        let names: Vec<_> = keys.split('+').collect();
+        let (last, held) = names.split_last().unwrap();
+        let held = held.iter().fold(0, |held, name| held | modifier(name));
+        let mut event = event_on(true, "keyDown", &key(last, false).unwrap(), held);
+        (
+            event["type"].as_str().unwrap().into(),
+            event["commands"].take(),
+        )
+    }
+
+    #[test]
+    fn macos_is_told_what_to_edit() {
+        for (keys, kind, commands) in [
+            ("a", "keyDown", json!(null)),
+            // It goes to the beginning, and selects nothing.
+            (
+                "Control+a",
+                "rawKeyDown",
+                json!(["moveToBeginningOfParagraph"]),
+            ),
+            ("Meta+a", "rawKeyDown", json!(["selectAll"])),
+            ("Meta+A", "rawKeyDown", json!(["selectAll"])),
+            ("Shift+Meta+z", "rawKeyDown", json!(["redo"])),
+            ("Meta+Shift+z", "rawKeyDown", json!(["redo"])),
+            ("Backspace", "rawKeyDown", json!(["deleteBackward"])),
+            ("Delete", "rawKeyDown", json!(["deleteForward"])),
+            (
+                "Alt+ArrowUp",
+                "rawKeyDown",
+                json!(["moveBackward", "moveToBeginningOfParagraph"]),
+            ),
+            // What would insert is left out, and the rest stays.
+            ("Enter", "keyDown", json!(null)),
+            ("Control+Enter", "rawKeyDown", json!(null)),
+            ("Control+o", "rawKeyDown", json!(["moveBackward"])),
+            ("Control+Alt+Meta+a", "rawKeyDown", json!(null)),
+        ] {
+            assert_eq!(on_mac(keys), (kind.to_owned(), commands), "{keys}");
+        }
+        let up = event_on(true, "keyUp", &key("a", false).unwrap(), 4);
+        assert!(up["commands"].is_null());
+    }
+
+    #[test]
+    fn other_systems_know_their_own_shortcuts() {
+        for keys in ["a", "Backspace", "ArrowLeft"] {
+            for held in 0..16 {
+                let event = event_on(false, "keyDown", &key(keys, false).unwrap(), held);
+                assert!(event["commands"].is_null(), "{keys} with {held}");
+            }
+        }
+    }
+
+    /// The table in the sources of the Playwright that this crate runs, row by row.
+    #[test]
+    fn the_table_of_macos_is_that_of_playwright() {
+        let (_, cli) = playwright_rs::server::driver::get_driver_executable().unwrap();
+        let bundle = cli.with_file_name("lib").join("coreBundle.js");
+        let bundle = std::fs::read_to_string(bundle).unwrap();
+        let (_, table) = bundle.split_once("macEditingCommands = {").unwrap();
+        let (table, _) = table.split_once("};").unwrap();
+        let theirs: Vec<(String, Vec<String>)> = table
+            .lines()
+            .filter_map(|line| line.trim().trim_end_matches(',').split_once(": "))
+            .map(|(keys, commands)| {
+                let commands = match serde_json::from_str(commands).unwrap() {
+                    Value::Array(commands) => commands,
+                    command => vec![command],
+                };
+                let name = |command: &Value| command.as_str().unwrap().replace(':', "");
+                (keys.replace('"', ""), commands.iter().map(name).collect())
+            })
+            .collect();
+        let ours: Vec<(String, Vec<String>)> = MAC_COMMANDS
+            .iter()
+            .map(|(keys, commands)| {
+                let commands = commands.iter().map(|&command| command.to_owned());
+                ((*keys).to_owned(), commands.collect())
+            })
+            .collect();
+        assert_eq!(ours, theirs);
     }
 }

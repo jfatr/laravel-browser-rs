@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::chrome::Browser;
+use super::chrome::{Browser, parse};
 use super::context::ContextOptions;
-use super::tab::{SCRIPT, SELECTORS, Tab, WORLD, thrown};
+use super::tab::{End, SCRIPT, SELECTORS, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
@@ -137,6 +137,8 @@ impl Ready {
 pub struct Page {
     browser: Browser,
     session: String,
+    /// The number of its window.
+    window: Value,
     pub(super) tab: Arc<Tab>,
     pub(super) options: ContextOptions,
     timeout: Mutex<Duration>,
@@ -175,12 +177,14 @@ impl Page {
     pub(super) const fn new(
         browser: Browser,
         session: String,
+        window: Value,
         tab: Arc<Tab>,
         options: ContextOptions,
     ) -> Self {
         Self {
             browser,
             session,
+            window,
             tab,
             navigation_timeout: Mutex::new(options.timeout),
             timeout: Mutex::new(options.timeout),
@@ -222,7 +226,7 @@ impl Page {
     }
 
     pub(super) async fn clear_cache(&self) -> Result<(), Error> {
-        self.send("Network.clearBrowserCache", json!({}))
+        self.ask("Network.clearBrowserCache", json!({}))
             .await
             .map(drop)
     }
@@ -237,12 +241,29 @@ impl Page {
             .send(Some(&self.session), method, params)
     }
 
+    /// Send a command that is no step of its own, and wait for its answer as long as a step does.
+    async fn ask(&self, method: &'static str, params: Value) -> Result<Value, Error> {
+        let limit = self.timeout();
+        tokio::time::timeout(limit + MARGIN, self.send(method, params))
+            .await
+            .map_err(|_| late(method, limit))?
+    }
+
+    /// Set something of the tab and of all that runs in it, within the time of a step.
+    async fn set(&self, method: &'static str, params: Value) -> Result<(), Error> {
+        let limit = self.timeout();
+        let set = (self.browser.chrome).set(&self.session, &self.tab, method, params);
+        tokio::time::timeout(limit + MARGIN, set)
+            .await
+            .map_err(|_| late(method, limit))?
+    }
+
     /// This driver's world in the current document. The empty document that a tab begins with gets one
     /// when a step asks for it, because most tests go somewhere else first.
     pub(super) async fn world(&self) -> Result<String, Error> {
         let frame = {
             let state = self.tab.state();
-            let is_first = state.commits == 0 && state.driver_world.is_none();
+            let is_first = !state.has_document() && state.driver_world.is_none();
             is_first.then(|| state.frame.clone())
         };
         if let Some(frame) = frame {
@@ -261,8 +282,20 @@ impl Page {
     pub(super) async fn run(
         &self,
         operation: &str,
+        argument: Value,
+        limit: Duration,
+    ) -> Result<Value, Error> {
+        self.run_until(operation, argument, limit, limit + MARGIN)
+            .await
+    }
+
+    /// The same, for a page that may take until `answer` to say what it saw within `limit`.
+    pub(super) async fn run_until(
+        &self,
+        operation: &str,
         mut argument: Value,
         limit: Duration,
+        answer: Duration,
     ) -> Result<Value, Error> {
         let deadline = Instant::now() + limit;
         let attempt = async {
@@ -283,6 +316,9 @@ impl Page {
                     .await;
                 match reply {
                     Err(error) if is_replaced(&error) => {
+                        if Instant::now() >= deadline {
+                            return Err(late(&format!("{operation}, the page left"), limit));
+                        }
                         self.forget(&world);
                     }
                     // The step did nothing yet.
@@ -297,9 +333,9 @@ impl Page {
                 }
             }
         };
-        let reply = tokio::time::timeout(limit + MARGIN, attempt)
+        let reply = tokio::time::timeout(answer, attempt)
             .await
-            .map_err(|_| late(&format!("{operation}, the page didn't answer"), limit))??;
+            .map_err(|_| late(&format!("{operation}, the page didn't answer"), answer))??;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
@@ -330,8 +366,13 @@ impl Page {
         self.run(operation, argument, self.timeout()).await
     }
 
+    /// An assertion looks for the last time once its time is over. A page that is busy just then, as one that
+    /// renders on a loaded machine is, has the time of an action to answer: Playwright waits for the look that
+    /// it began, too.
     async fn expect(&self, operation: &str, argument: Value) -> Result<(), Error> {
-        self.run(operation, argument, self.options.assertion_timeout)
+        let limit = self.options.assertion_timeout;
+        let answer = limit.max(self.timeout()) + MARGIN;
+        self.run_until(operation, argument, limit, answer)
             .await
             .map(drop)
     }
@@ -427,26 +468,25 @@ impl Page {
     }
 
     async fn travel(&self, steps: i64) -> Result<(), Error> {
-        let history = self.send("Page.getNavigationHistory", json!({})).await?;
-        let at = history["currentIndex"].as_i64().unwrap_or_default() + steps;
-        let entry = usize::try_from(at)
-            .ok()
-            .and_then(|at| history["entries"].get(at));
-        let Some(entry) = entry else {
-            return Ok(());
-        };
-        let (commits, moves) = {
-            let state = self.tab.state();
-            (state.commits, state.moves)
-        };
-        let id = json!({ "entryId": entry["id"] });
         let arrived = async {
+            let history = self.send("Page.getNavigationHistory", json!({})).await?;
+            let at = history["currentIndex"].as_i64().unwrap_or_default() + steps;
+            let entry = usize::try_from(at)
+                .ok()
+                .and_then(|at| history["entries"].get(at));
+            let Some(entry) = entry else {
+                return Ok(());
+            };
+            let before = self.tab.state().before();
+            let id = json!({ "entryId": entry["id"] });
             self.send("Page.navigateToHistoryEntry", id).await?;
+            let url = entry["url"].as_str().unwrap_or_default();
             self.tab
-                .wait(|state| {
-                    let loaded = state.commits > commits && Ready::Load.is_met(state);
-                    (loaded || state.moves > moves).then_some(())
-                })
+                .wait(|state| state.since(before).next().map(|end| end.arrival(url)))
+                .await??;
+            // Within the document too, which may still be loading.
+            self.tab
+                .wait(|state| Ready::Load.is_met(state).then_some(()))
                 .await
         };
         let limit = self.navigation_timeout();
@@ -478,40 +518,37 @@ impl Page {
     ) -> Result<(), Error> {
         let is_followed = ready == Ready::NetworkIdle && self.options.follows_network;
         let first = if is_followed { Ready::Commit } else { ready };
-        let (before, moves) = {
-            let state = self.tab.state();
-            (state.loaders.len(), state.moves)
-        };
+        let before = self.tab.state().before();
         let loaded = async {
             let reply = self.send(method, params).await?;
             if let Some(error) = reply["errorText"].as_str() {
                 return Err(Error::Navigation(format!("{error} at {url}")));
             }
-            // Going to another fragment of the same page loads nothing.
-            if method == "Page.navigate" && reply["loaderId"].is_null() {
-                // The event with the new URL can come after the answer.
-                return self
-                    .tab
-                    .wait(|state| (state.moves > moves).then_some(()))
-                    .await;
-            }
+            let loader = reply["loaderId"].as_str();
             self.tab
-                .wait(|state| {
-                    // Another document came first: the page, or the step before, went there meanwhile.
-                    if let Some(shown) = state.loaders.get(before)
-                        && method == "Page.navigate"
-                        && reply["loaderId"] != shown.as_str()
-                    {
-                        return Some(Err(Error::Navigation(format!(
-                            "Navigation to \"{url}\" is interrupted by another navigation to \"{}\"",
-                            state.url
-                        ))));
+                .wait(|state| match loader {
+                    Some(loader) => state.document(before).map(|first| {
+                        // Another document came first, such as one that the page went to by itself.
+                        (first == loader).then_some(()).ok_or_else(|| {
+                            Error::Navigation(format!(
+                                "navigating to {url} was interrupted by another navigation"
+                            ))
+                        })
+                    }),
+                    None if method == "Page.reload" => {
+                        state.reloaded(before).map(|end| end.arrival(url))
                     }
-                    let is_met = first.is_met(state);
-                    (state.loaders.len() > before && is_met).then_some(Ok(()))
+                    // Another fragment of the same page loads nothing.
+                    None => (state.since(before))
+                        .any(|end| matches!(end, End::Within))
+                        .then_some(Ok(())),
                 })
                 .await??;
-            if is_followed {
+            // The page may have gone on to another document since, which is the one to wait for then.
+            self.tab
+                .wait(|state| first.is_met(state).then_some(()))
+                .await?;
+            if is_followed && loader.is_some() {
                 self.tab.quiet().await
             } else {
                 Ok(())
@@ -756,9 +793,15 @@ impl Page {
             let wanted = json!({ "selector": selector, "count": files.len() });
             self.run("takesFiles", wanted, left()).await?;
             // An input of our own, outside the page, takes them from Chrome. The page never sees it.
-            match self.load_files(&read).await {
-                Err(error) if is_replaced(&error) => {}
-                loaded => loaded?,
+            match tokio::time::timeout(left() + MARGIN, self.load_files(&read)).await {
+                Ok(Err(error)) if is_replaced(&error) => {}
+                Ok(loaded) => loaded?,
+                Err(_) => {
+                    return Err(late(
+                        &format!("upload to {selector}, the page didn't take the files"),
+                        self.timeout(),
+                    ));
+                }
             }
             if self.run("giveFiles", given.clone(), left()).await? == true {
                 return self.settle().await;
@@ -945,55 +988,53 @@ impl Page {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
         let written = reply["result"]["value"].as_str().unwrap_or("null");
-        serde_json::from_str(written).map_err(|error| Error::Script(error.to_string()))
+        parse(written.as_bytes()).map_err(|error| Error::Script(error.to_string()))
     }
 
     // --- The tab ----------------------------------------------------------------------------------
 
     /// Run `script` in each later document of the tab, before its own scripts.
     pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
-        self.send(
+        self.set(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": script }),
         )
         .await
-        .map(drop)
     }
 
-    /// The size of the window, and how many pixels of the screen make one of its own.
+    /// The size of the window and of its screen, and how many pixels of the screen make one of its own.
     pub async fn resize(&self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
-        self.send(
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
-                "screenWidth": width, "screenHeight": height,
-            }),
-        )
+        // Together, so that the page sees one change.
+        let [bounds, metrics] = size(&self.window, width, height, scale)
+            .map(|(method, params)| self.send(method, params));
+        let limit = self.timeout();
+        tokio::time::timeout(limit + MARGIN, async {
+            bounds.await?;
+            metrics.await.map(drop)
+        })
         .await
-        .map(drop)
+        .map_err(|_| late("resizing the page", limit))?
     }
 
     /// The time zone that scripts see, such as `Europe/Madrid`.
     pub async fn set_timezone(&self, zone: &str) -> Result<(), Error> {
-        self.send(
+        self.set(
             "Emulation.setTimezoneOverride",
             json!({ "timezoneId": zone }),
         )
         .await
-        .map(drop)
     }
 
     /// Cut the tab off from the network, or connect it again.
     pub async fn set_offline(&self, offline: bool) -> Result<(), Error> {
-        self.send("Network.enable", json!({})).await?;
-        self.send(
+        self.set("Network.enable", json!({})).await?;
+        self.set(
             "Network.emulateNetworkConditions",
             json!({
                 "offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
             }),
         )
         .await
-        .map(drop)
     }
 
     /// Send these headers with every later request of the tab, in the place of the ones given before.
@@ -1002,11 +1043,9 @@ impl Page {
             .iter()
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect();
-        self.send("Network.enable", json!({})).await?;
+        self.set("Network.enable", json!({})).await?;
         let headers = json!({ "headers": headers });
-        self.send("Network.setExtraHTTPHeaders", headers)
-            .await
-            .map(drop)
+        self.set("Network.setExtraHTTPHeaders", headers).await
     }
 
     // --- What the page left -----------------------------------------------------------------------
@@ -1026,7 +1065,7 @@ impl Page {
         if !full {
             return self.capture(json!({})).await;
         }
-        let metrics = self.send("Page.getLayoutMetrics", json!({})).await?;
+        let metrics = self.ask("Page.getLayoutMetrics", json!({})).await?;
         self.capture_clip(&metrics["cssContentSize"], json!({}))
             .await
     }
@@ -1035,20 +1074,22 @@ impl Page {
     /// animation under way. Documents in frames keep theirs.
     pub async fn still_screenshot(&self, full: bool) -> Result<Vec<u8>, Error> {
         let still = self.act("still", json!({ "stops": true })).await?;
-        let area = if full {
-            self.send("Page.getLayoutMetrics", json!({})).await?["cssContentSize"].take()
-        } else {
-            still.clone()
-        };
-        let shot = self
-            .capture(json!({
+        let shot = async {
+            let area = if full {
+                self.ask("Page.getLayoutMetrics", json!({})).await?["cssContentSize"].take()
+            } else {
+                still.clone()
+            };
+            self.capture(json!({
                 "captureBeyondViewport": full,
                 "clip": {
                     "x": area["x"], "y": area["y"], "width": area["width"], "height": area["height"],
                     "scale": still["scale"],
                 },
             }))
-            .await;
+            .await
+        }
+        .await;
         self.act("moving", json!({})).await?;
         shot
     }
@@ -1168,6 +1209,30 @@ impl Page {
         )
         .await
     }
+}
+
+/// The commands that give a window its size. As Playwright's do, they change the window itself, which is what
+/// `outerWidth` says, and make the screen as large, always in landscape.
+pub(super) fn size(
+    window: &Value,
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> [(&'static str, Value); 2] {
+    [
+        (
+            "Browser.setWindowBounds",
+            json!({ "windowId": window, "bounds": { "width": width, "height": height } }),
+        ),
+        (
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
+                "screenWidth": width, "screenHeight": height,
+                "screenOrientation": { "angle": 0, "type": "landscapePrimary" },
+            }),
+        ),
+    ]
 }
 
 pub(super) fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {

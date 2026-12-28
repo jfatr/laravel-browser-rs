@@ -20,16 +20,39 @@ globalThis.__direct ??= (() => {
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
   // such as a style sheet's animation or a field's value.
-  const change = (limit) =>
+  //
+  // The last look took `cost`. A page that changes in many small steps, as a framework that renders does,
+  // would spend its time on our looks if one came after each step, and never finish. So the next one waits
+  // until the page is quiet for as long as a look takes, or for eight times that, up to 100 ms.
+  // It never waits beyond `left`.
+  const change = (limit, cost, left) =>
     new Promise((resolve) => {
+      const start = now();
+      const rest = Math.min(8 * cost, 100, left);
+      const quiet = Math.min(Math.max(cost, 10), rest);
+      let [last, timer] = [null, 0];
       const done = () => {
         clearTimeout(timer);
         observer.disconnect();
         resolve();
       };
-      const observer = new MutationObserver(done);
-      const timer = setTimeout(done, limit);
+      const check = () => {
+        const due = last === null ? start + Math.max(limit, rest) : Math.min(last + quiet, start + rest);
+        const early = due - now();
+        if (early <= 0) done();
+        else timer = setTimeout(check, early);
+      };
+      const observer = new MutationObserver(() => {
+        const isFirst = last === null;
+        last = now();
+        if (rest === 0) done();
+        else if (isFirst) {
+          clearTimeout(timer);
+          check();
+        }
+      });
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      check();
     });
   // A hidden tab may never run an animation frame.
   const frame = () =>
@@ -185,7 +208,7 @@ globalThis.__direct ??= (() => {
       if (state === 'visible' && !isVisible(element)) return 'element is not visible';
       if (state === 'enabled' && isDisabled(controlOf(element))) return 'element is not enabled';
       if (state === 'editable' && isReadonly(controlOf(element))) return 'element is not editable';
-      if (state === 'interactive' && closest(element, '[inert]')) return 'element is inert';
+      if (state === 'interactive' && closest(controlOf(element), '[inert]')) return 'element is inert';
     }
     return null;
   };
@@ -194,12 +217,16 @@ globalThis.__direct ??= (() => {
   const waiting = async (what, timeout, attempt, kind = 'timeout') => {
     const deadline = now() + timeout;
     for (let round = 0, reason = null; ; round++) {
-      const result = await attempt(round);
+      const start = now();
+      // What it waits for later, such as frames, takes nothing from the page.
+      const looking = attempt(round);
+      const cost = now() - start;
+      const result = await looking;
       if (typeof result !== 'string') return result;
       reason = result;
       const left = deadline - now();
       if (left <= 0) return fail(kind, `${what}: ${Math.round(timeout)} ms exceeded, ${reason}`);
-      await change(Math.min(left, 50));
+      await change(Math.min(left, 50), cost, left);
     }
   };
 
@@ -283,7 +310,14 @@ globalThis.__direct ??= (() => {
     element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
-  const shownText = (element) => normalize(element.innerText ?? element.textContent);
+  // An assertion reads text as playwright-rs does: only white space counts for nothing, not the invisible
+  // letters that a selector leaves out too.
+  const collapsed = (text) => text.split(/[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/).filter(Boolean).join(' ');
+  const innerText = (element) => element.innerText ?? fail('element', 'Node is not an HTMLElement');
+  const valueOf = (element) => {
+    const control = controlOf(element);
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(control.nodeName) ? control.value : fail('element', 'Node is not an <input>, <textarea> or <select> element');
+  };
 
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
@@ -387,7 +421,7 @@ globalThis.__direct ??= (() => {
             }
           }
           if (left.length > 0) return 'did not find some options';
-          if (chosen.some((option) => option.matches(':disabled'))) return 'option being selected is not enabled';
+          if (chosen.some(isDisabled)) return 'option being selected is not enabled';
           control.value = undefined;
           for (const option of chosen) option.selected = true;
           announce(control);
@@ -438,12 +472,12 @@ globalThis.__direct ??= (() => {
         timeout,
         strictly(selector, [], (element) => {
           const read = {
-            text: () => element.innerText ?? fail('element', 'Node is not an HTMLElement'),
+            text: () => innerText(element),
             content: () => element.textContent,
             html: () => element.innerHTML,
             indeterminate: () => element.indeterminate === true && !element.checked,
             attribute: () => element.getAttribute(name),
-            value: () => ('value' in controlOf(element) ? controlOf(element).value : fail('element', 'Node is not an <input>, <textarea> or <select> element')),
+            value: () => valueOf(element),
             checked: () => isChecked(element),
             enabled: () => !isDisabled(controlOf(element)),
             editable: () => {
@@ -494,18 +528,18 @@ globalThis.__direct ??= (() => {
       addEventListener('mousemove', onMove, { once: true, capture: true });
     },
     dragged: async () => (await dragging) ?? false,
-    texts: ({ selector }) => find(selector).map((element) => element.innerText ?? element.textContent),
+    texts: ({ selector }) => find(selector).map((element) => element.innerText ?? ''),
     visible: ({ selector }) => {
       const element = only(selector);
       return element !== null && isVisible(element);
     },
     expectText: ({ selector, text, not, timeout }) => {
-      const wanted = normalize(text);
+      const wanted = collapsed(text);
       return waiting(
         `expected ${selector} ${not ? 'not ' : ''}to contain ${JSON.stringify(wanted)}`,
         timeout,
         strictly(selector, [], (element) => {
-          const shown = shownText(element);
+          const shown = collapsed(innerText(element));
           return shown.includes(wanted) !== not ? {} : `but its text was ${JSON.stringify(shown.slice(0, 200))}`;
         }),
         'assertion',
@@ -538,8 +572,7 @@ globalThis.__direct ??= (() => {
         `expected ${selector} to have ${what} ${JSON.stringify(wanted)}`,
         timeout,
         strictly(selector, [], (element) => {
-          const control = controlOf(element);
-          const actual = { value: () => control.value, checked: () => isChecked(element), enabled: () => !isDisabled(control) }[what]();
+          const actual = { value: () => valueOf(element), checked: () => isChecked(element), enabled: () => !isDisabled(controlOf(element)) }[what]();
           return actual === wanted ? {} : `but it was ${JSON.stringify(actual)}`;
         }),
         'assertion',

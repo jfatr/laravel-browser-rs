@@ -110,7 +110,7 @@ async fn a_context_shows_its_pages_as_it_is_told() {
     assert_eq!(typed, wanted);
     assert!(page.is_expression("() => 1").await.unwrap());
     assert!(!page.is_expression("return 1").await.unwrap());
-    context.close().await.unwrap();
+    context.close_and_wait().await.unwrap();
     assert!(browser.is_running());
 }
 
@@ -119,6 +119,84 @@ async fn a_context_shows_its_pages_as_it_is_told() {
 async fn both_engines_keep_the_same_session() {
     use engines::sessions::{CASES, DIFFERENT};
     compare(CASES, DIFFERENT).await;
+}
+
+/// The same for the operations that no other case uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_operate_alike() {
+    use engines::operations::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+/// The settings that Playwright takes when a context opens.
+#[tokio::test]
+async fn both_engines_take_a_time_zone_and_a_proxy() {
+    use laravel_browser::direct::{Browser, ContextOptions};
+    use laravel_browser::playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    // Answers with the address it was asked for, which is a whole one when it is asked as a proxy.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut asked);
+            let asked = asked.split(' ').nth(1).unwrap_or_default();
+            let length = asked.len();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+            let _ = write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{asked}");
+        }
+    });
+    let read = "[document.body.innerText, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getHours()]";
+    let local = "http://127.0.0.1:8099/local";
+
+    let browser = engines::playwright().await;
+    let options = BrowserContextOptions::builder()
+        .timezone_id("Asia/Tokyo".into())
+        .proxy(ProxySettings::new(address.clone()).bypass("<-loopback>"))
+        .build();
+    let theirs = laravel_browser::run(async move {
+        let context = browser.new_context_with_options(options).await.unwrap();
+        let page = context.new_page().await.unwrap();
+        page.goto(local, None).await.unwrap();
+        let read: serde_json::Value = page.evaluate::<(), _>(read, None).await.unwrap();
+        context.close().await.unwrap();
+        read
+    })
+    .await;
+
+    let mut options = ContextOptions::default();
+    options.proxy = Some(address);
+    let browser = Browser::shared().unwrap();
+    let context = browser.context_with("", options).await.unwrap();
+    let page = context.page();
+    page.set_timezone("Asia/Tokyo").await.unwrap();
+    page.goto(local).await.unwrap();
+    let ours = page.evaluate(read, None).await.unwrap();
+
+    assert_eq!(theirs, serde_json::json!([local, "Asia/Tokyo", 9]));
+    assert_eq!(ours, theirs);
+}
+
+/// Playwright has no operation for a field's name, nor for a checkbox that is neither checked nor unchecked.
+#[tokio::test]
+async fn the_direct_engine_finds_fields_and_mixed_checkboxes() {
+    let context = laravel_browser::direct::Browser::shared().unwrap();
+    let context = context.context("").await.unwrap();
+    let page = context.page();
+    page.goto("data:text/html,<input id=a name=b><input name=c><label>Some name<input></label><input type=checkbox id=m><script>m.indeterminate = true</script>")
+        .await
+        .unwrap();
+    assert_eq!(page.field("a").await.unwrap(), "[id=\"a\"]");
+    assert_eq!(page.field("b").await.unwrap(), "[name=\"b\"]");
+    let by_text = page.field("Some name").await.unwrap();
+    page.fill(&by_text, "x").await.unwrap();
+    assert_eq!(page.value("label input").await.unwrap(), "x");
+    assert!(page.is_indeterminate("#m").await.unwrap());
+    page.check("#m").await.unwrap();
+    assert!(!page.is_indeterminate("#m").await.unwrap());
 }
 
 async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
@@ -171,6 +249,14 @@ async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str,
     assert!(unexpected.is_empty(), "{unexpected:#?}");
 }
 
+/// Pages on which the direct engine once passed, failed or waited otherwise than Playwright. `ENGINES_ONLY`
+/// runs those whose name contains it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_direct_engine_ends_as_playwright_where_it_once_did_not() {
+    let failures = engines::regressions::failures(&Server::start(4)).await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The direct engine reads the document that a tab begins with only when a step asks for it.
 #[tokio::test]
 async fn a_step_before_the_first_page() {
@@ -187,11 +273,83 @@ async fn a_step_before_the_first_page() {
     page.assert_path("/").await.unwrap();
 }
 
+/// A tab that something still holds when its test ends goes nowhere, as Playwright's.
+#[tokio::test]
+async fn a_closed_context_takes_no_more_steps() {
+    use laravel_browser::direct::{Browser, Error};
+    let server = Server::start(1);
+    let browser = Browser::shared().unwrap();
+    let (first, second) = (
+        browser.context(&server.url).await.unwrap(),
+        browser.context(&server.url).await.unwrap(),
+    );
+    first.visit("/about").await.unwrap();
+    first.close();
+    first.close();
+    let went = first.page().goto("about:blank").await;
+    assert!(matches!(went, Err(Error::Closed(_))), "{went:?}");
+    let read = first.page().evaluate("1", None).await;
+    assert!(matches!(read, Err(Error::Closed(_))), "{read:?}");
+    assert!(first.page().text("h1").await.is_err());
+    assert!(first.cookies().await.is_err());
+    second.visit("/about").await.unwrap();
+}
+
+/// Before it goes anywhere, a tab has the size that it will have.
+#[tokio::test]
+async fn the_size_of_the_first_document() {
+    let server = Server::start(1);
+    let mut sizes = Vec::new();
+    for engine in [Engine::Playwright, Engine::Direct] {
+        let tab = Tab::open(engine, &server.url, Limits::default()).await;
+        sizes.push(tab.script(engines::differences::SIZE).await.unwrap());
+        tab.close().await;
+    }
+    assert_eq!(sizes[0], sizes[1]);
+}
+
+/// While an assertion waits, a page that renders in many small steps has to get to its end, and one that is
+/// busy when the time is over is looked at once more. What comes later isn't seen on either engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assertion_lets_the_page_render() {
+    let server = &Server::start(4);
+    let limits = Limits {
+        assertion: std::time::Duration::from_secs(1),
+        ..Limits::default()
+    };
+    for (page, text, is_seen) in [
+        ("rows", "All done", None),
+        ("busy-2000", "All done", Some(true)),
+        ("busy-2000", "Not done", Some(false)),
+        ("after-2000", "All done", Some(false)),
+        ("timer-2000", "All done", Some(false)),
+    ] {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let limits = if is_seen.is_some() {
+                limits
+            } else {
+                Limits::default()
+            };
+            let tab = Tab::open(engine, &server.url, limits).await;
+            tab.goto(&format!("/renders?{page}")).await.unwrap();
+            let selector = format!("internal:text=\"{text}\"i >> visible=true >> nth=0");
+            let seen = tab.assert_visible(&selector, true).await;
+            assert_eq!(
+                seen.is_ok(),
+                is_seen.unwrap_or(true),
+                "{text} in {page} on {}: {seen:?}",
+                engine.name()
+            );
+            tab.close().await;
+        }
+    }
+}
+
 /// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, selectors, sessions, steps, uploads};
+    use engines::{differences, differences::run, operations, selectors, sessions, steps, uploads};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -200,6 +358,7 @@ async fn repeat_a_case() {
         .iter()
         .chain(selectors::CASES)
         .chain(uploads::CASES)
+        .chain(operations::CASES)
         .chain(sessions::CASES)
         .chain(steps::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
@@ -215,5 +374,72 @@ async fn repeat_a_case() {
             *counts.entry(outcome).or_insert(0) += 1;
         }
         println!("{}: {counts:?}", engine.name());
+    }
+}
+
+/// How long a text that comes late takes to be seen, with other work on the machine:
+/// `LATE_PAGE=rows LATE_RUNS=100 LATE_WORKERS=4 LATE_LOAD=8`. `LATE_LOAD` is how many processes keep it busy.
+/// A page can be a script too, `LATE_PAGE=/path/of/one.js`, such as a framework with what it renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures"]
+async fn a_text_that_comes_late() {
+    use futures_util::StreamExt as _;
+    use std::time::Instant;
+
+    let read = |name: &str, or: usize| {
+        std::env::var(name).map_or(or, |value| value.parse().expect("a number"))
+    };
+    let (runs, workers) = (read("LATE_RUNS", 100), read("LATE_WORKERS", 4));
+    let pages = std::env::var("LATE_PAGE").unwrap_or_else(|_| "rows,tree,request,timer".into());
+    let server = &Server::start(workers.max(2));
+    let mut load: Vec<_> = (0..read("LATE_LOAD", 0))
+        .map(|_| {
+            let mut busy = std::process::Command::new("/bin/sh");
+            busy.args(["-c", "while :; do :; done"]).spawn().unwrap()
+        })
+        .collect();
+    for page in pages.split(',') {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let mut took: Vec<(bool, f64, f64)> = futures_util::stream::iter(0..runs)
+                .map(|_| async move {
+                    let tab = Tab::open(engine, &server.url, Limits::default()).await;
+                    if page.contains('/') {
+                        tab.goto("/about").await.unwrap();
+                        let script = std::fs::read_to_string(page).unwrap();
+                        tab.script(&script).await.unwrap();
+                    } else {
+                        tab.goto(&format!("/renders?{page}")).await.unwrap();
+                    }
+                    let loaded = Instant::now();
+                    let text = "internal:text=\"All done\"i >> visible=true >> nth=0";
+                    let seen = tab.assert_visible(text, true).await.is_ok();
+                    let waited = loaded.elapsed().as_secs_f64() * 1000.0;
+                    let rendered = tab.script("window.rendered ?? -1").await;
+                    let rendered = rendered.ok().and_then(|at| at.as_f64()).unwrap_or(-1.0);
+                    tab.close().await;
+                    (seen, waited, rendered)
+                })
+                .buffer_unordered(workers)
+                .collect()
+                .await;
+            took.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let missed = took.iter().filter(|(seen, ..)| !seen).count();
+            let at = |part: usize| took[(took.len() - 1) * part / 100].1;
+            let mut rendered: Vec<f64> = took.iter().map(|(.., at)| *at).collect();
+            rendered.sort_by(f64::total_cmp);
+            println!(
+                "{page} {}: {missed} of {runs} not seen; waited {:.0} ms (p90 {:.0}, most {:.0}); the page rendered at {:.0} (most {:.0})",
+                engine.name(),
+                at(50),
+                at(90),
+                at(100),
+                rendered[rendered.len() / 2],
+                rendered[rendered.len() - 1],
+            );
+        }
+    }
+    for busy in &mut load {
+        busy.kill().unwrap();
+        busy.wait().unwrap();
     }
 }
