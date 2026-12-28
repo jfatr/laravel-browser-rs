@@ -201,6 +201,7 @@ async fn repeat_a_case() {
 
 /// How long a text that comes late takes to be seen, with other work on the machine:
 /// `LATE_PAGE=rows LATE_RUNS=100 LATE_WORKERS=4 LATE_LOAD=8`. `LATE_LOAD` is how many processes keep it busy.
+/// A page can be a script too, `LATE_PAGE=/path/of/one.js`, such as a framework with what it renders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measures"]
 async fn a_text_that_comes_late() {
@@ -224,7 +225,13 @@ async fn a_text_that_comes_late() {
             let mut took: Vec<(bool, f64, f64)> = futures_util::stream::iter(0..runs)
                 .map(|_| async move {
                     let tab = Tab::open(engine, &server.url, Limits::default()).await;
-                    tab.goto(&format!("/renders?{page}")).await.unwrap();
+                    if page.contains('/') {
+                        tab.goto("/about").await.unwrap();
+                        let script = std::fs::read_to_string(page).unwrap();
+                        tab.script(&script).await.unwrap();
+                    } else {
+                        tab.goto(&format!("/renders?{page}")).await.unwrap();
+                    }
                     let loaded = Instant::now();
                     let text = "internal:text=\"All done\"i >> visible=true >> nth=0";
                     let seen = tab.assert_visible(text, true).await.is_ok();
