@@ -7,6 +7,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const [folder, seconds = '20', seed = '1'] = process.argv.slice(2);
+if (!(Number(seconds) > 0 && Number(seconds) < Infinity && Number.isInteger(Number(seed)))) {
+  console.error('The seconds have to be a number above 0, and the seed a whole one');
+  process.exit(2);
+}
 const { chromium } = require(path.resolve(folder));
 
 // The injected script is a string in the bundle, the longest of those that find elements by role.
@@ -238,5 +242,6 @@ function compare(seed, limit) {
   const differences = runs.flatMap((run) => run.differences);
   console.log(JSON.stringify({ ...totals, differences: differences.length }));
   for (const difference of differences.slice(0, 20)) console.log(JSON.stringify(difference));
-  process.exitCode = differences.length > 0 ? 1 : 0;
+  if (!totals['that match']) console.error('Nothing was compared');
+  process.exitCode = differences.length > 0 || !totals['that match'] ? 1 : 0;
 })();

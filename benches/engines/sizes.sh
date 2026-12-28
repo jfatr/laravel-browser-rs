@@ -52,9 +52,14 @@ build() { # a name, the folder and the arguments
 for engine in playwright direct; do
     build "$engine" "$work/$engine"
     binary="$work/target-$engine/release/$engine"
-    whole=$(stat -c %s "$binary")
+    whole=$(wc -c < "$binary")
     strip "$binary"
-    echo ", $(cd "$work/$engine" && cargo tree --offline --prefix none -e normal,build | sort -u | wc -l) crates, binary $((whole / 1024)) KiB, stripped $(($(stat -c %s "$binary") / 1024)) KiB, prints: $("$binary")"
+    stripped=$(wc -c < "$binary")
+    # Each on a line of its own, so that one that fails ends the script.
+    crates=$(cd "$work/$engine" && cargo tree --offline --prefix none --no-dedupe -e normal,build | sort -u | wc -l)
+    printed=$("$binary")
+    [[ $printed == Go ]] || { echo ", but it printed: $printed" >&2; exit 1; }
+    echo ", $((crates)) crates, binary $((whole / 1024)) KiB, stripped $((stripped / 1024)) KiB"
 done
 if [[ ${1:-} != --small ]]; then
     build crate "$root"; echo

@@ -5,6 +5,7 @@ Every operation that `laravel-testing-rs` asks of the browser, from `migration/b
 what `migration/browser-ops.php` generates.
 
 - **Covered**: the prototype does it and `tests/engines.rs` compares it with Playwright.
+- **Checked**: the prototype does it, and a test of its own checks it: Playwright has nothing to compare it with.
 - **Easy**: a protocol command or a few lines in the page, on what is already here.
 - **Hard**: needs a part this engine doesn't have, and the reason.
 
@@ -16,11 +17,11 @@ what `migration/browser-ops.php` generates.
 | `browser_frontend_path`, `browser_route_segment`, `browser_invalid_frontend_path`, `browser_explicit` | Covered | They only read strings |
 | `browser_script`, `browser_script_until`, `browser_poll_script` | Covered | `Page::evaluate` gives the value that playwright-rs gives, dates, nodes and cycles included |
 | `until_held!`, `hold!`, `hold_eq!`, `hold_ne!` | Easy | `until_held!` downcasts Playwright's `Error` and would read `direct::Error` |
-| `browser_check_document` | Covered | Console messages and uncaught errors, in order and complete once a page has loaded |
+| `browser_check_document` | Covered | Console messages and uncaught errors, in order and complete once a page has loaded, those of its workers and of frames in another process too |
 | `browser_capture` | Covered | `Page::still_screenshot`: no caret, animations at their end and one pixel for each of CSS. Documents in frames keep their animations |
 | `browser_timezone` | Covered | `Page::set_timezone` |
 | `browser_select` | Covered | By value or label, one or several, waiting for late options |
-| `browser_fields`, `browser_field`, `browser_click` | Covered | `Page::field` gives the selector: by id, else by name, else by the whole text |
+| `browser_fields`, `browser_field`, `browser_click` | Checked | `Page::field` gives the selector: by id, else by name, else by the whole text |
 | `browser_text_probe`, `browser_wait_text` | Covered | `assert_see` goes on by itself in the next document |
 | `browser_first_number` | Covered | `text` with `nth=0` |
 
@@ -50,7 +51,9 @@ what `migration/browser-ops.php` generates.
 | `resize`, `offline`, the time zone | Covered | |
 | Dark mode, locale, user agent, geolocation, touch, the device | Covered | `ContextOptions`, with the commands that Playwright sends. Tabs that the page opens have none of it |
 | The proxy of `Browse::connect_case` | Covered | `ContextOptions::proxy`, with `CaseProxy` |
-| Extra headers, HTTP credentials | Easy | `Network.setExtraHTTPHeaders` and `Fetch` |
+| Extra headers | Covered | `Page::set_extra_headers`, for workers and frames in another process too |
+| Cookies and local storage of a context, saved and given to another | Covered | `Context::storage_state` and `set_storage_state` |
+| HTTP credentials | Easy | `Fetch` |
 | `back`, `forward` | Covered | |
 | `waitForSelector`, `waitForFunction`, `waitForURL`, the title and the source of the document | Covered | `Page::wait_for`, `wait_for_function`, `wait_for_url`, `title`, `content` |
 | The value of a script with its types: `undefined`, dates, `NaN` | Covered | `Page::evaluate_typed` |
@@ -69,7 +72,7 @@ what `migration/browser-ops.php` generates.
 | CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js`, loaded into a document when a step needs it. `page.js` finds `#id`, `.class`, `tag` and `[name="x"]` by itself |
 | `:near()`, `:above()` and the like, `:light()`, `*` to capture a part, `internal:describe=` | Easy | They fail with an error here, never silently |
 | `internal:control=` (frames) | Hard | See frames |
-| Service workers | Hard | They are targets of their own, live across tabs of a context and answer requests before the network does |
+| Service workers and shared workers | Hard | They are targets of their own, live across tabs of a context and answer requests before the network does |
 | Screenshot comparison (`assertScreenshotMatches`) | Easy for the comparison, hard to match existing images | The comparison isn't the driver's. Images taken by Playwright differ in caret, animations and scale until those are the same |
 | JavaScript coverage (`src/coverage.rs`) | Easy | `Profiler` commands over the same session, but it is written against Playwright's types |
 | Traces and videos | Hard | Playwright's trace is a format with a viewer of its own |

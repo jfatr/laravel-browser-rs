@@ -599,7 +599,7 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
         : STRINGS.has(name)
           ? isText(first) && (given.length === 1 || (name === 'text-matches' && given.length === 2 && isText(second)))
           : name === 'nth-match'
-            ? given.length > 1 && given.at(-1) >= 1 && given.slice(0, -1).every((value) => typeof value === 'object')
+            ? given.length > 1 && Number.isInteger(given.at(-1)) && given.at(-1) >= 1 && given.slice(0, -1).every((value) => typeof value === 'object')
             : given.length === 0;
       if (!isValid) refuse(`wrong argument of :${name}`, source);
     };

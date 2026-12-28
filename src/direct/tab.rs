@@ -20,6 +20,8 @@ pub(super) const SELECTORS: &str = include_str!("selectors.js");
 pub(super) struct Tab {
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    /// Held while a setting goes to the tab and to its children, so that two at once don't mix.
+    pub(super) setting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -29,10 +31,11 @@ pub(super) struct State {
     /// The loader of the document the frame shows.
     pub(super) loader: String,
     pub(super) url: String,
-    /// How many documents the frame has shown.
-    pub(super) commits: u64,
-    /// How many times the document changed its URL and stayed.
-    pub(super) moves: u64,
+    /// How each navigation of the frame ended, in order. Whoever waits for one may look later, when the page
+    /// has gone on.
+    ends: Vec<End>,
+    /// How many times the frame began to go to another document.
+    starts: usize,
     /// The lifecycle events of the current document.
     pub(super) lifecycle: HashSet<String>,
     /// The states of a navigation: the page will ask for it in a later task, it asked the browser for
@@ -48,8 +51,6 @@ pub(super) struct State {
     pub(super) closed: Option<String>,
     /// The origins of the documents that any frame showed.
     pub(super) origins: Vec<String>,
-    /// The loader of each document the frame showed, in order.
-    pub(super) loaders: Vec<String>,
     /// The frames that this session has, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
     /// Whether a frame went to another process, where this session can't follow it.
@@ -60,6 +61,8 @@ pub(super) struct State {
     pub(super) heard: Vec<(String, String)>,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
+    /// What the test set in the tab, for its workers and its frames in another process.
+    pub(super) settings: Vec<Setting>,
 }
 
 /// How long a frame asks for nothing before Playwright says that its network is idle.
@@ -113,6 +116,56 @@ impl Requests {
     }
 }
 
+/// How a navigation of a frame ended.
+#[derive(Debug)]
+pub(super) enum End {
+    /// It shows a document.
+    Document {
+        loader: String,
+        /// Whether it is Chrome's own page about a URL that didn't load.
+        is_failure: bool,
+    },
+    /// The document changed its URL and stayed.
+    Within,
+    /// Nothing came of the start of this number, such as when it became a download.
+    Nothing { start: usize },
+}
+
+impl End {
+    /// What it means for a navigation to `url`. As with Playwright, another document that the page went to by
+    /// itself will do.
+    pub(super) fn arrival(&self, url: &str) -> Result<(), Error> {
+        let problem = match self {
+            Self::Nothing { .. } => "net::ERR_ABORTED at",
+            Self::Document {
+                is_failure: true, ..
+            } => "failed to load",
+            Self::Document { .. } | Self::Within => return Ok(()),
+        };
+        Err(Error::Navigation(format!("{problem} {url}")))
+    }
+}
+
+/// Where a tab was at some time, to tell what came later.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Before {
+    starts: usize,
+    ends: usize,
+}
+
+/// A command that sets something of a tab.
+#[derive(Debug, Clone)]
+pub(super) struct Setting {
+    pub(super) method: &'static str,
+    pub(super) params: Value,
+}
+
+impl Setting {
+    pub(super) fn is_for_workers(&self) -> bool {
+        self.method.starts_with("Network.") || self.method == "Emulation.setUserAgentOverride"
+    }
+}
+
 impl State {
     /// When the network of the page and its frames is quiet, if nothing else is asked for before.
     pub(super) fn quiet_at(&self) -> Option<Instant> {
@@ -120,6 +173,52 @@ impl State {
             .values()
             .map(Requests::quiet_at)
             .try_fold(Instant::now(), |last, one| Some(last.max(one?)))
+    }
+
+    pub(super) const fn before(&self) -> Before {
+        Before {
+            starts: self.starts,
+            ends: self.ends.len(),
+        }
+    }
+
+    /// How the navigations since `before` ended, in order, without the end of one that began before it.
+    pub(super) fn since(&self, before: Before) -> impl Iterator<Item = &End> {
+        (self.ends[before.ends..].iter())
+            .filter(move |end| !matches!(end, End::Nothing { start } if *start <= before.starts))
+    }
+
+    /// How a reload since `before` ended. The page may change its URL meanwhile, which is no end of it.
+    pub(super) fn reloaded(&self, before: Before) -> Option<&End> {
+        self.since(before).find(|end| !matches!(end, End::Within))
+    }
+
+    pub(super) fn has_document(&self) -> bool {
+        (self.ends.iter()).any(|end| matches!(end, End::Document { .. }))
+    }
+
+    /// The loader of the first document since `before`.
+    pub(super) fn document(&self, before: Before) -> Option<&str> {
+        self.since(before).find_map(|end| match end {
+            End::Document { loader, .. } => Some(loader.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The navigation that began ends without a document.
+    fn come_to_nothing(&mut self) {
+        if self.is_started {
+            self.ends.push(End::Nothing { start: self.starts });
+        }
+        self.stay();
+    }
+
+    /// Keep a setting, in the place of the one before it. Scripts add up.
+    pub(super) fn keep(&mut self, setting: Setting) {
+        if setting.method != "Page.addScriptToEvaluateOnNewDocument" {
+            self.settings.retain(|kept| kept.method != setting.method);
+        }
+        self.settings.push(setting);
     }
 
     /// Whether the page is about to be replaced.
@@ -175,6 +274,7 @@ impl State {
                 let id = text(&params["frame"]["id"]);
                 if id == self.frame {
                     self.has_far_frames = false;
+                    self.frames.retain(|frame, _| *frame == id);
                 }
                 let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
                 (self.frames.entry(id))
@@ -213,6 +313,7 @@ impl Tab {
                 ..State::default()
             }),
             changed: watch::channel(()).0,
+            setting: tokio::sync::Mutex::default(),
         }
     }
 
@@ -319,8 +420,10 @@ impl Tab {
                 }
                 let fragment = frame["urlFragment"].as_str().unwrap_or_default();
                 state.url = format!("{}{fragment}", frame["url"].as_str().unwrap_or_default());
-                state.loaders.push(loader.to_owned());
-                state.commits += 1;
+                state.ends.push(End::Document {
+                    loader: loader.to_owned(),
+                    is_failure: frame["unreachableUrl"].is_string(),
+                });
                 state.stay();
             }
             "Page.navigatedWithinDocument" => {
@@ -328,7 +431,7 @@ impl Tab {
                     return;
                 }
                 state.url = params["url"].as_str().unwrap_or_default().to_owned();
-                state.moves += 1;
+                state.ends.push(End::Within);
             }
             "Page.lifecycleEvent" => {
                 if !is_main(&params["frameId"]) {
@@ -376,14 +479,19 @@ impl Tab {
                 }
                 state.is_asked = false;
                 state.is_started = true;
+                state.starts += 1;
             }
             "Page.frameStoppedLoading" => {
                 if !is_main(&params["frameId"]) {
                     return;
                 }
-                state.stay();
+                state.come_to_nothing();
             }
-            "Page.downloadWillBegin" => state.stay(),
+            // The download may be of a link, while the page goes elsewhere.
+            "Page.downloadWillBegin" => {
+                state.is_scheduled = false;
+                state.is_asked = false;
+            }
             "Runtime.consoleAPICalled" => {
                 let text: Vec<String> = params["args"]
                     .as_array()
@@ -399,6 +507,10 @@ impl Tab {
             }
             "Log.entryAdded" => {
                 let entry = &params["entry"];
+                // The worker's own session says it: see `Chrome::attach_child`.
+                if entry["source"] == "worker" {
+                    return;
+                }
                 state.console.push(ConsoleMessage {
                     kind: entry["level"].as_str().unwrap_or_default().to_owned(),
                     text: entry["text"].as_str().unwrap_or_default().to_owned(),
@@ -451,5 +563,92 @@ pub(super) fn thrown(details: &Value) -> String {
         Some(description) => description.to_owned(),
         None if exception.is_object() => shown(exception),
         None => details["text"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{End, Error, Tab};
+
+    /// Whoever waits may look only after the page went on, and hears how the first navigation ended.
+    #[test]
+    fn a_navigation_that_came_to_nothing_is_not_hidden_by_a_later_one() {
+        let tab = Tab::new("main");
+        let before = tab.state().before();
+        let begin = || {
+            let begun = json!({ "frameId": "main", "navigationType": "differentDocument" });
+            tab.receive("Page.frameStartedNavigating", &begun);
+        };
+        let stop = || tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        let is_refused = || {
+            let state = tab.state();
+            let end = state
+                .since(before)
+                .next()
+                .map(|end| end.arrival("/nothing"));
+            matches!(end, Some(Err(Error::Navigation(_))))
+        };
+        begin();
+        stop();
+        assert!(is_refused(), "at once");
+
+        begin();
+        let frame = json!({ "id": "main", "loaderId": "about", "url": "http://localhost/about" });
+        tab.receive("Page.frameNavigated", &json!({ "frame": frame }));
+        stop();
+        assert!(is_refused(), "after another page");
+
+        begin();
+        stop();
+        assert!(
+            is_refused(),
+            "after another page and a second one that came to nothing"
+        );
+    }
+
+    /// A navigation asked for after another ran out of time doesn't end with that one.
+    #[test]
+    fn the_end_of_an_earlier_navigation_is_no_end_of_the_next() {
+        let tab = Tab::new("main");
+        let begun = json!({ "frameId": "main", "navigationType": "reload", "loaderId": "a" });
+        tab.receive("Page.frameStartedNavigating", &begun);
+        let before = tab.state().before();
+        tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        assert!(tab.state().since(before).next().is_none());
+
+        tab.receive("Page.frameStartedNavigating", &begun);
+        let frame = json!({ "id": "main", "loaderId": "a", "url": "http://localhost/a" });
+        tab.receive("Page.frameNavigated", &json!({ "frame": frame }));
+        let moved = json!({ "frameId": "main", "url": "http://localhost/b" });
+        tab.receive("Page.navigatedWithinDocument", &moved);
+        let state = tab.state();
+        assert!(matches!(
+            state.since(before).next(),
+            Some(End::Document { .. })
+        ));
+    }
+
+    /// A step through the history may stay in the document, and a reload never does.
+    #[test]
+    fn a_page_that_moves_does_not_end_its_reload() {
+        let tab = Tab::new("main");
+        let before = tab.state().before();
+        let moved = json!({ "frameId": "main", "url": "http://localhost/b" });
+        tab.receive("Page.navigatedWithinDocument", &moved);
+        assert!(tab.state().reloaded(before).is_none());
+        assert!(matches!(
+            tab.state().since(before).next(),
+            Some(End::Within)
+        ));
+
+        let begun = json!({ "frameId": "main", "navigationType": "reload" });
+        tab.receive("Page.frameStartedNavigating", &begun);
+        tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        assert!(matches!(
+            tab.state().reloaded(before),
+            Some(End::Nothing { .. })
+        ));
     }
 }

@@ -2,14 +2,17 @@
 #![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
 pub mod differences;
+pub mod operations;
+pub mod regressions;
 pub mod scenarios;
 pub mod selectors;
 pub mod sessions;
 pub mod steps;
 pub mod uploads;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,20 +32,30 @@ pub struct Server {
 
 impl Server {
     pub fn start(workers: usize) -> Self {
-        let mut command = Command::new("php");
+        // The shell ends PHP and its workers, a group of processes of their own, when its input closes:
+        // when this goes, or when the tests end in any other way. PHP doesn't end its workers on macOS.
+        let mut command = Command::new("/bin/sh");
         command
-            .args(["-S", "127.0.0.1:0", "tests/fixtures/engines/router.php"])
+            .args([
+                "-c",
+                "php -S 127.0.0.1:0 tests/fixtures/engines/router.php & exec 2>/dev/null; read _; kill -TERM -$$",
+            ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .process_group(0)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if workers > 1 {
             command.env("PHP_CLI_SERVER_WORKERS", workers.to_string());
         }
-        let mut child = command.spawn().expect("install the PHP CLI");
+        let mut child = command.spawn().unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap());
         let url = loop {
             let mut line = String::new();
-            assert!(log.read_line(&mut line).unwrap() > 0, "PHP didn't start");
+            assert!(
+                log.read_line(&mut line).unwrap() > 0,
+                "PHP didn't start: install its CLI"
+            );
             if let Some((_, rest)) = line.split_once("(http://") {
                 break format!("http://{}", rest.split(')').next().unwrap());
             }
@@ -54,10 +67,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // The workers are children of the first process and end with this signal, not with SIGKILL.
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
+        drop(self.child.stdin.take());
         let _ = self.child.wait();
     }
 }
@@ -146,6 +156,8 @@ impl From<pw::Error> for Failure {
             || matches!(error, pw::Error::Io(_) | pw::Error::ElementNotFound(_))
             || has("single file")
             || has("Node is not an HTMLInputElement")
+            || has("Node is not an HTMLElement")
+            || has("Node is not an <input>")
             || has("requires passing a path to a directory")
             || has("not attached to the DOM")
         {
@@ -220,6 +232,8 @@ pub struct Tab {
     driver: Arc<Driver>,
     base: String,
     limits: Limits,
+    /// The files that it uploads, which go with it.
+    files: OnceCell<tempfile::TempDir>,
     /// How long the steps of each name took.
     pub steps: RefCell<Vec<(&'static str, Duration)>>,
 }
@@ -245,7 +259,8 @@ macro_rules! step {
 
 // Resolves once `test` holds: looks again at each change of the document, as the direct engine does.
 const WAIT_IN_PAGE: &str = r"([selector, text, not, timeout]) => new Promise(resolve => {
-  const normalize = text => text.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
+  const space = /[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
+  const normalize = text => text.split(space).filter(Boolean).join(' ');
   const wanted = normalize(text), end = performance.now() + timeout;
   const look = () => {
     const shown = normalize(document.querySelector(selector)?.innerText ?? '');
@@ -333,6 +348,7 @@ impl Tab {
             driver: Arc::new(driver),
             base: base.to_owned(),
             limits,
+            files: OnceCell::new(),
             steps: RefCell::default(),
         }
     }
@@ -443,27 +459,56 @@ impl Tab {
     }
 
     /// Select by value or label, as `browser_select` of laravel-testing-rs does over Playwright.
-    pub async fn select(&self, selector: &str, choice: &str) -> Step {
-        let (target, new) = (selector.to_owned(), choice.to_owned());
+    pub async fn select(&self, selector: &str, choices: &[&str]) -> Step {
+        // The options, in their order, that have a choice as their value or their label.
+        const MATCHES: &str = r"(element, choices) => {
+            const select = element.control || element;
+            const normalize = text => text.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
+            const matches = [];
+            for (const option of select.options) {
+                const label = normalize(option.label), before = choices.length;
+                const byValue = choices.includes(option.value);
+                choices = choices.filter(choice => choice !== option.value && normalize(choice) !== label);
+                if (choices.length === before) continue;
+                matches.push([byValue, byValue ? option.value : option.label]);
+                if (!select.multiple) return matches;
+            }
+            return choices.length ? null : matches;
+        }";
+        let target = selector.to_owned();
+        let wanted: Vec<String> = choices.iter().map(ToString::to_string).collect();
+        let limit = self.limits.action;
         step!(
             self,
             "select",
             |page| {
+                use pw::protocol::SelectOption;
                 let field = page.locator(target);
-                let by_value: bool = field
-                    .evaluate(
-                        "(select, choice) => [...select.options].some(option => option.value === choice)",
-                        Some(&new),
-                    )
-                    .await?;
-                let option = if by_value {
-                    pw::protocol::SelectOption::Value(new)
-                } else {
-                    pw::protocol::SelectOption::Label(new)
-                };
-                Ok(field.select_option(option, None).await.map(drop)?)
+                let deadline = Instant::now() + limit;
+                loop {
+                    let matches: Option<Vec<(bool, String)>> =
+                        field.evaluate(MATCHES, Some(&wanted)).await?;
+                    if let Some(matches) = matches {
+                        let options: Vec<_> = matches
+                            .into_iter()
+                            .map(|(by_value, found)| {
+                                if by_value {
+                                    SelectOption::Value(found)
+                                } else {
+                                    SelectOption::Label(found)
+                                }
+                            })
+                            .collect();
+                        let selected = field.select_option_multiple(&options, None).await;
+                        break Ok(selected.map(drop)?);
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(pw::Error::Timeout("did not find some options".into()).into());
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
             },
-            |tab| Ok(tab.select(selector, &[choice]).await.map(drop)?)
+            |tab| Ok(tab.select(selector, choices).await.map(drop)?)
         )
     }
 
@@ -684,6 +729,23 @@ impl Tab {
         if let ("init", Driver::Direct(context)) = (verb, &*self.driver) {
             return Ok(context.add_init_script(target).await.map(|()| none())?);
         }
+        if verb == "errors" {
+            return Ok(self.page_errors().join(", "));
+        }
+        // A step on the session that must fail, and lets the case go on.
+        if verb == "refused" {
+            let (verb, target) = target.split_once(' ').unwrap();
+            let refused = self.session(verb, target).await.is_err();
+            return Ok(if refused { "refused" } else { "taken" }.into());
+        }
+        let limit = self.limits.assertion;
+        let url = format!("{}{target}", self.base);
+        let (field, files) = if verb == "attach" {
+            self.upload(target)
+        } else {
+            (String::new(), Vec::new())
+        };
+        let (into, given) = (field.clone(), files.clone());
         step!(
             self,
             "operate",
@@ -718,14 +780,57 @@ impl Tab {
                         page.set_default_navigation_timeout(limit).await;
                         none()
                     }
+                    "go-commit" | "go-idle" => {
+                        use pw::protocol::WaitUntil;
+                        let options = pw::protocol::GotoOptions::new();
+                        let options = options.wait_until(if step == "go-idle" {
+                            WaitUntil::NetworkIdle
+                        } else {
+                            WaitUntil::Commit
+                        });
+                        page.goto(&url, Some(options)).await.map(|_| none())?
+                    }
+                    "assert-value" | "assert-count" | "assert-checked" | "assert-unchecked"
+                    | "assert-enabled" | "assert-disabled" => {
+                        let (target, value) = to.split_once('|').unwrap_or((&to, ""));
+                        let check = expect(page.locator(target))
+                            .with_timeout(limit)
+                            .with_poll_interval(POLL_INTERVAL);
+                        match step.as_str() {
+                            "assert-value" => check.to_have_value(value).await,
+                            "assert-count" => check.to_have_count(value.parse().unwrap()).await,
+                            "assert-checked" => check.to_be_checked().await,
+                            "assert-unchecked" => check.not().to_be_checked().await,
+                            "assert-enabled" => check.to_be_enabled().await,
+                            _ => check.to_be_disabled().await,
+                        }
+                        .map(|()| none())?
+                    }
+                    "type-slowly" => {
+                        let (target, text) = to.split_once('|').unwrap();
+                        let pause = pw::protocol::PressSequentiallyOptions::builder().delay(20.0);
+                        page.locator(target)
+                            .press_sequentially(text, pause.build())
+                            .await
+                            .map(|()| none())?
+                    }
+                    "resize" => {
+                        let (width, height) = to.split_once('x').unwrap();
+                        let (width, height) = (width.parse().unwrap(), height.parse().unwrap());
+                        page.set_viewport_size(pw::protocol::Viewport { width, height })
+                            .await
+                            .map(|()| none())?
+                    }
+                    "read-enabled" => locator.is_enabled().await?.to_string(),
+                    "read-focused" => locator.is_focused().await?.to_string(),
+                    "read-texts" => format!("{:?}", locator.all_inner_texts().await?),
                     "read-content" => locator.text_content().await?.unwrap_or_default(),
                     "read-html" => locator.inner_html().await?,
                     "by-text" => page.get_by_text(&to, false).count().await?.to_string(),
                     "by-exact-text" => page.get_by_text(&to, true).count().await?.to_string(),
                     "attach" => {
-                        let (field, files) = upload(&to);
-                        let files: Vec<_> = files.iter().collect();
-                        let field = page.locator(field);
+                        let files: Vec<_> = given.iter().collect();
+                        let field = page.locator(into);
                         match files[..] {
                             [file] => field.set_input_files(file, None).await,
                             _ => field.set_input_files_multiple(&files, None).await,
@@ -815,14 +920,52 @@ impl Tab {
                     }
                     "forward" => tab.forward().await.map(|()| none())?,
                     "reload" => tab.reload().await.map(|()| none())?,
+                    "go-commit" | "go-idle" => {
+                        let ready = if verb == "go-idle" {
+                            direct::Ready::NetworkIdle
+                        } else {
+                            direct::Ready::Commit
+                        };
+                        tab.goto_until(&url, ready, self.limits.action)
+                            .await
+                            .map(|()| none())?
+                    }
+                    "assert-value" => {
+                        let (target, value) = target.split_once('|').unwrap();
+                        tab.assert_value(target, value).await.map(|()| none())?
+                    }
+                    "assert-count" => {
+                        let (target, count) = target.split_once('|').unwrap();
+                        let count = count.parse().unwrap();
+                        tab.assert_count(target, count).await.map(|()| none())?
+                    }
+                    "assert-checked" | "assert-unchecked" => tab
+                        .assert_checked(target, verb == "assert-checked")
+                        .await
+                        .map(|()| none())?,
+                    "assert-enabled" | "assert-disabled" => tab
+                        .assert_enabled(target, verb == "assert-enabled")
+                        .await
+                        .map(|()| none())?,
+                    "type-slowly" => {
+                        let (target, text) = target.split_once('|').unwrap();
+                        tab.type_slowly(target, text, Duration::from_millis(20))
+                            .await
+                            .map(|()| none())?
+                    }
+                    "resize" => {
+                        let (width, height) = target.split_once('x').unwrap();
+                        let (width, height) = (width.parse().unwrap(), height.parse().unwrap());
+                        tab.resize(width, height, 1.0).await.map(|()| none())?
+                    }
+                    "read-enabled" => tab.is_enabled(target).await?.to_string(),
+                    "read-focused" => tab.is_focused(target).await?.to_string(),
+                    "read-texts" => format!("{:?}", tab.texts(target).await?),
                     "read-content" => tab.text_content(target).await?,
                     "read-html" => tab.inner_html(target).await?,
                     "by-text" => tab.count(&by_text(false)).await?.to_string(),
                     "by-exact-text" => tab.count(&by_text(true)).await?.to_string(),
-                    "attach" => {
-                        let (field, files) = upload(target);
-                        tab.set_input_files(field, &files).await.map(|()| none())?
-                    }
+                    "attach" => tab.set_input_files(&field, &files).await.map(|()| none())?,
                     "scroll" => tab.scroll_into_view(target).await.map(|()| none())?,
                     "box" => match tab.bounding_box(target).await? {
                         Some(at) => format!("{} {} {} {}", at.x, at.y, at.width, at.height),
@@ -858,6 +1001,36 @@ impl Tab {
                 })
             }
         )
+    }
+
+    /// A field and the files for it, from `field|one, other`. They are in a folder with some files.
+    fn upload(&self, step: &str) -> (String, Vec<std::path::PathBuf>) {
+        let folder = self.files.get_or_init(|| {
+            let folder = tempfile::tempdir().unwrap();
+            for (name, content) in [
+                ("a.txt", "first"),
+                ("b.csv", "1,2"),
+                ("empty.json", ""),
+                ("Dos ñ.PDF", "%PDF"),
+                ("page.xml", "<a/>"),
+                ("notes.yaml", "a: 1"),
+                ("run.log", "log"),
+                ("photo.jpeg", "x"),
+                ("sheet.xlsx", "x"),
+                ("voice.m4a", "x"),
+                ("odd.zzzz", "x"),
+                ("none", "x"),
+            ] {
+                std::fs::write(folder.path().join(name), content).unwrap();
+            }
+            std::fs::write(folder.path().join("large.bin"), vec![7; 3 << 20]).unwrap();
+            std::fs::create_dir(folder.path().join("folder")).unwrap();
+            folder
+        });
+        let (field, files) = step.split_once('|').unwrap();
+        let files = files.split(", ").filter(|name| !name.is_empty());
+        let files = files.map(|name| folder.path().join(name)).collect();
+        (field.to_owned(), files)
     }
 
     pub async fn screenshot(&self, selector: Option<&str>, full: bool) -> Step<Vec<u8>> {
@@ -969,36 +1142,6 @@ impl Tab {
                 .collect(),
         }
     }
-}
-
-/// A field and the files for it, from `field|one, other`. They are in a folder with some files.
-fn upload(step: &str) -> (&str, Vec<std::path::PathBuf>) {
-    use std::sync::LazyLock;
-    static FOLDER: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
-        let folder = tempfile::tempdir().unwrap();
-        for (name, content) in [
-            ("a.txt", "first"),
-            ("b.csv", "1,2"),
-            ("empty.json", ""),
-            ("Dos ñ.PDF", "%PDF"),
-            ("page.xml", "<a/>"),
-            ("notes.yaml", "a: 1"),
-            ("run.log", "log"),
-            ("photo.jpeg", "x"),
-            ("sheet.xlsx", "x"),
-            ("voice.m4a", "x"),
-            ("odd.zzzz", "x"),
-            ("none", "x"),
-        ] {
-            std::fs::write(folder.path().join(name), content).unwrap();
-        }
-        std::fs::write(folder.path().join("large.bin"), vec![7; 3 << 20]).unwrap();
-        std::fs::create_dir(folder.path().join("folder")).unwrap();
-        folder
-    });
-    let (field, files) = step.split_once('|').unwrap();
-    let files = files.split(", ").filter(|name| !name.is_empty());
-    (field, files.map(|name| FOLDER.path().join(name)).collect())
 }
 
 /// The size of a PNG and a hash of all of it.

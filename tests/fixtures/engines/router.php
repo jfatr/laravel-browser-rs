@@ -97,7 +97,14 @@ switch ($path) {
         $redirect('/login');
         break;
     case '/headers':
-        echo '<p id="log">'.htmlspecialchars(($_SERVER['HTTP_X_ROLE'] ?? 'none').' '.($_SERVER['HTTP_COOKIE'] ?? 'no cookies')).'</p>';
+        echo '<p id="log">'.$text(($_SERVER['HTTP_X_ROLE'] ?? 'none').' '.($_SERVER['HTTP_X_OTHER'] ?? 'none').' '.($_SERVER['HTTP_COOKIE'] ?? 'no cookies')).'</p>';
+        break;
+    case '/no-eval':
+        header("Content-Security-Policy: script-src 'unsafe-inline'");
+        $page('No eval', <<<'HTML'
+            <p id="log"></p>
+            <script>try { eval('1'); log.textContent = 'allowed' } catch { log.textContent = 'forbidden' }</script>
+            HTML);
         break;
     case '/remember':
         echo '<script>localStorage.setItem("role","admin");sessionStorage.setItem("tab","1")</script>';

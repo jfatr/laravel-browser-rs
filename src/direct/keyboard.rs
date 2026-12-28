@@ -372,8 +372,9 @@ mod tests {
         let press = |keys| Held::default().press(keys);
         assert_eq!(press("+").unwrap()[0]["code"], "Equal");
         assert_eq!(press("Control++").unwrap()[1]["key"], "+");
-        assert!(press("Nothing").is_err());
-        assert!(press("a+").is_err());
+        for nothing in ["Nothing", "Control+", "++", "", "a+"] {
+            assert!(press(nothing).is_err(), "{nothing}");
+        }
     }
 
     #[test]
