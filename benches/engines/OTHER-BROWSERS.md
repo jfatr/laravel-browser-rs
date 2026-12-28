@@ -121,8 +121,9 @@ The figures above are of the direct engine of pull request 14. It then got selec
 - Both browsers pass the same scenarios: 12 on Blood with either driver, 6 on bareweb.
 - Of 234 cases, 222 end as on Chrome with the direct engine and 213 with Playwright, 3 of these pictures that never match.
   The wrong passes on Blood are the same 2. bareweb has 40.
-- **New: `still_screenshot` fails on Blood** with "Iterator is not an object", in the step that stops the page's
-  animations. The same statements in a small script work, so the cause isn't known. Plain screenshots work.
+- `still_screenshot` failed on Blood with "Iterator is not an object" and works since the engine changed again later that
+  day. The cause wasn't found. On that last engine 226 of 238 cases end as on Chrome with the direct engine, with the same
+  2 wrong passes. The times weren't taken again.
 - The gain stays: 4395 ms on Chrome and 2553 on Blood with 1 worker, 3049 and 1393 with 4 (direct engine, 5 rounds,
   `results/blood-later-engine.json`).
 

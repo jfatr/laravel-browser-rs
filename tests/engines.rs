@@ -58,6 +58,74 @@ async fn both_engines_upload_alike() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for keys that stay down, drags and whole documents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_take_the_same_steps() {
+    use engines::steps::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+/// A device, a language and a place are of one context, and a script's value keeps its type.
+#[tokio::test]
+async fn a_context_shows_its_pages_as_it_is_told() {
+    use laravel_browser::direct::{Browser, ContextOptions, Device, Ready};
+
+    let server = Server::start(1);
+    let mut options = ContextOptions::default();
+    options.viewport = (375, 812);
+    options.device = Some(Device {
+        scale: 3.0,
+        is_mobile: true,
+        has_touch: true,
+    });
+    options.locale = Some("es-ES".into());
+    options.timezone = Some("America/New_York".into());
+    options.color_scheme = Some("dark".into());
+    options.user_agent = Some("Test/1.0 (Linux; Android 14)".into());
+    options.geolocation = Some((41.4, 2.2));
+    options.permissions = vec!["geolocation".into()];
+    options.follows_network = true;
+    let browser = Browser::launch(&Default::default()).unwrap();
+    let context = browser.context_with(&server.url, options).await.unwrap();
+    let page = context.page();
+    page.listen("tell").await.unwrap();
+    page.add_init_script("window.tell('began')").await.unwrap();
+    context.visit("/about").await.unwrap();
+    page.wait_until(Ready::NetworkIdle).await.unwrap();
+    let shown = page
+        .evaluate(
+            "() => [screen.width, devicePixelRatio, navigator.maxTouchPoints > 0, navigator.language, new Date(0).getHours(), \
+             matchMedia('(prefers-color-scheme: dark)').matches, navigator.userAgent]",
+            None,
+        )
+        .await
+        .unwrap();
+    let wanted = serde_json::json!([
+        375,
+        3,
+        true,
+        "es-ES",
+        19,
+        true,
+        "Test/1.0 (Linux; Android 14)"
+    ]);
+    assert_eq!(shown, wanted);
+    let place = "() => new Promise(done => navigator.geolocation.getCurrentPosition(at => done(at.coords.latitude)))";
+    assert_eq!(page.evaluate(place, None).await.unwrap(), 41.4);
+    assert_eq!(page.heard("tell"), ["began"]);
+    let typed = page
+        .evaluate_typed("[undefined, new Date(0)]")
+        .await
+        .unwrap();
+    let wanted =
+        serde_json::json!({ "a": [{ "v": "undefined" }, { "d": "1970-01-01T00:00:00.000Z" }] });
+    assert_eq!(typed, wanted);
+    assert!(page.is_expression("() => 1").await.unwrap());
+    assert!(!page.is_expression("return 1").await.unwrap());
+    context.close_and_wait().await.unwrap();
+    assert!(browser.is_running());
+}
+
 /// The same for cookies, storage and headers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_engines_keep_the_same_session() {
@@ -217,11 +285,83 @@ async fn a_step_before_the_first_page() {
     page.assert_path("/").await.unwrap();
 }
 
+/// A tab that something still holds when its test ends goes nowhere, as Playwright's.
+#[tokio::test]
+async fn a_closed_context_takes_no_more_steps() {
+    use laravel_browser::direct::{Browser, Error};
+    let server = Server::start(1);
+    let browser = Browser::shared().unwrap();
+    let (first, second) = (
+        browser.context(&server.url).await.unwrap(),
+        browser.context(&server.url).await.unwrap(),
+    );
+    first.visit("/about").await.unwrap();
+    first.close();
+    first.close();
+    let went = first.page().goto("about:blank").await;
+    assert!(matches!(went, Err(Error::Closed(_))), "{went:?}");
+    let read = first.page().evaluate("1", None).await;
+    assert!(matches!(read, Err(Error::Closed(_))), "{read:?}");
+    assert!(first.page().text("h1").await.is_err());
+    assert!(first.cookies().await.is_err());
+    second.visit("/about").await.unwrap();
+}
+
+/// Before it goes anywhere, a tab has the size that it will have.
+#[tokio::test]
+async fn the_size_of_the_first_document() {
+    let server = Server::start(1);
+    let mut sizes = Vec::new();
+    for engine in [Engine::Playwright, Engine::Direct] {
+        let tab = Tab::open(engine, &server.url, Limits::default()).await;
+        sizes.push(tab.script(engines::differences::SIZE).await.unwrap());
+        tab.close().await;
+    }
+    assert_eq!(sizes[0], sizes[1]);
+}
+
+/// While an assertion waits, a page that renders in many small steps has to get to its end, and one that is
+/// busy when the time is over is looked at once more. What comes later isn't seen on either engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assertion_lets_the_page_render() {
+    let server = &Server::start(4);
+    let limits = Limits {
+        assertion: std::time::Duration::from_secs(1),
+        ..Limits::default()
+    };
+    for (page, text, is_seen) in [
+        ("rows", "All done", None),
+        ("busy-2000", "All done", Some(true)),
+        ("busy-2000", "Not done", Some(false)),
+        ("after-2000", "All done", Some(false)),
+        ("timer-2000", "All done", Some(false)),
+    ] {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let limits = if is_seen.is_some() {
+                limits
+            } else {
+                Limits::default()
+            };
+            let tab = Tab::open(engine, &server.url, limits).await;
+            tab.goto(&format!("/renders?{page}")).await.unwrap();
+            let selector = format!("internal:text=\"{text}\"i >> visible=true >> nth=0");
+            let seen = tab.assert_visible(&selector, true).await;
+            assert_eq!(
+                seen.is_ok(),
+                is_seen.unwrap_or(true),
+                "{text} in {page} on {}: {seen:?}",
+                engine.name()
+            );
+            tab.close().await;
+        }
+    }
+}
+
 /// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, operations, selectors, sessions, uploads};
+    use engines::{differences, differences::run, operations, selectors, sessions, steps, uploads};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -231,7 +371,8 @@ async fn repeat_a_case() {
         .chain(selectors::CASES)
         .chain(uploads::CASES)
         .chain(operations::CASES)
-        .chain(sessions::CASES);
+        .chain(sessions::CASES)
+        .chain(steps::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {
@@ -366,6 +507,81 @@ async fn another_browser() {
                 "differs"
             };
             println!("stack | {name} | {same} | {expected:?} | {outcome:?}");
+        }
+    }
+}
+
+/// A process that keeps one processor busy until this goes, also when the test panics.
+struct Busy(std::process::Child);
+
+impl Busy {
+    fn start() -> Self {
+        let mut busy = std::process::Command::new("/bin/sh");
+        Self(busy.args(["-c", "while :; do :; done"]).spawn().unwrap())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// How long a text that comes late takes to be seen, with other work on the machine:
+/// `LATE_PAGE=rows LATE_RUNS=100 LATE_WORKERS=4 LATE_LOAD=8`. `LATE_LOAD` is how many processes keep it busy.
+/// A page can be a script too, `LATE_PAGE=/path/of/one.js`, such as a framework with what it renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures"]
+async fn a_text_that_comes_late() {
+    use futures_util::StreamExt as _;
+    use std::time::Instant;
+
+    let read = |name: &str, or: usize| {
+        std::env::var(name).map_or(or, |value| value.parse().expect("a number"))
+    };
+    let (runs, workers) = (read("LATE_RUNS", 100), read("LATE_WORKERS", 4));
+    let pages = std::env::var("LATE_PAGE").unwrap_or_else(|_| "rows,tree,request,timer".into());
+    let server = &Server::start(workers.max(2));
+    let _load: Vec<_> = (0..read("LATE_LOAD", 0)).map(|_| Busy::start()).collect();
+    for page in pages.split(',') {
+        for engine in [Engine::Playwright, Engine::Direct] {
+            let mut took: Vec<(bool, f64, f64)> = futures_util::stream::iter(0..runs)
+                .map(|_| async move {
+                    let tab = Tab::open(engine, &server.url, Limits::default()).await;
+                    if page.contains('/') {
+                        tab.goto("/about").await.unwrap();
+                        let script = std::fs::read_to_string(page).unwrap();
+                        tab.script(&script).await.unwrap();
+                    } else {
+                        tab.goto(&format!("/renders?{page}")).await.unwrap();
+                    }
+                    let loaded = Instant::now();
+                    let text = "internal:text=\"All done\"i >> visible=true >> nth=0";
+                    let seen = tab.assert_visible(text, true).await.is_ok();
+                    let waited = loaded.elapsed().as_secs_f64() * 1000.0;
+                    let rendered = tab.script("window.rendered ?? -1").await;
+                    let rendered = rendered.ok().and_then(|at| at.as_f64()).unwrap_or(-1.0);
+                    tab.close().await;
+                    (seen, waited, rendered)
+                })
+                .buffer_unordered(workers)
+                .collect()
+                .await;
+            took.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let missed = took.iter().filter(|(seen, ..)| !seen).count();
+            let at = |part: usize| took[(took.len() - 1) * part / 100].1;
+            let mut rendered: Vec<f64> = took.iter().map(|(.., at)| *at).collect();
+            rendered.sort_by(f64::total_cmp);
+            println!(
+                "{page} {}: {missed} of {runs} not seen; waited {:.0} ms (p90 {:.0}, most {:.0}); the page rendered at {:.0} (most {:.0})",
+                engine.name(),
+                at(50),
+                at(90),
+                at(100),
+                rendered[rendered.len() / 2],
+                rendered[rendered.len() - 1],
+            );
         }
     }
 }

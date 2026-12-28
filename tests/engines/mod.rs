@@ -9,6 +9,7 @@ pub mod regressions;
 pub mod scenarios;
 pub mod selectors;
 pub mod sessions;
+pub mod steps;
 pub mod uploads;
 
 use std::cell::{OnceCell, RefCell};
@@ -760,6 +761,7 @@ impl Tab {
             return Ok(if refused { "refused" } else { "taken" }.into());
         }
         let limit = self.limits.assertion;
+        let action = self.limits.action;
         let url = format!("{}{target}", self.base);
         let (field, files) = if verb == "attach" {
             self.upload(target)
@@ -796,6 +798,11 @@ impl Tab {
                     "back" => page.go_back(None).await.map(|_| none())?,
                     "forward" => page.go_forward(None).await.map(|_| none())?,
                     "reload" => page.reload(None).await.map(|_| none())?,
+                    "resize" => {
+                        let (width, height) = size(&to);
+                        let size = pw::protocol::Viewport { width, height };
+                        page.set_viewport_size(size).await.map(|()| none())?
+                    }
                     "navigation-limit" => {
                         let limit = to.parse().unwrap();
                         page.set_default_navigation_timeout(limit).await;
@@ -832,13 +839,6 @@ impl Tab {
                         let pause = pw::protocol::PressSequentiallyOptions::builder().delay(20.0);
                         page.locator(target)
                             .press_sequentially(text, pause.build())
-                            .await
-                            .map(|()| none())?
-                    }
-                    "resize" => {
-                        let (width, height) = to.split_once('x').unwrap();
-                        let (width, height) = (width.parse().unwrap(), height.parse().unwrap());
-                        page.set_viewport_size(pw::protocol::Viewport { width, height })
                             .await
                             .map(|()| none())?
                     }
@@ -881,6 +881,65 @@ impl Tab {
                         context.add_init_script(&to).await.map(|()| none())?
                     }
                     "picture-of" => fingerprint(&locator.screenshot(None).await?),
+                    "jpeg-of" => {
+                        let (target, quality) = to.split_once('|').unwrap();
+                        let options = ScreenshotOptions::builder()
+                            .screenshot_type(pw::protocol::ScreenshotType::Jpeg)
+                            .quality(quality.parse().unwrap())
+                            .build();
+                        hashed(&page.locator(target).screenshot(options).await?)
+                    }
+                    "wait-for" => {
+                        use pw::protocol::{WaitForOptions, WaitForState as S};
+                        let (target, state, strict) = presence(&to);
+                        let state = match state {
+                            "attached" => S::Attached,
+                            "detached" => S::Detached,
+                            "visible" => S::Visible,
+                            _ => S::Hidden,
+                        };
+                        let mut locator = page.locator(target);
+                        if !strict {
+                            locator = locator.first();
+                        }
+                        let options = WaitForOptions::builder().state(state).build();
+                        locator.wait_for(options).await.map(|()| none())?
+                    }
+                    "any-visible" => {
+                        let mut is_visible = false;
+                        for at in 0..locator.count().await?.min(100) {
+                            is_visible |= locator.nth(at as i32).is_visible().await?;
+                        }
+                        is_visible.to_string()
+                    }
+                    "viewport" => {
+                        let (width, height) = size(&to);
+                        let size = pw::protocol::Viewport { width, height };
+                        page.set_viewport_size(size).await.map(|()| none())?
+                    }
+                    "wait-function" => page.wait_for_function(&to, None).await.map(|_| none())?,
+                    "wait-url" => {
+                        let options = pw::protocol::GotoOptions::new()
+                            .timeout(action)
+                            .wait_until(pw::protocol::WaitUntil::Load);
+                        page.wait_for_url(&format!("**{to}"), Some(options))
+                            .await
+                            .map(|()| none())?
+                    }
+                    "hold" => page.keyboard().down(&to).await.map(|()| none())?,
+                    "release" => page.keyboard().up(&to).await.map(|()| none())?,
+                    "drag" => {
+                        let (from, to) = to.split_once('|').unwrap();
+                        let to = page.locator(to);
+                        page.locator(from)
+                            .drag_to(&to, None)
+                            .await
+                            .map(|()| none())?
+                    }
+                    "page-title" => page.title().await?,
+                    "page-source" => page.content().await?,
+                    "editable" => locator.is_editable().await?.to_string(),
+                    "all-contents" => locator.all_text_contents().await?.join("|"),
                     "offline" => {
                         let context = page.context()?;
                         context.set_offline(to == "true").await.map(|()| none())?
@@ -918,6 +977,10 @@ impl Tab {
                             _ => click.force = true,
                         }
                         tab.click_with(target, &click).await.map(|()| none())?
+                    }
+                    "resize" => {
+                        let (width, height) = size(target);
+                        tab.resize(width, height, 1.0).await.map(|()| none())?
                     }
                     "back" => tab.back().await.map(|()| none())?,
                     "navigation-limit" => {
@@ -960,11 +1023,6 @@ impl Tab {
                             .await
                             .map(|()| none())?
                     }
-                    "resize" => {
-                        let (width, height) = target.split_once('x').unwrap();
-                        let (width, height) = (width.parse().unwrap(), height.parse().unwrap());
-                        tab.resize(width, height, 1.0).await.map(|()| none())?
-                    }
                     "read-enabled" => tab.is_enabled(target).await?.to_string(),
                     "read-focused" => tab.is_focused(target).await?.to_string(),
                     "read-texts" => format!("{:?}", tab.texts(target).await?),
@@ -992,6 +1050,40 @@ impl Tab {
                         tab.wait_for_state(target, state).await.map(|()| none())?
                     }
                     "picture-of" => fingerprint(&tab.screenshot_element(target).await?),
+                    "jpeg-of" => {
+                        let (target, quality) = target.split_once('|').unwrap();
+                        hashed(&tab.jpeg_element(target, quality.parse().unwrap()).await?)
+                    }
+                    "wait-for" => {
+                        use direct::Presence as P;
+                        let (target, state, strict) = presence(target);
+                        let state = match state {
+                            "attached" => P::Attached,
+                            "detached" => P::Detached,
+                            "visible" => P::Visible,
+                            _ => P::Hidden,
+                        };
+                        tab.wait_for(target, state, strict).await.map(|()| none())?
+                    }
+                    "any-visible" => tab.is_any_visible(target).await?.to_string(),
+                    "viewport" => {
+                        let (width, height) = size(target);
+                        tab.set_viewport(width, height).await.map(|()| none())?
+                    }
+                    "wait-function" => tab.wait_for_function(target).await.map(|()| none())?,
+                    "wait-url" => {
+                        (tab.wait_for_url(|url| url.ends_with(target)).await).map(|()| none())?
+                    }
+                    "hold" => tab.hold_key(target).await.map(|()| none())?,
+                    "release" => tab.release_key(target).await.map(|()| none())?,
+                    "drag" => {
+                        let (from, to) = target.split_once('|').unwrap();
+                        tab.drag(from, to).await.map(|()| none())?
+                    }
+                    "page-title" => tab.title().await?,
+                    "page-source" => tab.content().await?,
+                    "editable" => tab.is_editable(target).await?.to_string(),
+                    "all-contents" => tab.text_contents(target).await?.join("|"),
                     "offline" => tab.set_offline(target == "true").await.map(|()| none())?,
                     "picture" => fingerprint(&tab.still_screenshot(target == "full").await?),
                     _ => panic!("no step {verb}"),
@@ -1203,13 +1295,30 @@ pub fn endpoint() -> &'static str {
         .0
 }
 
+/// `800x600`
+fn size(step: &str) -> (u32, u32) {
+    let (width, height) = step.split_once('x').unwrap();
+    (width.parse().unwrap(), height.parse().unwrap())
+}
+
+/// An element, the state to wait for, and whether two are an error: `selector|state|strict`.
+fn presence(step: &str) -> (&str, &str, bool) {
+    let mut parts = step.split('|');
+    let (target, state) = (parts.next().unwrap(), parts.next().unwrap());
+    (target, state, parts.next() == Some("strict"))
+}
+
 /// The size of a PNG and a hash of all of it.
 fn fingerprint(png: &[u8]) -> String {
-    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    format!("{}x{} {}", side(16), side(20), hashed(png))
+}
+
+fn hashed(picture: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     let mut hasher = DefaultHasher::new();
-    png.hash(&mut hasher);
-    format!("{}x{} {:x}", side(16), side(20), hasher.finish())
+    picture.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 /// The browser of the process, launched as `src/driver.rs` does: once, on first use. The variable

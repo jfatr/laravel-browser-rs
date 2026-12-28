@@ -12,6 +12,17 @@ pub const LIMITS: Limits = Limits {
 const LOG: &str = "<p id=log></p><script>const log = text => document.getElementById('log').textContent += text + ' ';\
     addEventListener('click', event => log('click:' + (event.target.id || event.target.localName)), true)</script>";
 
+/// All that a page can read of the size of its window and of the screen, with an event when it changes.
+macro_rules! size {
+    () => {
+        "JSON.stringify([innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.height, screen.availWidth, screen.availHeight, screen.availLeft, screen.availTop, screenX, screenY, devicePixelRatio, screen.orientation.type, screen.orientation.angle, visualViewport.width, visualViewport.height, visualViewport.scale, document.documentElement.clientWidth, matchMedia(`(device-width: ${innerWidth}px)`).matches, matchMedia('(orientation: portrait)').matches])"
+    };
+}
+
+pub(super) use size;
+
+pub const SIZE: &str = size!();
+
 pub type Case = (&'static str, &'static str, &'static str);
 
 /// A name, the page, and the steps: one a line, and the first that fails ends the case. `@NL@` is a line break.
@@ -241,6 +252,11 @@ pub const CASES: &[Case] = &[
         "select #s|B",
     ),
     ("select on a field", "<input id=s>", "select #s|B"),
+    (
+        "keys that select, move and delete",
+        "<textarea id=f>one two\nthree four</textarea>",
+        "keys #f|Control+End\nkeys #f|Control+Backspace\nread-value #f\nkeys #f|Shift+ArrowLeft\nkeys #f|Delete\nread-value #f\nkeys #f|Control+Shift+ArrowLeft\nkeys #f|x\nread-value #f\nkeys #f|Control+Home\nkeys #f|Shift+End\nkeys #f|Backspace\nread-value #f\nkeys #f|Control+z\nread-value #f\nkeys #f|Control+A\nkeys #f|y\nread-value #f\nkeys #f|Control+Shift+a\nkeys #f|z\nread-value #f\nkeys #f|Meta+a\nkeys #f|w\nread-value #f\nkeys #f|Alt+a\nread-value #f",
+    ),
     ("unknown key", "<input id=f>", "keys #f|Nothing"),
     (
         "select all and delete",
@@ -583,6 +599,36 @@ pub const CASES: &[Case] = &[
         "picture of a page scrolled down",
         "<div style='height:2000px;background:linear-gradient(red,blue)'>A</div>",
         "script scrollTo(0, 500)\npicture window",
+    ),
+    // While it loads, Chrome sometimes says 0 for `outerWidth`, on either engine.
+    (
+        "size of the window",
+        "<script>log([innerWidth, innerHeight, screen.width, screen.availHeight])</script>",
+        concat!("script ", size!()),
+    ),
+    // On both engines the window itself may change after the event, so the log leaves its size out.
+    (
+        "size of the window once it changes",
+        "<script>addEventListener('resize', () => document.getElementById('log').textContent = [innerWidth, innerHeight, screen.width])</script>",
+        concat!(
+            "resize 1728x1117\nscript ",
+            size!(),
+            "\nresize 500x900\nscript ",
+            size!(),
+            "\nresize 500x900\nresize 1280x720\nscript ",
+            size!(),
+            "\nscript new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(1))))"
+        ),
+    ),
+    (
+        "size of the window in the pages that follow",
+        "",
+        concat!(
+            "resize 500x900\ngo /about\nscript ",
+            size!(),
+            "\nreload\nscript ",
+            size!()
+        ),
     ),
     ("wrong path", "<p>A</p>", "path /elsewhere"),
     (

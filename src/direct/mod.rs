@@ -28,12 +28,14 @@ mod context;
 mod files;
 mod keyboard;
 mod page;
+mod steps;
 mod tab;
 mod transport;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
-pub use self::context::{Context, ContextOptions, Cookie, StorageState};
+pub use self::context::{Context, ContextOptions, Cookie, Device, StorageState};
 pub use self::page::{Button, Click, ConsoleMessage, Page, Ready, Rect, State};
+pub use self::steps::Presence;
 
 /// Why a step of a direct browser test failed.
 #[derive(Debug, Clone, thiserror::Error)]
