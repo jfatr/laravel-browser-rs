@@ -5,9 +5,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::Error;
-use super::chrome::{Browser, Chrome};
+use super::chrome::{Browser, Chrome, children, limited};
 use super::page::{self, Page};
-use super::tab::{SCRIPT, Tab, WORLD, thrown};
+use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -103,15 +103,41 @@ impl StorageState {
     }
 }
 
+/// A browser context, which goes with everything in it when its owner does.
+#[derive(Debug)]
+struct Isolated {
+    browser: Browser,
+    id: String,
+    is_disposed: AtomicBool,
+}
+
+impl Isolated {
+    fn dispose(&self) {
+        if self.is_disposed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // Nobody waits for the answer: the next test has a context of its own.
+        drop(self.browser.chrome.send(
+            None,
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": self.id }),
+        ));
+    }
+}
+
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
 /// An isolated session of the browser with one tab. Dropping it closes the tab and forgets its
 /// cookies and storage.
 #[derive(Debug)]
 pub struct Context {
-    browser: Browser,
-    id: String,
+    isolated: Isolated,
     base_url: String,
     page: Page,
-    is_closed: AtomicBool,
 }
 
 impl Context {
@@ -120,10 +146,21 @@ impl Context {
         base_url: &str,
         options: ContextOptions,
     ) -> Result<Self, Error> {
+        limited(
+            "opening a context",
+            Self::set_up(browser, base_url, options),
+        )
+        .await
+    }
+
+    async fn set_up(
+        browser: Browser,
+        base_url: &str,
+        options: ContextOptions,
+    ) -> Result<Self, Error> {
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
-            .call(
-                None,
+            .make(
                 "Target.createBrowserContext",
                 options.proxy.as_ref().map_or_else(
                     || json!({}),
@@ -132,52 +169,55 @@ impl Context {
                 ),
             )
             .await?;
-        let id = text(&created, "browserContextId");
-        let (target, session) = attach(&chrome, &id).await?;
+        // From here on it goes if anything fails, or if nobody waits for it any more.
+        let isolated = Isolated {
+            browser: browser.clone(),
+            id: text(&created, "browserContextId"),
+            is_disposed: AtomicBool::new(false),
+        };
+        let target = open_tab(&chrome, &isolated.id).await?;
+        let session = attach(&chrome, &target).await?;
         let tab = Arc::new(Tab::new(&target));
         chrome.add_tab(&session, Arc::clone(&tab));
+        let families = json!({ "fontFamilies": fonts() });
+        tab.state().keep(Setting {
+            method: "Page.setFontFamilies",
+            params: families.clone(),
+        });
 
         let window = chrome
-            .call(
-                None,
-                "Browser.getWindowForTarget",
-                json!({ "targetId": target }),
-            )
+            .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
             .await?;
         let window = window["windowId"].clone();
         let (width, height) = options.viewport;
-        let mut last = None;
-        let size = page::size(&window, width, height, 1.0);
-        for (method, params) in [
+        let [bounds, metrics] = page::size(&window, width, height, 1.0);
+        let set_up = [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
             ("Runtime.enable", json!({})),
             ("Log.enable", json!({})),
+            ("Target.setAutoAttach", children()),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
                 // Not in the empty document, which few tests use: see `Page::world`.
                 json!({ "source": SCRIPT, "worldName": WORLD }),
             ),
-            ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
+            ("Page.setFontFamilies", families),
             (
                 "Emulation.setFocusEmulationEnabled",
                 json!({ "enabled": true }),
             ),
+            bounds,
+            metrics,
         ]
-        .into_iter()
-        .chain(size)
-        {
-            last = Some(chrome.send(Some(&session), method, params));
-        }
-        if let Some(last) = last {
-            last.await?;
+        .map(|(method, params)| chrome.send(Some(&session), method, params));
+        for done in set_up {
+            done.await?;
         }
         Ok(Self {
-            page: Page::new(browser.clone(), session, window, tab, options),
-            browser,
-            id,
+            page: Page::new(browser, session, window, tab, options),
+            isolated,
             base_url: base_url.trim_end_matches('/').to_owned(),
-            is_closed: AtomicBool::new(false),
         })
     }
 
@@ -192,18 +232,9 @@ impl Context {
     /// Close the tab and forget the cookies and the storage now, whoever still has the context. Every later step
     /// is an [`Error::Closed`].
     pub fn close(&self) {
-        if self.is_closed.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let chrome = &self.browser.chrome;
-        chrome.remove_tab(self.page.session());
+        self.chrome().remove_tab(self.page.session());
         self.page.closed();
-        // Nobody waits for the answer: the next test has a context of its own.
-        drop(chrome.send(
-            None,
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": self.id }),
-        ));
+        self.isolated.dispose();
     }
 
     /// The context's tab.
@@ -252,33 +283,7 @@ impl Context {
 
     /// Add cookies, in the place of those with the same name, domain and path. One that ended is deleted.
     pub async fn add_cookies(&self, cookies: &[Cookie]) -> Result<(), Error> {
-        // Chrome would take another word for none.
-        for Cookie {
-            name, same_site, ..
-        } in cookies
-        {
-            if let Some(same_site) = same_site
-                && !["Strict", "Lax", "None"].contains(&same_site.as_str())
-            {
-                return Err(Error::Script(format!(
-                    "the cookie {name} is for the same site as `{same_site}`"
-                )));
-            }
-        }
-        let cookies: Vec<Value> = cookies
-            .iter()
-            .map(|cookie| {
-                let mut written = json!({
-                    "name": cookie.name, "value": cookie.value, "domain": cookie.domain, "path": cookie.path,
-                    "expires": cookie.expires, "httpOnly": cookie.http_only, "secure": cookie.secure,
-                });
-                if let Some(same_site) = &cookie.same_site {
-                    written["sameSite"] = json!(same_site);
-                }
-                written
-            })
-            .collect();
-        self.storage("Storage.setCookies", json!({ "cookies": cookies }))
+        self.storage("Storage.setCookies", written(cookies)?)
             .await
             .map(drop)
     }
@@ -312,10 +317,12 @@ impl Context {
     /// Put `state` in the place of the cookies and the storage that the context has. The storage of the
     /// origins that it showed goes, whether `state` has them or not. The current page stays as it is.
     pub async fn set_storage_state(&self, state: &StorageState) -> Result<(), Error> {
+        // A state that can't be written leaves the one there is.
+        let cookies = written(&state.cookies)?;
         self.page.clear_cache().await?;
         self.clear_cookies().await?;
         if !state.cookies.is_empty() {
-            self.add_cookies(&state.cookies).await?;
+            self.storage("Storage.setCookies", cookies).await?;
         }
         let given = state.local_storage.iter().map(|(origin, _)| origin.clone());
         let mut origins = self.page.origins();
@@ -350,16 +357,21 @@ impl Context {
     /// The name that the browser gives itself in each request.
     pub async fn user_agent(&self) -> Result<String, Error> {
         let version = self
+            .isolated
             .browser
             .chrome
-            .call(None, "Browser.getVersion", json!({}))
+            .ask("Browser.getVersion", json!({}))
             .await?;
         Ok(text(&version, "userAgent"))
     }
 
+    const fn chrome(&self) -> &Arc<Chrome> {
+        &self.isolated.browser.chrome
+    }
+
     async fn storage(&self, method: &'static str, mut params: Value) -> Result<Value, Error> {
-        params["browserContextId"] = json!(self.id);
-        self.browser.chrome.call(None, method, params).await
+        params["browserContextId"] = json!(self.isolated.id);
+        self.isolated.browser.chrome.ask(method, params).await
     }
 }
 
@@ -374,16 +386,21 @@ struct Blank<'a> {
 
 impl<'a> Blank<'a> {
     async fn open(context: &'a Context) -> Result<Self, Error> {
-        let chrome = &context.browser.chrome;
-        let (target, session) = attach(chrome, &context.id).await?;
-        let tab = Arc::new(Tab::new(&target));
-        chrome.add_tab(&session, Arc::clone(&tab));
-        let blank = Self {
+        limited("opening a tab", Self::set_up(context)).await
+    }
+
+    async fn set_up(context: &'a Context) -> Result<Self, Error> {
+        let chrome = context.chrome();
+        let target = open_tab(chrome, &context.isolated.id).await?;
+        // From here on dropping it closes the tab.
+        let mut blank = Self {
             context,
+            tab: Arc::new(Tab::new(&target)),
             target,
-            session,
-            tab,
+            session: String::new(),
         };
+        blank.session = attach(chrome, &blank.target).await?;
+        chrome.add_tab(&blank.session, Arc::clone(&blank.tab));
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
@@ -397,14 +414,14 @@ impl<'a> Blank<'a> {
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, Error> {
-        let chrome = &self.context.browser.chrome;
-        chrome.call(Some(&self.session), method, params).await
+        let chrome = self.context.chrome();
+        limited(method, chrome.send(Some(&self.session), method, params)).await
     }
 
     /// Run `script` at `origin` and give its value.
     async fn at(&self, origin: &str, script: &str) -> Result<Value, Error> {
         let run = async {
-            let before = self.tab.state().commits;
+            let before = self.tab.state().before();
             let reply = self.call("Page.navigate", json!({ "url": origin })).await?;
             if let Some(error) = reply["errorText"].as_str() {
                 return Err(Error::Navigation(format!("{error} at {origin}")));
@@ -412,7 +429,8 @@ impl<'a> Blank<'a> {
             let world = self
                 .tab
                 .wait(|state| {
-                    let is_there = state.commits > before && state.lifecycle.contains("load");
+                    let is_there =
+                        state.document(before).is_some() && state.lifecycle.contains("load");
                     state.page_world.clone().filter(|_| is_there)
                 })
                 .await?;
@@ -435,22 +453,48 @@ impl<'a> Blank<'a> {
 
 impl Drop for Blank<'_> {
     fn drop(&mut self) {
-        let chrome = &self.context.browser.chrome;
+        let chrome = self.context.chrome();
         chrome.remove_tab(&self.session);
         let target = json!({ "targetId": self.target });
         drop(chrome.send(None, "Target.closeTarget", target));
     }
 }
 
-/// Open a tab in a context, and give its target and its session.
-async fn attach(chrome: &Chrome, context: &str) -> Result<(String, String), Error> {
+/// Open a tab in a context, and give its target. The main frame of a tab has the identifier of its target.
+async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> {
     let target = json!({ "url": "about:blank", "browserContextId": context });
-    let target = chrome.call(None, "Target.createTarget", target).await?;
-    // The main frame of a tab has the identifier of its target.
-    let target = text(&target, "targetId");
-    let session = json!({ "targetId": target, "flatten": true });
-    let session = chrome.call(None, "Target.attachToTarget", session).await?;
-    Ok((target, text(&session, "sessionId")))
+    let target = chrome.make("Target.createTarget", target).await?;
+    Ok(text(&target, "targetId"))
+}
+
+/// Give a session of a target.
+async fn attach(chrome: &Chrome, target: &str) -> Result<String, Error> {
+    let target = json!({ "targetId": target, "flatten": true });
+    let session = chrome.ask("Target.attachToTarget", target).await?;
+    Ok(text(&session, "sessionId"))
+}
+
+/// Cookies as Chrome takes them.
+fn written(cookies: &[Cookie]) -> Result<Value, Error> {
+    let mut all = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+        let mut written = json!({
+            "name": cookie.name, "value": cookie.value, "domain": cookie.domain, "path": cookie.path,
+            "expires": cookie.expires, "httpOnly": cookie.http_only, "secure": cookie.secure,
+        });
+        if let Some(same_site) = &cookie.same_site {
+            // Chrome would take another word for none.
+            if !["Strict", "Lax", "None"].contains(&same_site.as_str()) {
+                return Err(Error::Script(format!(
+                    "the cookie {} is for the same site as `{same_site}`",
+                    cookie.name
+                )));
+            }
+            written["sameSite"] = json!(same_site);
+        }
+        all.push(written);
+    }
+    Ok(json!({ "cookies": all }))
 }
 
 impl Drop for Context {

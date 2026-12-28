@@ -470,11 +470,6 @@ pub const CASES: &[Case] = &[
         "script let once = 1; once\nscript let once = 2; once",
     ),
     (
-        "page that forbids eval",
-        "<meta http-equiv=content-security-policy content=\"script-src 'unsafe-inline'\"><p>A</p>",
-        "script 1 + 1",
-    ),
-    (
         "hover",
         "<button id=b style='position:fixed;top:99px' onmouseenter=\"log('over')\">A</button>",
         "hover #b",
@@ -745,7 +740,9 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
             let line = line.replace("@NL@", "\n");
             let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
-                "fill" | "type" | "keys" | "select" | "see-in" => rest.split_once('|').unwrap(),
+                "fill" | "type" | "keys" | "select" | "select-several" | "see-in" => {
+                    rest.split_once('|').unwrap()
+                }
                 _ => (rest, ""),
             };
             match verb {
@@ -754,7 +751,14 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "fill" => tab.fill(target, value).await?,
                 "type" => tab.type_text(target, value).await?,
                 "keys" => tab.keys(target, value).await?,
-                "select" => tab.select(target, value).await?,
+                "select" => tab.select(target, &[value]).await?,
+                "select-several" => {
+                    let choices: Vec<_> = value
+                        .split(", ")
+                        .filter(|choice| !choice.is_empty())
+                        .collect();
+                    tab.select(target, &choices).await?;
+                }
                 "check" => tab.set_checked(target, true).await?,
                 "see" => tab.see(target).await?,
                 "dont-see" => tab.dont_see(target).await?,

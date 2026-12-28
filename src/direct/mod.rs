@@ -18,7 +18,7 @@
 //! # }
 //! ```
 //!
-//! This module depends on nothing else in the crate, so `benches/direct` can compile it alone.
+//! This module depends on nothing else in the crate, so `benches/engines/sizes.sh` can compile it alone.
 //!
 //! The pipe, waiting inside the page and answering once per step follow the ideas of the native
 //! browser driver proposed for Laravel's Rust framework (MIT, Copyright (c) Laravel Holdings Inc.).
