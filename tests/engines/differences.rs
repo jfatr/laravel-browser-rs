@@ -250,6 +250,11 @@ pub const CASES: &[Case] = &[
         "select #s|B",
     ),
     ("select on a field", "<input id=s>", "select #s|B"),
+    (
+        "keys that select, move and delete",
+        "<textarea id=f>one two\nthree four</textarea>",
+        "keys #f|Control+End\nkeys #f|Control+Backspace\nread-value #f\nkeys #f|Shift+ArrowLeft\nkeys #f|Delete\nread-value #f\nkeys #f|Control+Shift+ArrowLeft\nkeys #f|x\nread-value #f\nkeys #f|Control+Home\nkeys #f|Shift+End\nkeys #f|Backspace\nread-value #f\nkeys #f|Control+z\nread-value #f\nkeys #f|Control+A\nkeys #f|y\nread-value #f\nkeys #f|Control+Shift+a\nkeys #f|z\nread-value #f\nkeys #f|Meta+a\nkeys #f|w\nread-value #f\nkeys #f|Alt+a\nread-value #f",
+    ),
     ("unknown key", "<input id=f>", "keys #f|Nothing"),
     (
         "select all and delete",
