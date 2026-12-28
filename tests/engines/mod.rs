@@ -3,6 +3,8 @@
 
 pub mod differences;
 pub mod scenarios;
+pub mod selectors;
+pub mod uploads;
 
 use std::cell::RefCell;
 use std::io::{BufRead as _, BufReader};
@@ -111,7 +113,25 @@ impl From<pw::Error> for Failure {
             Kind::Assertion
         } else if has("net::ERR") {
             Kind::Navigation
-        } else if has("Unexpected token") || has("Unknown engine") || has("is not a valid selector")
+        } else if [
+            "Unexpected token",
+            "Unknown engine",
+            "is not a valid selector",
+            "is not a valid XPath",
+            "engine expects",
+            "Malformed selector",
+            "JSON.parse",
+            "Malformed attribute selector",
+            "Error while parsing",
+            "Unexpected end of selector",
+            "Unsupported token",
+            "attribute is only supported for roles",
+            "Unknown attribute",
+            "selector cannot be first",
+            "must be one of",
+        ]
+        .iter()
+        .any(|part| has(part))
         {
             Kind::Selector
         } else if has("Unknown key")
@@ -121,6 +141,11 @@ impl From<pw::Error> for Failure {
             || has("Not a checkbox")
             || has("Malformed value")
             || has("did not change its state")
+            || matches!(error, pw::Error::Io(_) | pw::Error::ElementNotFound(_))
+            || has("single file")
+            || has("Node is not an HTMLInputElement")
+            || has("requires passing a path to a directory")
+            || has("not attached to the DOM")
         {
             Kind::Element
         } else {
@@ -654,6 +679,9 @@ impl Tab {
     pub async fn operate(&self, verb: &str, target: &str) -> Step<String> {
         let (step, to) = (verb.to_owned(), target.to_owned());
         let none = String::new;
+        if let ("init", Driver::Direct(context)) = (verb, &*self.driver) {
+            return Ok(context.add_init_script(target).await.map(|()| none())?);
+        }
         step!(
             self,
             "operate",
@@ -687,6 +715,39 @@ impl Tab {
                     "read-html" => locator.inner_html().await?,
                     "by-text" => page.get_by_text(&to, false).count().await?.to_string(),
                     "by-exact-text" => page.get_by_text(&to, true).count().await?.to_string(),
+                    "attach" => {
+                        let (field, files) = upload(&to);
+                        let files: Vec<_> = files.iter().collect();
+                        let field = page.locator(field);
+                        match files[..] {
+                            [file] => field.set_input_files(file, None).await,
+                            _ => field.set_input_files_multiple(&files, None).await,
+                        }
+                        .map(|()| none())?
+                    }
+                    "scroll" => locator
+                        .scroll_into_view_if_needed()
+                        .await
+                        .map(|()| none())?,
+                    "box" => match locator.bounding_box().await? {
+                        Some(at) => format!("{} {} {} {}", at.x, at.y, at.width, at.height),
+                        None => "none".into(),
+                    },
+                    "state" => {
+                        let (target, state) = to.split_once('|').unwrap();
+                        let element = page.main_frame().await?.query_selector(target).await?;
+                        let missing = || pw::Error::ElementNotFound(target.to_owned());
+                        element
+                            .ok_or_else(missing)?
+                            .wait_for_element_state(state, Some(1000.0))
+                            .await
+                            .map(|()| none())?
+                    }
+                    "init" => {
+                        let context = page.context()?;
+                        context.add_init_script(&to).await.map(|()| none())?
+                    }
+                    "picture-of" => fingerprint(&locator.screenshot(None).await?),
                     "offline" => {
                         let context = page.context()?;
                         context.set_offline(to == "true").await.map(|()| none())?
@@ -710,10 +771,8 @@ impl Tab {
                 use direct::{Button, Click};
                 let mut click = Click::default();
                 let by_text = |exact| {
-                    format!(
-                        "by-text={}",
-                        serde_json::json!({ "text": target, "exact": exact })
-                    )
+                    let flag = if exact { 's' } else { 'i' };
+                    format!("internal:text={}{flag}", Value::from(target))
                 };
                 Ok(match verb {
                     "hover" => tab.hover(target).await.map(|()| none())?,
@@ -734,6 +793,29 @@ impl Tab {
                     "read-html" => tab.inner_html(target).await?,
                     "by-text" => tab.count(&by_text(false)).await?.to_string(),
                     "by-exact-text" => tab.count(&by_text(true)).await?.to_string(),
+                    "attach" => {
+                        let (field, files) = upload(target);
+                        tab.set_input_files(field, &files).await.map(|()| none())?
+                    }
+                    "scroll" => tab.scroll_into_view(target).await.map(|()| none())?,
+                    "box" => match tab.bounding_box(target).await? {
+                        Some(at) => format!("{} {} {} {}", at.x, at.y, at.width, at.height),
+                        None => "none".into(),
+                    },
+                    "state" => {
+                        use direct::State as S;
+                        let (target, state) = target.split_once('|').unwrap();
+                        let state = match state {
+                            "visible" => S::Visible,
+                            "hidden" => S::Hidden,
+                            "stable" => S::Stable,
+                            "enabled" => S::Enabled,
+                            "disabled" => S::Disabled,
+                            _ => S::Editable,
+                        };
+                        tab.wait_for_state(target, state).await.map(|()| none())?
+                    }
+                    "picture-of" => fingerprint(&tab.screenshot_element(target).await?),
                     "offline" => tab.set_offline(target == "true").await.map(|()| none())?,
                     "picture" => fingerprint(&tab.still_screenshot(target == "full").await?),
                     _ => panic!("no step {verb}"),
@@ -835,6 +917,36 @@ impl Tab {
                 .collect(),
         }
     }
+}
+
+/// A field and the files for it, from `field|one, other`. They are in a folder with some files.
+fn upload(step: &str) -> (&str, Vec<std::path::PathBuf>) {
+    use std::sync::LazyLock;
+    static FOLDER: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("a.txt", "first"),
+            ("b.csv", "1,2"),
+            ("empty.json", ""),
+            ("Dos ñ.PDF", "%PDF"),
+            ("page.xml", "<a/>"),
+            ("notes.yaml", "a: 1"),
+            ("run.log", "log"),
+            ("photo.jpeg", "x"),
+            ("sheet.xlsx", "x"),
+            ("voice.m4a", "x"),
+            ("odd.zzzz", "x"),
+            ("none", "x"),
+        ] {
+            std::fs::write(folder.path().join(name), content).unwrap();
+        }
+        std::fs::write(folder.path().join("large.bin"), vec![7; 3 << 20]).unwrap();
+        std::fs::create_dir(folder.path().join("folder")).unwrap();
+        folder
+    });
+    let (field, files) = step.split_once('|').unwrap();
+    let files = files.split(", ").filter(|name| !name.is_empty());
+    (field, files.map(|name| FOLDER.path().join(name)).collect())
 }
 
 /// The size of a PNG and a hash of all of it.

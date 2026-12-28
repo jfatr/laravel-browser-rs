@@ -17,11 +17,6 @@ globalThis.__direct ??= (() => {
   };
   const now = () => performance.now();
   const normalize = (text) => (text ?? '').replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
-  const parentOf = (element) => element.assignedSlot ?? element.parentElement ?? element.getRootNode().host ?? null;
-  const closest = (element, selector) => {
-    for (let around = element; around; around = parentOf(around)) if (around.matches(selector)) return around;
-    return null;
-  };
 
   // Resolves at the next change of the document, or after `limit` for what changes without one,
   // such as a style sheet's animation or a field's value.
@@ -46,224 +41,127 @@ globalThis.__direct ??= (() => {
       });
     });
 
-  // --- Selectors: the part of Playwright's syntax that the fixtures use ---------------------------
-  const roots = (scope) => {
-    const found = [scope];
-    for (const element of scope.querySelectorAll('*')) if (element.shadowRoot) found.push(...roots(element.shadowRoot));
-    if (scope.shadowRoot) found.push(...roots(scope.shadowRoot));
-    return found;
+  // What one look at the page found out about its elements. Nothing changes during it.
+  let memo = null;
+  const remember = (what, element, compute) => {
+    if (!memo) return compute();
+    const known = (memo[what] ??= new Map());
+    if (!known.has(element)) known.set(element, compute());
+    return known.get(element);
   };
-  const query = (scope, css) => {
+  const during = (look) => {
+    if (memo) return look();
+    memo = {};
     try {
-      return roots(scope).flatMap((root) => [...root.querySelectorAll(css)]);
-    } catch {
-      return fail('selector', `unsupported or invalid selector: ${css}`);
+      return look();
+    } finally {
+      memo = null;
     }
-  };
-  const skipped = (element) => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'HEAD'].includes(element.nodeName) || document.head?.contains(element);
-  const isButtonInput = (element) => element instanceof HTMLInputElement && ['submit', 'button', 'reset'].includes(element.type);
-  const textOf = (element) => {
-    if (isButtonInput(element)) return element.value;
-    if (skipped(element)) return '';
-    let text = '';
-    for (const child of [...element.childNodes, ...(element.shadowRoot?.childNodes ?? [])]) {
-      if (child.nodeType === Node.TEXT_NODE) text += child.nodeValue;
-      else if (child.nodeType === Node.ELEMENT_NODE) text += textOf(child);
-    }
-    return text;
-  };
-  const ownText = (element) => {
-    if (isButtonInput(element)) return [element.value];
-    const runs = [];
-    let run = '';
-    for (const child of element.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) run += child.nodeValue;
-      else {
-        if (run) runs.push(run);
-        run = '';
-      }
-    }
-    if (run) runs.push(run);
-    return runs;
-  };
-  const unquote = (source) => {
-    const quote = source[0];
-    if ((quote !== '"' && quote !== "'") || source.length < 2 || source.at(-1) !== quote) return null;
-    return source.slice(1, -1).replace(/\\(.)/g, '$1');
-  };
-  const matcher = (source) => {
-    const expression = /^\/(.*)\/([a-z]*)$/s.exec(source);
-    if (expression) {
-      const pattern = new RegExp(expression[1], expression[2]);
-      return { matches: (text) => pattern.test(normalize(text)) };
-    }
-    const exact = unquote(source);
-    if (exact !== null) return { exact: true, wanted: normalize(exact), matches: (text) => normalize(text) === normalize(exact) };
-    const wanted = normalize(source).toLowerCase();
-    return { matches: (text) => normalize(text).toLowerCase().includes(wanted) };
-  };
-  // The deepest elements whose text matches. An exact text is that of the element or of one of its own runs.
-  const byText = (scope, source) => {
-    const { exact, matches } = matcher(source);
-    return deepest(scope, (element) => matches(textOf(element)) || (exact && ownText(element).some(matches)));
-  };
-  const deepest = (scope, test) => {
-    const own = scope.nodeType === Node.ELEMENT_NODE ? [scope] : [];
-    return [...own, ...query(scope, '*')].filter(
-      (element) => !skipped(element) && test(element) && ![...element.children, ...(element.shadowRoot?.children ?? [])].some((child) => !skipped(child) && test(child)),
-    );
   };
 
-  const ROLES = {
-    button: 'button, summary, input[type=button], input[type=submit], input[type=reset], input[type=image], [role=button]',
-    link: 'a[href], area[href], [role=link]',
-    heading: 'h1, h2, h3, h4, h5, h6, [role=heading]',
-    checkbox: 'input[type=checkbox], [role=checkbox]',
-    radio: 'input[type=radio], [role=radio]',
-    textbox: 'input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=url], textarea, [role=textbox]',
-    combobox: 'select:not([multiple]), [role=combobox]',
-    option: 'option, [role=option]',
-    tab: '[role=tab]',
-    dialog: 'dialog, [role=dialog]',
+  // --- The tree, across shadow roots --------------------------------------------------------------
+  const isElement = (node) => node.nodeType === Node.ELEMENT_NODE;
+  const isText = (node) => node.nodeType === Node.TEXT_NODE;
+  // In capitals for SVG too. A form's field may be called `tagName`.
+  const tagOf = (element) => (typeof element.tagName === 'string' ? element.tagName.toUpperCase() : 'FORM');
+  const outOf = (element) => element.parentElement ?? element.parentNode?.host ?? null;
+  const closest = (element, css) => {
+    for (let around = element; around; around = around.getRootNode().host) {
+      const found = around.closest(css);
+      if (found) return found;
+    }
+    return null;
   };
-  const isExposed = (element) => !closest(element, '[aria-hidden=true]') && getComputedStyle(element).visibility === 'visible' && element.checkVisibility();
-  // The usual sources of an accessible name, not the whole algorithm.
-  const nameOf = (element) => {
-    const labelled = (element.getAttribute('aria-labelledby') ?? '')
-      .split(/\s+/)
-      .map((id) => id && element.getRootNode().getElementById(id))
-      .filter(Boolean);
-    if (labelled.length > 0) return normalize(labelled.map(textOf).join(' '));
-    const label = element.getAttribute('aria-label');
-    if (label?.trim()) return normalize(label);
-    if (isButtonInput(element)) return normalize(element.value || { submit: 'Submit', reset: 'Reset' }[element.type]);
-    if (element.labels?.length > 0) return normalize([...element.labels].map(textOf).join(' '));
-    if (element.matches('input, select, textarea')) return normalize(element.placeholder || element.title);
-    let text = '';
-    const read = (node) => {
-      for (const child of [...node.childNodes, ...(node.shadowRoot?.childNodes ?? [])]) {
-        if (child.nodeType === Node.TEXT_NODE) text += child.nodeValue;
-        else if (child.nodeType === Node.ELEMENT_NODE && child.checkVisibility() && child.getAttribute('aria-hidden') !== 'true') {
-          const alt = child.getAttribute('aria-label') ?? (child.matches('img') ? child.alt : null);
-          const block = /^(block|flex|grid|table)/.test(getComputedStyle(child).display) ? ' ' : '';
-          text += block;
-          if (alt === null) read(child);
-          else text += alt;
-          text += block;
-        }
-      }
+  const styleOf = (element, pseudo) => remember(`style${pseudo ?? ''}`, element, () => getComputedStyle(element, pseudo));
+  // The light tree of each root first, and then the shadow roots in it.
+  const everywhere = (scope, css) => {
+    const found = [];
+    const look = (root) => {
+      found.push(...root.querySelectorAll(css));
+      if (root.shadowRoot) look(root.shadowRoot);
+      for (const element of root.querySelectorAll('*')) if (element.shadowRoot) look(element.shadowRoot);
     };
-    read(element);
-    return normalize(text) || normalize(element.title);
-  };
-  const byRole = (scope, source) => {
-    const parsed = /^([a-z]+)\s*(?:\[\s*name\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*([is]?)\s*\])?$/s.exec(source.trim());
-    if (!parsed || !ROLES[parsed[1]]) return fail('selector', `unsupported role selector: ${source}`);
-    const [, role, quoted, flag] = parsed;
-    const wanted = quoted && normalize(unquote(quoted));
-    return query(scope, ROLES[role]).filter((element) => {
-      const explicit = element.getAttribute('role');
-      if ((explicit && explicit.trim().split(/\s+/)[0] !== role) || !isExposed(element)) return false;
-      if (wanted === undefined) return true;
-      const name = nameOf(element);
-      return flag === 's' ? name === wanted : name.toLowerCase().includes(wanted.toLowerCase());
-    });
-  };
-
-  // Splits at a separator that is outside quotes, brackets and parentheses.
-  const split = (source, separator) => {
-    const parts = [];
-    let quote = null;
-    let depth = 0;
-    let start = 0;
-    for (let at = 0; at < source.length; at++) {
-      const letter = source[at];
-      if (letter === '\\') at++;
-      else if (quote) quote = letter === quote ? null : quote;
-      // An apostrophe inside `text=` is a letter, not a quote.
-      else if (letter === '"' || (letter === "'" && !/^\s*text=[^'"]/.test(source.slice(start)))) quote = letter;
-      else if ('[('.includes(letter)) depth++;
-      else if (')]'.includes(letter)) depth--;
-      else if (depth <= 0 && source.startsWith(separator, at)) {
-        parts.push(source.slice(start, at));
-        start = at + separator.length;
-        at = start - 1;
-      }
-    }
-    return [...parts, source.slice(start)].map((part) => part.trim());
-  };
-  // Playwright's own pseudo-classes, read only at the end of a selector.
-  const EXTENSION = /:(has-text|text-is|text|visible)(?:\(((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()"'])*)\))?$/s;
-  const byCss = (scope, source) => {
-    const found = new Set();
-    for (const part of split(source, ',')) {
-      const tests = [];
-      let css = part;
-      for (let extension; (extension = EXTENSION.exec(css)); css = css.slice(0, extension.index)) {
-        const [, name, argument] = extension;
-        if (name === 'visible') tests.unshift(isVisible);
-        else if (argument === undefined) fail('selector', `:${name} needs a text: ${source}`);
-        else if (name === 'has-text') {
-          const wanted = normalize(unquote(argument.trim()) ?? argument).toLowerCase();
-          tests.unshift((element) => normalize(textOf(element)).toLowerCase().includes(wanted));
-        } else {
-          const text = unquote(argument.trim()) ?? argument;
-          const deepest = new Set(byText(scope, name === 'text-is' ? JSON.stringify(text) : text));
-          tests.unshift((element) => deepest.has(element));
-        }
-      }
-      if (/:(has-text|text-is|text|visible)\b/.test(css)) fail('selector', `Playwright's pseudo-classes work only at the end of a selector here: ${source}`);
-      for (const element of query(scope, css === '' || /[\s>+~]$/.test(css) ? `${css}*` : css)) if (tests.every((test) => test(element))) found.add(element);
-    }
-    return [...found];
-  };
-  const engines = {
-    css: byCss,
-    text: byText,
-    role: byRole,
-    // What `press` clicks: Playwright's `getByRole('button', { name }).or(getByRole('link', { name }))`.
-    'button-or-link': (scope, name) => inOrder([...new Set(['button', 'link'].flatMap((role) => byRole(scope, `${role}[name=${name}i]`)))]),
-    // Playwright's `getByText`: the deepest elements that contain a text, or whose whole text it is.
-    'by-text': (scope, source) => {
-      const { text, exact } = JSON.parse(source);
-      const wanted = normalize(text);
-      const matches = exact ? (shown) => normalize(shown) === wanted : (shown) => normalize(shown).toLowerCase().includes(wanted.toLowerCase());
-      return deepest(scope, (element) => matches(textOf(element)));
-    },
-    id: (scope, id) => query(scope, `[id=${JSON.stringify(id)}]`),
-    'data-testid': (scope, id) => query(scope, `[data-testid=${JSON.stringify(id)}]`),
-    xpath: (scope, path) => {
-      const found = document.evaluate(scope === document || !path.startsWith('/') ? path : `.${path}`, scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE);
-      return Array.from({ length: found.snapshotLength }, (_, at) => found.snapshotItem(at));
-    },
-  };
-  const inOrder = (elements) =>
-    elements.sort((a, b) => (a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-  const find = (selector) => {
-    let found = [document];
-    for (const part of split(selector, '>>')) {
-      const [, engine, body] = /^([a-z][a-z-]*)=(.*)$/s.exec(part) ?? [];
-      if (engine === 'nth') found = [found.at(Number(body))].filter(Boolean);
-      else if (engine === 'visible') found = found.filter((element) => isVisible(element) === (body === 'true'));
-      else {
-        const [run, source] = engines[engine]
-          ? [engines[engine], body]
-          : /^\(*\/\//.test(part) || part.startsWith('..')
-            ? [engines.xpath, part]
-            : /^["']/.test(part)
-              ? [engines.text, part]
-              : engine
-                ? fail('selector', `unsupported selector engine: ${part}`)
-                : [engines.css, part];
-        const elements = found.flatMap((scope) => run(scope, source));
-        found = found.length > 1 ? inOrder([...new Set(elements)]) : elements;
-      }
-    }
+    look(scope);
     return found;
   };
+
+  // --- What is seen -------------------------------------------------------------------------------
+  const isTextShown = (node) => {
+    const range = document.createRange();
+    range.selectNode(node);
+    const { width, height } = range.getBoundingClientRect();
+    return width > 0 && height > 0;
+  };
+  const isStyledVisible = (element) => element.checkVisibility() && styleOf(element).visibility === 'visible';
+  const isVisible = (element) => {
+    if (styleOf(element).display === 'contents') {
+      return [...element.childNodes].some((child) => (isElement(child) ? isVisible(child) : isText(child) && isTextShown(child)));
+    }
+    if (!isStyledVisible(element)) return false;
+    const { width, height } = element.getBoundingClientRect();
+    return width > 0 && height > 0;
+  };
+
+  // --- Texts --------------------------------------------------------------------------------------
+  const isSkipped = (element) => ['SCRIPT', 'NOSCRIPT', 'STYLE'].includes(element.nodeName) || !!document.head?.contains(element);
+  // All of an element's text, and each run of its own between two elements.
+  const textOf = (root) =>
+    remember('text', root, () => {
+      if (isSkipped(root)) return { full: '', runs: [] };
+      if (root instanceof HTMLInputElement && ['submit', 'button', 'reset'].includes(root.type)) return { full: root.value, runs: [root.value] };
+      let [full, run] = ['', ''];
+      const runs = [];
+      for (const child of root.childNodes) {
+        if (isText(child)) {
+          full += child.nodeValue;
+          run += child.nodeValue;
+        } else if (child.nodeType !== Node.COMMENT_NODE) {
+          if (run) runs.push(run);
+          run = '';
+          if (isElement(child)) full += textOf(child).full;
+        }
+      }
+      if (run) runs.push(run);
+      if (root.shadowRoot) full += textOf(root.shadowRoot).full;
+      return { full, runs };
+    });
+
+  // --- What needs `selectors.js` only sometimes ---------------------------------------------------
+  // The driver answers this failure by loading it, and runs the step again.
+  const selectors = () => __direct.selectors ?? fail('load', 'selectors.js is not here yet');
+  // One element's CSS, without anything that Playwright reads in a way of its own.
+  const SIMPLE = /^(?:css=)?(?=.)((?:[a-zA-Z][\w-]*)?(?:[#.][a-zA-Z_][\w-]*|\[[a-zA-Z_][\w-]*(?:=(?:"[^"\\\n\r\f]*"|[a-zA-Z_][\w-]*))?\])*)$/;
+  const find = (selector) => {
+    const [, css] = SIMPLE.exec(selector) ?? [];
+    return css ? everywhere(document, css) : selectors().find(selector);
+  };
+  const refsOf = (element, attribute) => {
+    const root = element.getRootNode();
+    const ids = (element.getAttribute(attribute) ?? '').split(/[ \t\n\f\r]+/).filter(Boolean);
+    return root.querySelector ? [...new Set(ids.map((id) => root.querySelector(`#${CSS.escape(id)}`)).filter(Boolean))] : [];
+  };
+  const isDisabledNatively = (element) => {
+    if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tagOf(element))) return false;
+    if (element.hasAttribute('disabled') || (tagOf(element) === 'OPTION' && element.closest('optgroup[disabled]'))) return true;
+    const group = element.closest('fieldset[disabled]');
+    return !!group && !group.querySelector(':scope > legend')?.contains(element);
+  };
+  const isDisabled = (element) => {
+    if (isDisabledNatively(element)) return true;
+    for (let around = element; around; around = outOf(around)) if (around.hasAttribute('aria-disabled')) return selectors().roles().isDisabled(element);
+    return false;
+  };
+  // Null when it is nothing that can be checked.
+  const checkedState = (element) =>
+    tagOf(element) === 'INPUT' && ['checkbox', 'radio'].includes(element.type) ? element.checked : selectors().roles().checkedState(element);
+  // Null when it is nothing that can be written to.
+  const isReadonly = (element) =>
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagOf(element)) ? element.hasAttribute('readonly') : selectors().roles().isReadonly(element);
+
+  // --- Finding ------------------------------------------------------------------------------------
   const describe = (element) => {
     const attributes = [...element.attributes].slice(0, 4).map(({ name, value }) => ` ${name}="${value.slice(0, 40)}"`);
-    const text = normalize(textOf(element)).slice(0, 40);
+    const text = normalize(textOf(element).full).slice(0, 40);
     return `<${element.localName}${attributes.join('')}>${text}</${element.localName}>`;
   };
   const only = (selector) => {
@@ -273,47 +171,20 @@ globalThis.__direct ??= (() => {
   };
 
   // --- State of an element ------------------------------------------------------------------------
-  const isVisible = (element) => {
-    const style = getComputedStyle(element);
-    if (style.display === 'contents') {
-      return [...element.childNodes].some((child) => {
-        if (child.nodeType === Node.ELEMENT_NODE) return isVisible(child);
-        if (child.nodeType !== Node.TEXT_NODE) return false;
-        const range = document.createRange();
-        range.selectNode(child);
-        const { width, height } = range.getBoundingClientRect();
-        return width > 0 && height > 0;
-      });
-    }
-    if (!element.checkVisibility() || style.visibility !== 'visible') return false;
-    const { width, height } = element.getBoundingClientRect();
-    return width > 0 && height > 0;
-  };
+  // What a step on an element acts on: the control that a label is for, or the button around a part of it.
   const controlOf = (element) => {
     if (element.matches('input, textarea, select') || element.isContentEditable) return element;
-    return closest(element, 'button, [role=button], [role=checkbox], [role=radio]') ?? closest(element, 'label')?.control ?? element;
+    const control = element.closest('button, [role=button], [role=checkbox], [role=radio]') ?? element;
+    if (control.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')) return control;
+    return control.closest('label')?.control ?? control;
   };
-  const isDisabled = (element) => {
-    if (element.matches(':disabled')) return true;
-    for (let around = element; around; around = parentOf(around)) {
-      const aria = around.getAttribute('aria-disabled');
-      if (aria === 'true') return true;
-      if (aria === 'false') return false;
-    }
-    return false;
-  };
-  const isChecked = (element) => {
-    const control = controlOf(element);
-    if (control instanceof HTMLInputElement && ['checkbox', 'radio'].includes(control.type)) return control.checked;
-    if (['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'option', 'treeitem'].includes(control.getAttribute('role'))) return control.getAttribute('aria-checked') === 'true';
-    return fail('element', 'Not a checkbox or radio button');
-  };
+  const isChecked = (element) => checkedState(controlOf(element)) ?? fail('element', 'Not a checkbox or radio button');
   const missing = (element, states) => {
     if (!element.isConnected) return 'element was detached from the DOM';
     for (const state of states) {
       if (state === 'visible' && !isVisible(element)) return 'element is not visible';
       if (state === 'enabled' && isDisabled(controlOf(element))) return 'element is not enabled';
-      if (state === 'editable' && (controlOf(element).readOnly || controlOf(element).getAttribute('aria-readonly') === 'true')) return 'element is not editable';
+      if (state === 'editable' && isReadonly(controlOf(element))) return 'element is not editable';
       if (state === 'interactive' && closest(element, '[inert]')) return 'element is inert';
     }
     return null;
@@ -341,7 +212,7 @@ globalThis.__direct ??= (() => {
       if (!inner || inner === element) break;
       element = inner;
     }
-    for (let around = element; around; around = parentOf(around)) if (around === target) return null;
+    for (let around = element; around; around = around.assignedSlot ?? outOf(around)) if (around === target) return null;
     return element ? `${describe(element)} intercepts pointer events` : 'element is outside of the viewport';
   };
   for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu']) {
@@ -414,7 +285,9 @@ globalThis.__direct ??= (() => {
   };
   const shownText = (element) => normalize(element.innerText ?? element.textContent);
 
+  const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
+  let upload = null;
   const operations = {
     aim: ({ selector, timeout, steady, enabled, force }) => {
       // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
@@ -438,7 +311,8 @@ globalThis.__direct ??= (() => {
           else element.scrollIntoViewIfNeeded(true);
           const point = pointOf(element);
           if (!point) return 'element is outside of the viewport';
-          const target = closest(element, 'button, [role=button], a, [role=link]') ?? element;
+          const isField = element.matches('input, textarea, select') || element.isContentEditable;
+          const target = (!isField && element.closest('button, [role=button], a, [role=link]')) || element;
           const obstacle = hit(point, target);
           if (obstacle) return obstacle;
           guard = { target, result: null };
@@ -519,6 +393,44 @@ globalThis.__direct ??= (() => {
           return { selected: chosen.map((option) => option.value) };
         }),
       ),
+    // The first half of an upload: an input that can take so many files.
+    takesFiles: ({ selector, count, timeout }) =>
+      waiting(
+        `upload to ${selector}`,
+        timeout,
+        strictly(selector, [], (element) => {
+          const input = controlOf(element);
+          if (input.nodeName !== 'INPUT') fail('element', 'Node is not an HTMLInputElement');
+          if (count > 1 && !input.multiple && !input.webkitdirectory) fail('element', 'Non-multiple file input can only accept single file');
+          if (input.webkitdirectory) fail('element', '[webkitdirectory] input requires passing a path to a directory');
+          if (input.type !== 'file') fail('element', 'Not an input[type=file] element');
+          upload = { input, carrier: document.createElement('input') };
+          Object.assign(upload.carrier, { type: 'file', multiple: true });
+          return {};
+        }),
+      ),
+    // The other half: copies of the files that the carrier has by now, so the page can read them after
+    // the test deletes them. False when the input isn't there any more.
+    giveFiles: async ({ files }) => {
+      const { input, carrier } = upload ?? {};
+      upload = null;
+      if (!input) return false;
+      const carried = [...carrier.files];
+      const wanted = files.filter(({ content }) => content === null).length;
+      if (carried.length !== wanted) fail('element', `Chrome read ${carried.length} of ${wanted} files`);
+      const copy = async ({ name, type, content }) => {
+        const file = content === null ? carried.shift() : null;
+        const bytes = file ? await file.arrayBuffer() : Uint8Array.from(atob(content), (letter) => letter.charCodeAt(0));
+        return new File([bytes], name, { type: type ?? (file?.type || 'application/octet-stream') });
+      };
+      const copies = await Promise.all(files.map(copy));
+      if (!input.isConnected) return false;
+      const all = new DataTransfer();
+      for (const file of copies) all.items.add(file);
+      input.files = all.files;
+      announce(input);
+      return true;
+    },
     read: ({ selector, what, name, timeout }) =>
       waiting(
         `${what} ${selector}`,
@@ -541,10 +453,10 @@ globalThis.__direct ??= (() => {
     focused: ({ selector }) => find(selector).some((element) => element.getRootNode().activeElement === element),
     // What a field without a selector names: an id, a name, or else a text.
     field: ({ name }) => {
-      const found = query(document, `[id=${JSON.stringify(name)}], [name=${JSON.stringify(name)}]`);
+      const found = find(`[id=${JSON.stringify(name)}], [name=${JSON.stringify(name)}]`);
       if (found.some((element) => element.getAttribute('id') === name)) return `[id=${JSON.stringify(name)}]`;
       if (found.length > 0) return `[name=${JSON.stringify(name)}]`;
-      return `by-text=${JSON.stringify({ text: name, exact: true })}`;
+      return `internal:text=${JSON.stringify(name)}s`;
     },
     texts: ({ selector }) => find(selector).map((element) => element.innerText ?? element.textContent),
     visible: ({ selector }) => {
@@ -606,13 +518,15 @@ globalThis.__direct ??= (() => {
         },
         'assertion',
       ),
-    // For a picture: no caret, and animations at their end or, when they have none, at their start.
-    still: () => {
+    // For a picture: no caret and, when it `stops` them, animations at their end or, when they have none,
+    // at their start.
+    still: async ({ stops }) => {
+      await document.fonts.ready;
       const style = document.createElement('style');
       style.textContent = '* { caret-color: transparent !important }';
       document.documentElement.append(style);
       const endless = [];
-      for (const animation of document.getAnimations()) {
+      for (const animation of stops ? document.getAnimations() : []) {
         if (animation.playState === 'idle' || animation.playbackRate === 0) continue;
         if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? 0)) {
           try {
@@ -645,12 +559,50 @@ globalThis.__direct ??= (() => {
           if (!(await isSteady(element))) return 'element is not stable';
           element.scrollIntoViewIfNeeded(true);
           const { x, y, width, height } = element.getBoundingClientRect();
-          return { x: x + scrollX, y: y + scrollY, width, height };
+          return { x: x + scrollX, y: y + scrollY, width, height, fits: width <= innerWidth && height <= innerHeight };
         }),
       ),
+    // The next three act on the first element that matches now, as on a handle of Playwright.
+    rect: ({ selector }) => {
+      const [element] = find(selector);
+      if (!element?.checkVisibility({ contentVisibilityAuto: false })) return null;
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return { x, y, width, height };
+    },
+    scroll: ({ selector, timeout }) => {
+      const element = present(selector);
+      return waiting(`scroll to ${selector}`, timeout, async () => {
+        if (!(await isSteady(element))) return 'element is not stable';
+        if (!element.isConnected) return fail('element', 'Element is not attached to the DOM');
+        if (!element.checkVisibility()) return 'element is not visible';
+        element.scrollIntoViewIfNeeded(true);
+        return {};
+      });
+    },
+    state: ({ selector, state, timeout }) => {
+      const element = present(selector);
+      return waiting(`wait until ${selector} is ${state}`, timeout, async () => {
+        if (state === 'stable') return (await isSteady(element)) ? {} : 'element is not stable';
+        if (!element.isConnected) return state === 'hidden' ? {} : fail('element', 'Element is not attached to the DOM');
+        const control = controlOf(element);
+        if (state === 'editable' && isReadonly(control) === null) fail('element', 'Element is not an <input>, <textarea>, <select> or [contenteditable] element');
+        const holds = {
+          visible: () => isVisible(element),
+          hidden: () => !isVisible(element),
+          enabled: () => !isDisabled(control),
+          disabled: () => isDisabled(control),
+          editable: () => !isDisabled(control) && !isReadonly(control),
+        }[state]();
+        return holds ? {} : `element is not ${state}`;
+      });
+    },
   };
 
   return {
+    // What `selectors.js` takes from here, and where it goes.
+    base: { fail, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively },
+    selectors: null,
+    carrier: () => upload.carrier,
     run: async (operation, argument) => {
       try {
         return { ok: (await operations[operation](argument)) ?? null };

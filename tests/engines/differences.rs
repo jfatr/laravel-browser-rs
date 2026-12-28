@@ -12,9 +12,9 @@ pub const LIMITS: Limits = Limits {
 const LOG: &str = "<p id=log></p><script>const log = text => document.getElementById('log').textContent += text + ' ';\
     addEventListener('click', event => log('click:' + (event.target.id || event.target.localName)), true)</script>";
 
-type Case = (&'static str, &'static str, &'static str);
+pub type Case = (&'static str, &'static str, &'static str);
 
-/// A name, the page, and the steps: one a line, and the first that fails ends the case.
+/// A name, the page, and the steps: one a line, and the first that fails ends the case. `@NL@` is a line break.
 pub const CASES: &[Case] = &[
     ("missing element", "<p>Nothing</p>", "click #absent"),
     (
@@ -661,7 +661,8 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
     let result: Step = async {
         tab.html(&format!("{LOG}{page}")).await?;
         for line in steps.lines() {
-            let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let line = line.replace("@NL@", "\n");
+            let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
                 "fill" | "type" | "keys" | "select" | "see-in" => rest.split_once('|').unwrap(),
                 _ => (rest, ""),
@@ -685,6 +686,15 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
+                // The elements that match, in order.
+                "ids" => {
+                    let mut ids = Vec::new();
+                    for at in 0..tab.count(target).await? {
+                        let one = format!("{target} >> nth={at}");
+                        ids.push(tab.attribute(&one, "id").await?.unwrap_or("?".into()));
+                    }
+                    seen.push(format!("({})", ids.join(" ")));
+                }
                 "console" => seen.push(tab.console().len().to_string()),
                 _ => {
                     let read = tab.operate(verb, target).await?;

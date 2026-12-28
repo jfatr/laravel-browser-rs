@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::Error;
 use super::chrome::Browser;
 use super::page::Page;
-use super::tab::{Tab, WORLD};
+use super::tab::{SCRIPT, Tab, WORLD};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -111,8 +111,10 @@ impl Context {
             ("Log.enable", json!({})),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": include_str!("page.js"), "worldName": WORLD, "runImmediately": true }),
+                // Not in the empty document, which few tests use: see `Page::world`.
+                json!({ "source": SCRIPT, "worldName": WORLD }),
             ),
+            ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
             (
                 "Emulation.setFocusEmulationEnabled",
                 json!({ "enabled": true }),
@@ -151,6 +153,12 @@ impl Context {
     /// The URL that [`Context::visit`] adds its paths to.
     pub fn url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Run `script` in each later document of the context, before its own scripts. It runs after the ones
+    /// that [`Page::add_init_script`] added earlier, where Playwright runs the context's first.
+    pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
+        self.page.add_init_script(script).await
     }
 
     /// The cookies of every site.
@@ -206,6 +214,20 @@ impl Drop for Context {
             "Target.disposeBrowserContext",
             json!({ "browserContextId": self.id }),
         ));
+    }
+}
+
+/// The fonts that Playwright gives to the generic families, whose sizes move everything after a text. On
+/// Linux only one isn't Chrome's own already. On macOS it sets others for four scripts of Asia, which
+/// aren't here.
+fn fonts() -> Value {
+    if cfg!(target_os = "macos") {
+        json!({
+            "standard": "Times", "fixed": "Courier", "serif": "Times", "sansSerif": "Helvetica",
+            "cursive": "Apple Chancery", "fantasy": "Papyrus",
+        })
+    } else {
+        json!({ "fixed": "Monospace" })
     }
 }
 

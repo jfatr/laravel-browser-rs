@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::chrome::Browser;
 use super::context::ContextOptions;
-use super::tab::{Tab, thrown};
-use super::{Error, keyboard};
+use super::tab::{SCRIPT, SELECTORS, Tab, WORLD, thrown};
+use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
 const MARGIN: Duration = Duration::from_millis(500);
@@ -61,6 +62,36 @@ impl Default for Click {
     }
 }
 
+/// What [`Page::wait_for_state`] waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// It has a size and isn't hidden by a style.
+    Visible,
+    /// It isn't visible, or isn't there any more.
+    Hidden,
+    /// It keeps its place.
+    Stable,
+    /// It isn't disabled.
+    Enabled,
+    /// It is disabled.
+    Disabled,
+    /// It is enabled and not read-only.
+    Editable,
+}
+
+/// The place of an element in the window, in pixels of CSS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// From the left.
+    pub x: f64,
+    /// From the top.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+}
+
 /// How far a document has to be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ready {
@@ -87,9 +118,18 @@ impl Ready {
     }
 }
 
-/// The tab of a [`Context`](super::Context). Selectors are the part of Playwright's syntax that
-/// `page.js` reads: CSS, `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `nth=`, `visible=`,
-/// `by-text=` with `{"text":"Save","exact":false}`, joined by `>>`, and `:has-text()`, `:text()`, `:text-is()` and `:visible` at the end of CSS.
+/// The tab of a [`Context`](super::Context).
+///
+/// Selectors are Playwright's, as `selectors.js` reads them, joined by `>>`:
+/// - CSS across shadow roots, with `:has()`, `:is()`, `:not()`, `:scope`, `:visible`, `:has-text()`,
+///   `:text()`, `:text-is()`, `:text-matches()` and `:nth-match()` anywhere in it;
+/// - `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `data-test-id=`, `data-test=`, `nth=` and
+///   `visible=`;
+/// - what Playwright's `getBy...` and `filter` write: `internal:role=`, `text=`, `label=`, `attr=`,
+///   `testid=`, `has-text=`, `has-not-text=`, `has=`, `has-not=`, `and=`, `or=` and `chain=`.
+///
+/// Frames, `:near()` and the other pseudo-classes about places, `:light()` and `*` to capture a part
+/// are missing. They, a role that doesn't exist and anything else unknown are an [`Error::Selector`].
 ///
 /// Every step waits for its element and fails with an [`Error`] when two match.
 #[derive(Debug)]
@@ -150,6 +190,24 @@ impl Page {
             .send(Some(&self.session), method, params)
     }
 
+    /// This driver's world in the current document. The empty document that a tab begins with gets one
+    /// when a step asks for it, because most tests go somewhere else first.
+    async fn world(&self) -> Result<String, Error> {
+        let frame = {
+            let state = self.tab.state();
+            let is_first = state.commits == 0 && state.driver_world.is_none();
+            is_first.then(|| state.frame.clone())
+        };
+        if let Some(frame) = frame {
+            let created = json!({ "frameId": frame, "worldName": WORLD });
+            let created = self.send("Page.createIsolatedWorld", created).await?;
+            let script =
+                json!({ "expression": SCRIPT, "contextId": created["executionContextId"] });
+            self.send("Runtime.evaluate", script).await?;
+        }
+        self.tab.wait(|state| state.driver_world.clone()).await
+    }
+
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
     /// No operation acts on the page before it answers, except `fill` and `select`, which would
     /// have acted on a document that's gone.
@@ -162,7 +220,7 @@ impl Page {
         let deadline = Instant::now() + limit;
         let attempt = async {
             loop {
-                let world = self.tab.wait(|state| state.driver_world.clone()).await?;
+                let world = self.world().await?;
                 let left = deadline.saturating_duration_since(Instant::now());
                 argument["timeout"] = json!(left.as_secs_f64() * 1000.0);
                 let reply = self
@@ -179,6 +237,14 @@ impl Page {
                 match reply {
                     Err(error) if is_replaced(&error) => {
                         self.forget(&world);
+                    }
+                    // The step did nothing yet.
+                    Ok(reply) if reply["result"]["value"]["kind"] == "load" => {
+                        let script = json!({ "expression": SELECTORS, "uniqueContextId": world });
+                        match self.send("Runtime.evaluate", script).await {
+                            Err(error) if !is_replaced(&error) => return Err(error),
+                            _ => {}
+                        }
                     }
                     reply => return reply,
                 }
@@ -468,6 +534,21 @@ impl Page {
         self.settle().await
     }
 
+    /// Scroll until the first element that matches now is in the window, once it is still.
+    pub async fn scroll_into_view(&self, selector: &str) -> Result<(), Error> {
+        self.act("scroll", json!({ "selector": selector }))
+            .await
+            .map(drop)
+    }
+
+    /// Wait until the first element that matches now is in a state.
+    pub async fn wait_for_state(&self, selector: &str, state: State) -> Result<(), Error> {
+        let state = format!("{state:?}").to_lowercase();
+        self.act("state", json!({ "selector": selector, "state": state }))
+            .await
+            .map(drop)
+    }
+
     /// Give an element the focus.
     pub async fn focus(&self, selector: &str) -> Result<(), Error> {
         self.act("focus", json!({ "selector": selector, "keep": true }))
@@ -546,6 +627,66 @@ impl Page {
             .await?;
         self.settle().await?;
         Ok(strings(&selected["selected"]))
+    }
+
+    /// Give files to a file input, hidden or not, or to the one that a label is for, in place of those it
+    /// has. No files clear it.
+    ///
+    /// The page gets copies of the files as they are now, and the `input` and `change` events that
+    /// Playwright sends.
+    pub async fn set_input_files(
+        &self,
+        selector: &str,
+        paths: &[impl AsRef<Path> + Sync],
+    ) -> Result<(), Error> {
+        let files = (paths.iter().map(|path| files::Upload::new(path.as_ref())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let read: Vec<_> = (files.iter())
+            .filter(|file| file.content.is_none())
+            .map(|file| file.path.as_path())
+            .collect();
+        let given: Vec<_> = (files.iter())
+            .map(|file| json!({ "name": file.name, "type": files::type_of(&file.name), "content": file.content }))
+            .collect();
+        let given = json!({ "files": given });
+        let deadline = Instant::now() + self.options.timeout;
+        loop {
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let wanted = json!({ "selector": selector, "count": files.len() });
+            self.run("takesFiles", wanted, left()).await?;
+            // An input of our own, outside the page, takes them from Chrome. The page never sees it.
+            match self.load_files(&read).await {
+                Err(error) if is_replaced(&error) => {}
+                loaded => loaded?,
+            }
+            if self.run("giveFiles", given.clone(), left()).await? == true {
+                return self.settle().await;
+            }
+            // The input was replaced meanwhile.
+            if left().is_zero() {
+                return Err(late(
+                    &format!("upload to {selector}, element was detached from the DOM"),
+                    self.options.timeout,
+                ));
+            }
+        }
+    }
+
+    async fn load_files(&self, paths: &[&Path]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let world = self.world().await?;
+        let carrier = self
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": "__direct.carrier()", "uniqueContextId": world }),
+            )
+            .await?;
+        let id = json!({ "objectId": carrier["result"]["objectId"] });
+        let files = json!({ "files": paths, "objectId": id["objectId"] });
+        self.send("DOM.setFileInputFiles", files).await?;
+        self.send("Runtime.releaseObject", id).await.map(drop)
     }
 
     /// Check a checkbox or radio button.
@@ -632,6 +773,18 @@ impl Page {
     /// Whether an element is enabled.
     pub async fn is_enabled(&self, selector: &str) -> Result<bool, Error> {
         Ok(self.read(selector, "enabled", "").await? == true)
+    }
+
+    /// Where the first element that matches now is, if it is there and has a place.
+    pub async fn bounding_box(&self, selector: &str) -> Result<Option<Rect>, Error> {
+        let rect = self.act("rect", json!({ "selector": selector })).await?;
+        let side = |name: &str| rect[name].as_f64().unwrap_or_default();
+        Ok(rect.is_object().then(|| Rect {
+            x: side("x"),
+            y: side("y"),
+            width: side("width"),
+            height: side("height"),
+        }))
     }
 
     /// How many elements match now.
@@ -766,7 +919,7 @@ impl Page {
     /// A PNG of the window, or of the whole page, with one pixel for each of CSS, no caret and no
     /// animation under way. Documents in frames keep theirs.
     pub async fn still_screenshot(&self, full: bool) -> Result<Vec<u8>, Error> {
-        let still = self.act("still", json!({})).await?;
+        let still = self.act("still", json!({ "stops": true })).await?;
         let area = if full {
             self.send("Page.getLayoutMetrics", json!({})).await?["cssContentSize"].take()
         } else {
@@ -785,22 +938,27 @@ impl Page {
         shot
     }
 
-    /// A PNG of one element.
+    /// A PNG of one element, with no caret.
     pub async fn screenshot_element(&self, selector: &str) -> Result<Vec<u8>, Error> {
-        let area = self.act("box", json!({ "selector": selector })).await?;
-        self.capture_clip(&area).await
+        self.act("still", json!({ "stops": false })).await?;
+        let shot = match self.act("box", json!({ "selector": selector })).await {
+            Ok(area) => self.capture_clip(&area).await,
+            Err(error) => Err(error),
+        };
+        self.act("moving", json!({})).await?;
+        shot
     }
 
     async fn capture_clip(&self, area: &Value) -> Result<Vec<u8>, Error> {
         // Whole pixels, as Playwright cuts them.
         let edge = |at: &str| area[at].as_f64().unwrap_or_default();
-        let (x, y) = (edge("x").floor(), edge("y").floor());
+        let (x, y) = ((edge("x") + 1e-3).floor(), (edge("y") + 1e-3).floor());
         let (right, bottom) = (
-            (edge("x") + edge("width")).ceil(),
-            (edge("y") + edge("height")).ceil(),
+            (edge("x") + edge("width") - 1e-3).ceil(),
+            (edge("y") + edge("height") - 1e-3).ceil(),
         );
         self.capture(json!({
-            "captureBeyondViewport": true,
+            "captureBeyondViewport": area["fits"] != true,
             "clip": { "x": x, "y": y, "width": right - x, "height": bottom - y, "scale": 1 },
         }))
         .await
@@ -897,9 +1055,15 @@ fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// The buttons and links whose accessible name contains `text`.
+/// The buttons and links whose accessible name contains `text`, as Playwright's
+/// `getByRole('button', { name }).or(getByRole('link', { name }))` writes them.
 fn named(text: &str) -> String {
-    format!("button-or-link={}", Value::from(text))
+    let name = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let link = format!("internal:role=link[name=\"{name}\"i]");
+    format!(
+        "internal:role=button[name=\"{name}\"i] >> internal:or={}",
+        Value::from(link)
+    )
 }
 
 fn string(value: &Value) -> String {
