@@ -288,8 +288,9 @@ globalThis.__direct ??= (() => {
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
   let moving = null;
   let upload = null;
+  let dragging = null;
   const operations = {
-    aim: ({ selector, timeout, steady, enabled, force }) => {
+    aim: ({ selector, timeout, steady, enabled, force, unguarded }) => {
       // A busy page can skip a move for a frame, so what was seen moving has to stay for longer.
       let time = 15;
       return waiting(
@@ -315,7 +316,8 @@ globalThis.__direct ??= (() => {
           const target = (!isField && element.closest('button, [role=button], a, [role=link]')) || element;
           const obstacle = hit(point, target);
           if (obstacle) return obstacle;
-          guard = { target, result: null };
+          // Playwright doesn't look at where the events of a drag land.
+          if (!unguarded) guard = { target, result: null };
           return { point };
         }),
       );
@@ -330,7 +332,7 @@ globalThis.__direct ??= (() => {
       waiting(
         `fill ${selector}`,
         timeout,
-        strictly(selector, ['visible', 'enabled', 'editable'], (element) => {
+        strictly(selector, ['visible', 'enabled', 'editable', 'interactive'], (element) => {
           const control = editable(element);
           if (control instanceof HTMLInputElement && !typed.includes(control.type)) {
             if (!setDirectly.includes(control.type)) fail('element', `Input of type "${control.type}" cannot be filled`);
@@ -369,7 +371,7 @@ globalThis.__direct ??= (() => {
       waiting(
         `select ${selector}`,
         timeout,
-        strictly(selector, ['visible', 'enabled'], (element) => {
+        strictly(selector, ['visible', 'enabled', 'interactive'], (element) => {
           const control = controlOf(element);
           if (!(control instanceof HTMLSelectElement)) fail('element', 'Element is not a <select> element');
           let left = [...choices];
@@ -386,7 +388,6 @@ globalThis.__direct ??= (() => {
           }
           if (left.length > 0) return 'did not find some options';
           if (chosen.some((option) => option.matches(':disabled'))) return 'option being selected is not enabled';
-          control.focus();
           control.value = undefined;
           for (const option of chosen) option.selected = true;
           announce(control);
@@ -445,6 +446,11 @@ globalThis.__direct ??= (() => {
             value: () => ('value' in controlOf(element) ? controlOf(element).value : fail('element', 'Node is not an <input>, <textarea> or <select> element')),
             checked: () => isChecked(element),
             enabled: () => !isDisabled(controlOf(element)),
+            editable: () => {
+              const control = controlOf(element);
+              const isFixed = isReadonly(control) ?? fail('element', 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]');
+              return !isDisabled(control) && !isFixed;
+            },
           }[what];
           return { value: read() };
         }),
@@ -458,6 +464,36 @@ globalThis.__direct ??= (() => {
       if (found.length > 0) return `[name=${JSON.stringify(name)}]`;
       return `internal:text=${JSON.stringify(name)}s`;
     },
+    contents: ({ selector }) => find(selector).map((element) => element.textContent ?? ''),
+    // Whether one of the first hundred is visible: Pest looks at no more.
+    seen: ({ selector }) => find(selector).slice(0, 100).some(isVisible),
+    title: () => document.title,
+    source: () => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + (document.documentElement?.outerHTML ?? ''),
+    // Until the first match is there, visible, or none of these. Two matches of a strict one end the wait.
+    await: ({ selector, state, strict, timeout }) =>
+      waiting(`wait for ${selector} to be ${state}`, timeout, () => {
+        const element = strict ? only(selector) : (find(selector)[0] ?? null);
+        const holds = {
+          attached: () => element !== null,
+          detached: () => element === null,
+          visible: () => element !== null && isVisible(element),
+          hidden: () => element === null || !isVisible(element),
+        }[state]();
+        return holds ? {} : `element is not ${state}`;
+      }),
+    // Whether the next move of the pointer begins a drag of the browser, that the page didn't prevent.
+    watchDrag: () => {
+      let begun = null;
+      const onDrag = (event) => (begun = event);
+      const onMove = () =>
+        (dragging = new Promise((resolve) => {
+          addEventListener('dragstart', onDrag, { once: true, capture: true });
+          setTimeout(() => resolve(begun !== null && !begun.defaultPrevented), 0);
+        }).finally(() => removeEventListener('dragstart', onDrag, { capture: true })));
+      dragging = null;
+      addEventListener('mousemove', onMove, { once: true, capture: true });
+    },
+    dragged: async () => (await dragging) ?? false,
     texts: ({ selector }) => find(selector).map((element) => element.innerText ?? element.textContent),
     visible: ({ selector }) => {
       const element = only(selector);

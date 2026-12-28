@@ -107,6 +107,11 @@ impl Browser {
         }
     }
 
+    /// Whether it still runs.
+    pub fn is_running(&self) -> bool {
+        !self.chrome.has_quit()
+    }
+
     /// The browser's name and version, such as `HeadlessChrome/159.0.8154.112`.
     pub async fn version(&self) -> Result<String, Error> {
         let version = self

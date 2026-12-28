@@ -46,6 +46,74 @@ async fn both_engines_upload_alike() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for keys that stay down, drags and whole documents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_take_the_same_steps() {
+    use engines::steps::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+/// A device, a language and a place are of one context, and a script's value keeps its type.
+#[tokio::test]
+async fn a_context_shows_its_pages_as_it_is_told() {
+    use laravel_browser::direct::{Browser, ContextOptions, Device, Ready};
+
+    let server = Server::start(1);
+    let mut options = ContextOptions::default();
+    options.viewport = (375, 812);
+    options.device = Some(Device {
+        scale: 3.0,
+        is_mobile: true,
+        has_touch: true,
+    });
+    options.locale = Some("es-ES".into());
+    options.timezone = Some("America/New_York".into());
+    options.color_scheme = Some("dark".into());
+    options.user_agent = Some("Test/1.0 (Linux; Android 14)".into());
+    options.geolocation = Some((41.4, 2.2));
+    options.permissions = vec!["geolocation".into()];
+    options.follows_network = true;
+    let browser = Browser::launch(&Default::default()).unwrap();
+    let context = browser.context_with(&server.url, options).await.unwrap();
+    let page = context.page();
+    page.listen("tell").await.unwrap();
+    page.add_init_script("window.tell('began')").await.unwrap();
+    context.visit("/about").await.unwrap();
+    page.wait_until(Ready::NetworkIdle).await.unwrap();
+    let shown = page
+        .evaluate(
+            "() => [screen.width, devicePixelRatio, navigator.maxTouchPoints > 0, navigator.language, new Date(0).getHours(), \
+             matchMedia('(prefers-color-scheme: dark)').matches, navigator.userAgent]",
+            None,
+        )
+        .await
+        .unwrap();
+    let wanted = serde_json::json!([
+        375,
+        3,
+        true,
+        "es-ES",
+        19,
+        true,
+        "Test/1.0 (Linux; Android 14)"
+    ]);
+    assert_eq!(shown, wanted);
+    let place = "() => new Promise(done => navigator.geolocation.getCurrentPosition(at => done(at.coords.latitude)))";
+    assert_eq!(page.evaluate(place, None).await.unwrap(), 41.4);
+    assert_eq!(page.heard("tell"), ["began"]);
+    let typed = page
+        .evaluate_typed("[undefined, new Date(0)]")
+        .await
+        .unwrap();
+    let wanted =
+        serde_json::json!({ "a": [{ "v": "undefined" }, { "d": "1970-01-01T00:00:00.000Z" }] });
+    assert_eq!(typed, wanted);
+    assert!(page.is_expression("() => 1").await.unwrap());
+    assert!(!page.is_expression("return 1").await.unwrap());
+    context.close().await.unwrap();
+    assert!(browser.is_running());
+}
+
 /// The same for cookies, storage and headers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_engines_keep_the_same_session() {
@@ -123,7 +191,7 @@ async fn a_step_before_the_first_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, selectors, sessions, uploads};
+    use engines::{differences, differences::run, selectors, sessions, steps, uploads};
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -132,7 +200,8 @@ async fn repeat_a_case() {
         .iter()
         .chain(selectors::CASES)
         .chain(uploads::CASES)
-        .chain(sessions::CASES);
+        .chain(sessions::CASES)
+        .chain(steps::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {

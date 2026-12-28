@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -102,13 +102,14 @@ pub enum Ready {
     /// Its `load` event.
     #[default]
     Load,
-    /// No request for half a second.
+    /// No request for half a second. With [`ContextOptions::follows_network`] in its frames neither.
     NetworkIdle,
 }
 
 impl Ready {
     /// Chrome's name of the event. `commit` can come before the document is shown.
-    fn is_met(self, seen: &std::collections::HashSet<String>) -> bool {
+    pub(super) fn is_met(self, state: &super::tab::State) -> bool {
+        let seen = &state.lifecycle;
         match self {
             Self::Commit => true,
             Self::DomContentLoaded => seen.contains("DOMContentLoaded"),
@@ -136,14 +137,16 @@ impl Ready {
 pub struct Page {
     browser: Browser,
     session: String,
-    tab: Arc<Tab>,
-    options: ContextOptions,
+    pub(super) tab: Arc<Tab>,
+    pub(super) options: ContextOptions,
+    timeout: Mutex<Duration>,
+    held: Mutex<keyboard::Held>,
     /// How long a navigation that names no limit waits.
     navigation_timeout: Mutex<Duration>,
 }
 
 /// Whether the document that ran a command was replaced before it answered.
-fn is_replaced(error: &Error) -> bool {
+pub(super) fn is_replaced(error: &Error) -> bool {
     matches!(error, Error::Protocol { message, .. } if [
         "Execution context was destroyed",
         "Cannot find context",
@@ -155,7 +158,7 @@ fn is_replaced(error: &Error) -> bool {
     .any(|known| message.contains(known)))
 }
 
-fn late(what: &str, limit: Duration) -> Error {
+pub(super) fn late(what: &str, limit: Duration) -> Error {
     Error::Timeout(format!("{what}: {} ms exceeded", limit.as_millis()))
 }
 
@@ -180,6 +183,8 @@ impl Page {
             session,
             tab,
             navigation_timeout: Mutex::new(options.timeout),
+            timeout: Mutex::new(options.timeout),
+            held: Mutex::new(keyboard::Held::new()),
             options,
         }
     }
@@ -188,12 +193,23 @@ impl Page {
         &self.session
     }
 
+    /// The keys that [`hold_key`](Self::hold_key) holds.
+    pub(super) fn held(&self) -> MutexGuard<'_, keyboard::Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn closed(&self) {
         self.tab.close("its context was dropped");
     }
 
-    pub(super) const fn timeout(&self) -> Duration {
-        self.options.timeout
+    /// How long a step waits, from [`ContextOptions::timeout`] or [`set_timeout`](Self::set_timeout).
+    pub fn timeout(&self) -> Duration {
+        *self.timeout.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long each later step waits, but for navigations and assertions.
+    pub fn set_timeout(&self, limit: Duration) {
+        *self.timeout.lock().unwrap_or_else(PoisonError::into_inner) = limit;
     }
 
     /// The origins of the documents that the tab showed.
@@ -211,7 +227,7 @@ impl Page {
             .map(drop)
     }
 
-    fn send(
+    pub(super) fn send(
         &self,
         method: &'static str,
         params: Value,
@@ -223,7 +239,7 @@ impl Page {
 
     /// This driver's world in the current document. The empty document that a tab begins with gets one
     /// when a step asks for it, because most tests go somewhere else first.
-    async fn world(&self) -> Result<String, Error> {
+    pub(super) async fn world(&self) -> Result<String, Error> {
         let frame = {
             let state = self.tab.state();
             let is_first = state.commits == 0 && state.driver_world.is_none();
@@ -242,7 +258,7 @@ impl Page {
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
     /// No operation acts on the page before it answers, except `fill` and `select`, which would
     /// have acted on a document that's gone.
-    async fn run(
+    pub(super) async fn run(
         &self,
         operation: &str,
         mut argument: Value,
@@ -310,8 +326,8 @@ impl Page {
         }
     }
 
-    async fn act(&self, operation: &str, argument: Value) -> Result<Value, Error> {
-        self.run(operation, argument, self.options.timeout).await
+    pub(super) async fn act(&self, operation: &str, argument: Value) -> Result<Value, Error> {
+        self.run(operation, argument, self.timeout()).await
     }
 
     async fn expect(&self, operation: &str, argument: Value) -> Result<(), Error> {
@@ -321,7 +337,7 @@ impl Page {
     }
 
     /// Send input and wait until the page handled all of it. A page that input takes away handled it.
-    async fn input(&self, commands: Vec<(&'static str, Value)>) -> Result<(), Error> {
+    pub(super) async fn input(&self, commands: Vec<(&'static str, Value)>) -> Result<(), Error> {
         let replies: Vec<_> = commands
             .into_iter()
             .map(|(method, params)| self.send(method, params))
@@ -335,13 +351,13 @@ impl Page {
             }
             Ok(())
         };
-        tokio::time::timeout(self.options.timeout, handled)
+        tokio::time::timeout(self.timeout(), handled)
             .await
-            .map_err(|_| late("the page didn't take the input", self.options.timeout))?
+            .map_err(|_| late("the page didn't take the input", self.timeout()))?
     }
 
     /// Wait until the navigation that a step asked for shows its document, as Playwright's actions do.
-    async fn arrive(&self) -> Result<(), Error> {
+    pub(super) async fn arrive(&self) -> Result<(), Error> {
         // The browser's process may say that it began a navigation after the page's process answered.
         // One it refuses, such as by a policy, never begins.
         let is_asked = self.tab.state().is_asked;
@@ -353,9 +369,9 @@ impl Page {
             }
         }
         let arrived = self.tab.wait(|state| (!state.is_leaving()).then_some(()));
-        tokio::time::timeout(self.options.timeout, arrived)
+        tokio::time::timeout(self.timeout(), arrived)
             .await
-            .map_err(|_| late("waiting for scheduled navigations", self.options.timeout))?
+            .map_err(|_| late("waiting for scheduled navigations", self.timeout()))?
     }
 
     // --- Navigation -------------------------------------------------------------------------------
@@ -386,10 +402,15 @@ impl Page {
 
     /// Wait until the current document is `ready`.
     pub async fn wait_until(&self, ready: Ready) -> Result<(), Error> {
-        let limit = self.options.timeout;
-        let reached = self
-            .tab
-            .wait(|state| ready.is_met(&state.lifecycle).then_some(()));
+        let limit = self.timeout();
+        let reached = async {
+            if ready == Ready::NetworkIdle && self.options.follows_network {
+                return self.tab.quiet().await;
+            }
+            self.tab
+                .wait(|state| ready.is_met(state).then_some(()))
+                .await
+        };
         tokio::time::timeout(limit, reached)
             .await
             .map_err(|_| late(&format!("waiting until {ready:?}"), limit))?
@@ -423,7 +444,7 @@ impl Page {
             self.send("Page.navigateToHistoryEntry", id).await?;
             self.tab
                 .wait(|state| {
-                    let loaded = state.commits > commits && Ready::Load.is_met(&state.lifecycle);
+                    let loaded = state.commits > commits && Ready::Load.is_met(state);
                     (loaded || state.moves > moves).then_some(())
                 })
                 .await
@@ -455,7 +476,12 @@ impl Page {
         ready: Ready,
         limit: Duration,
     ) -> Result<(), Error> {
-        let before = self.tab.state().commits;
+        let is_followed = ready == Ready::NetworkIdle && self.options.follows_network;
+        let first = if is_followed { Ready::Commit } else { ready };
+        let (before, moves) = {
+            let state = self.tab.state();
+            (state.loaders.len(), state.moves)
+        };
         let loaded = async {
             let reply = self.send(method, params).await?;
             if let Some(error) = reply["errorText"].as_str() {
@@ -463,13 +489,33 @@ impl Page {
             }
             // Going to another fragment of the same page loads nothing.
             if method == "Page.navigate" && reply["loaderId"].is_null() {
-                return Ok(());
+                // The event with the new URL can come after the answer.
+                return self
+                    .tab
+                    .wait(|state| (state.moves > moves).then_some(()))
+                    .await;
             }
             self.tab
                 .wait(|state| {
-                    (state.commits > before && ready.is_met(&state.lifecycle)).then_some(())
+                    // Another document came first: the page, or the step before, went there meanwhile.
+                    if let Some(shown) = state.loaders.get(before)
+                        && method == "Page.navigate"
+                        && reply["loaderId"] != shown.as_str()
+                    {
+                        return Some(Err(Error::Navigation(format!(
+                            "Navigation to \"{url}\" is interrupted by another navigation to \"{}\"",
+                            state.url
+                        ))));
+                    }
+                    let is_met = first.is_met(state);
+                    (state.loaders.len() > before && is_met).then_some(Ok(()))
                 })
-                .await
+                .await??;
+            if is_followed {
+                self.tab.quiet().await
+            } else {
+                Ok(())
+            }
         };
         match tokio::time::timeout(or_forever(limit), loaded).await {
             Ok(result) => result,
@@ -481,6 +527,11 @@ impl Page {
                 ))
             }
         }
+    }
+
+    /// Whether the page is on its way to another document.
+    pub fn is_leaving(&self) -> bool {
+        self.tab.state().is_leaving()
     }
 
     /// The page's URL, from the events of its navigations.
@@ -510,14 +561,16 @@ impl Page {
 
     /// Click with another button, more than once or with keys held.
     pub async fn click_with(&self, selector: &str, click: &Click) -> Result<(), Error> {
-        let (down, up) = keyboard::hold(&click.modifiers)?;
-        let held = (click.modifiers.iter()).fold(0, |held, key| held | keyboard::modifier(key));
+        let (down, up) = keyboard::hold(&self.held(), &click.modifiers)?;
+        let held = (click.modifiers.iter()).fold(self.held().modifiers, |held, key| {
+            held | keyboard::modifier(key)
+        });
         let button = match click.button {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
         };
-        let deadline = Instant::now() + self.options.timeout;
+        let deadline = Instant::now() + self.timeout();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let aim = json!({
@@ -555,7 +608,7 @@ impl Page {
                     if Instant::now() >= deadline {
                         return Err(late(
                             &format!("click {selector}, {obstacle}"),
-                            self.options.timeout,
+                            self.timeout(),
                         ));
                     }
                 }
@@ -571,7 +624,10 @@ impl Page {
         let point = &aimed["point"];
         self.input(vec![(
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseMoved", "x": point[0], "y": point[1], "button": "none" }),
+            json!({
+                "type": "mouseMoved", "x": point[0], "y": point[1], "button": "none",
+                "modifiers": self.held().modifiers,
+            }),
         )])
         .await?;
         self.settle().await
@@ -622,13 +678,14 @@ impl Page {
     /// Type `text` where the caret of a field is, key by key: at the start if it wasn't focused.
     pub async fn type_text(&self, selector: &str, text: &str) -> Result<(), Error> {
         self.act("focus", json!({ "selector": selector })).await?;
-        self.input(keyboard::type_text(text)).await?;
+        let events = keyboard::type_text(&self.held(), text);
+        self.input(events).await?;
         self.settle().await
     }
 
     /// Focus an element and press a key, or keys together, such as `Enter` or `Control+A`.
     pub async fn press_key(&self, selector: &str, keys: &str) -> Result<(), Error> {
-        let events = keyboard::press(keys)?;
+        let events = self.held().press(keys)?;
         self.act("focus", json!({ "selector": selector })).await?;
         self.input(key_commands(events)).await?;
         self.settle().await
@@ -643,19 +700,20 @@ impl Page {
     ) -> Result<(), Error> {
         self.act("focus", json!({ "selector": selector })).await?;
         for letter in text.chars() {
-            self.input(keyboard::type_text(letter.encode_utf8(&mut [0; 4])))
-                .await?;
+            let events = keyboard::type_text(&self.held(), letter.encode_utf8(&mut [0; 4]));
+            self.input(events).await?;
             tokio::time::sleep(pause).await;
         }
         self.settle().await
     }
 
     async fn press_keys(&self, keys: &str) -> Result<(), Error> {
-        self.input(key_commands(keyboard::press(keys)?)).await
+        let events = self.held().press(keys)?;
+        self.input(key_commands(events)).await
     }
 
     /// Wait for the document of a navigation that keys or a choice asked for.
-    async fn settle(&self) -> Result<(), Error> {
+    pub(super) async fn settle(&self) -> Result<(), Error> {
         self.act("landed", json!({})).await?;
         self.arrive().await
     }
@@ -692,7 +750,7 @@ impl Page {
             .map(|file| json!({ "name": file.name, "type": files::type_of(&file.name), "content": file.content }))
             .collect();
         let given = json!({ "files": given });
-        let deadline = Instant::now() + self.options.timeout;
+        let deadline = Instant::now() + self.timeout();
         loop {
             let left = || deadline.saturating_duration_since(Instant::now());
             let wanted = json!({ "selector": selector, "count": files.len() });
@@ -709,7 +767,7 @@ impl Page {
             if left().is_zero() {
                 return Err(late(
                     &format!("upload to {selector}, element was detached from the DOM"),
-                    self.options.timeout,
+                    self.timeout(),
                 ));
             }
         }
@@ -849,7 +907,7 @@ impl Page {
     /// Run a script of the test in the page and await its value: an expression, or a function,
     /// which is called with `argument`. The value is the one playwright-rs gives.
     pub async fn evaluate(&self, script: &str, argument: Option<&Value>) -> Result<Value, Error> {
-        let limit = self.options.timeout;
+        let limit = self.timeout();
         let source = format!(
             "({})({}, {})",
             include_str!("evaluate.js"),
@@ -969,7 +1027,8 @@ impl Page {
             return self.capture(json!({})).await;
         }
         let metrics = self.send("Page.getLayoutMetrics", json!({})).await?;
-        self.capture_clip(&metrics["cssContentSize"]).await
+        self.capture_clip(&metrics["cssContentSize"], json!({}))
+            .await
     }
 
     /// A PNG of the window, or of the whole page, with one pixel for each of CSS, no caret and no
@@ -996,16 +1055,24 @@ impl Page {
 
     /// A PNG of one element, with no caret.
     pub async fn screenshot_element(&self, selector: &str) -> Result<Vec<u8>, Error> {
+        self.element_picture(selector, json!({})).await
+    }
+
+    pub(super) async fn element_picture(
+        &self,
+        selector: &str,
+        format: Value,
+    ) -> Result<Vec<u8>, Error> {
         self.act("still", json!({ "stops": false })).await?;
         let shot = match self.act("box", json!({ "selector": selector })).await {
-            Ok(area) => self.capture_clip(&area).await,
+            Ok(area) => self.capture_clip(&area, format).await,
             Err(error) => Err(error),
         };
         self.act("moving", json!({})).await?;
         shot
     }
 
-    async fn capture_clip(&self, area: &Value) -> Result<Vec<u8>, Error> {
+    async fn capture_clip(&self, area: &Value, mut params: Value) -> Result<Vec<u8>, Error> {
         // Whole pixels, as Playwright cuts them.
         let edge = |at: &str| area[at].as_f64().unwrap_or_default();
         let (x, y) = ((edge("x") + 1e-3).floor(), (edge("y") + 1e-3).floor());
@@ -1013,15 +1080,14 @@ impl Page {
             (edge("x") + edge("width") - 1e-3).ceil(),
             (edge("y") + edge("height") - 1e-3).ceil(),
         );
-        self.capture(json!({
-            "captureBeyondViewport": area["fits"] != true,
-            "clip": { "x": x, "y": y, "width": right - x, "height": bottom - y, "scale": 1 },
-        }))
-        .await
+        params["captureBeyondViewport"] = json!(area["fits"] != true);
+        params["clip"] =
+            json!({ "x": x, "y": y, "width": right - x, "height": bottom - y, "scale": 1 });
+        self.capture(params).await
     }
 
-    async fn capture(&self, params: Value) -> Result<Vec<u8>, Error> {
-        let limit = self.options.timeout;
+    pub(super) async fn capture(&self, params: Value) -> Result<Vec<u8>, Error> {
+        let limit = self.timeout();
         let shot = tokio::time::timeout(limit, self.send("Page.captureScreenshot", params))
             .await
             .map_err(|_| late("taking a screenshot", limit))??;
@@ -1104,7 +1170,7 @@ impl Page {
     }
 }
 
-fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
+pub(super) fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
     events
         .into_iter()
         .map(|event| ("Input.dispatchKeyEvent", event))
@@ -1122,7 +1188,7 @@ fn named(text: &str) -> String {
     )
 }
 
-fn string(value: &Value) -> String {
+pub(super) fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 

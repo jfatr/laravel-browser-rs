@@ -34,7 +34,7 @@ what `migration/browser-ops.php` generates.
 | `poll_visibility`, `wait_until_gone`, `optional_visibility` | Covered | laravel-testing-rs repeats `is_visible`, with the limit and the interval of each call |
 | `locator_count`, `field_locator`, `locator_visible` | Covered | |
 | `goto_frontend` | Covered | Waits for `load` |
-| `goto_frontend_with_options` | Covered | `Page::goto_until`, with network idle as Chrome counts it |
+| `goto_frontend_with_options` | Covered | `Page::goto_until`, with network idle as Chrome counts it, or as Playwright does with `ContextOptions::follows_network` |
 
 ## What the generated tests call beyond that
 
@@ -43,15 +43,17 @@ what `migration/browser-ops.php` generates.
 | `click`, `press`, `fill`, `type`, `keys`, `check`, `uncheck`, `radio`, `select`, `clear`, `append` | Covered | |
 | `typeSlowly` | Covered | |
 | Click with a button, modifiers, count or force; `rightClick`, `doubleClick`, `hover`, `focus` | Covered | `Page::click_with`. The position, delay, trial and time limit of a click are easy |
-| `withKeyDown` | Easy | The page would remember the keys that are down |
-| `drag` | Easy for mouse events, hard for HTML drag and drop | Chrome hands a native drag to the browser: `Input.setInterceptDrags` and replaying it |
+| `withKeyDown` | Covered | `Page::hold_key` and `release_key`. The keys that are down change every later step, as in Playwright |
+| `drag` | Covered | `Page::drag`: with the pointer, and with a native drag that Chrome hands over (`Input.setInterceptDrags`) |
 | `assertSee`, `assertDontSee`, `assertPathIs`, `assertVisible`, `assertMissing`, `assertCount`, `assertValue`, `assertChecked`, `assertEnabled`, `assertScript` | Covered | |
 | Other URL, attribute, source, title and link assertions | Covered | They read what `text`, `attribute`, `url` and `evaluate` give |
 | `resize`, `offline`, the time zone | Covered | |
-| Dark mode, locale, user agent, geolocation, touch | Easy | One `Emulation` command each |
+| Dark mode, locale, user agent, geolocation, touch, the device | Covered | `ContextOptions`, with the commands that Playwright sends. Tabs that the page opens have none of it |
 | The proxy of `Browse::connect_case` | Covered | `ContextOptions::proxy`, with `CaseProxy` |
 | Extra headers, HTTP credentials | Easy | `Network.setExtraHTTPHeaders` and `Fetch` |
 | `back`, `forward` | Covered | |
+| `waitForSelector`, `waitForFunction`, `waitForURL`, the title and the source of the document | Covered | `Page::wait_for`, `wait_for_function`, `wait_for_url`, `title`, `content` |
+| The value of a script with its types: `undefined`, dates, `NaN` | Covered | `Page::evaluate_typed` |
 | Cookies | Covered | |
 | `add_init_script` of a page and of a context | Covered | `Page::add_init_script`, `Context::add_init_script`. They run in the order they were added, where Playwright runs the context's first |
 | `scroll_into_view_if_needed`, `bounding_box`, `wait_for_element_state` | Covered | `Page::scroll_into_view`, `bounding_box` and `wait_for_state`, on the first element that matches at that moment, as playwright-rs does |
@@ -62,7 +64,7 @@ what `migration/browser-ops.php` generates.
 | Downloads | Hard | `Browser.setDownloadBehavior` for each context, following the events by identifier, keeping the file and deleting it: a folder and a lifetime to manage |
 | Frames (`withinFrame`) | Hard | Everything here follows one frame. Each frame needs its own world and lifecycle, points added up through its parents, and a frame of another site is another session (`Target.setAutoAttach`) |
 | Tabs that the page opens | Hard | The same work as frames of another site, plus which one is the current page |
-| Accessibility (axe) | Easy | `evaluate` runs axe already; it needs `networkIdle` first |
+| Accessibility (axe) | Covered | `Page::evaluate_everywhere` puts the script in the page and its frames. A frame of another process is an error |
 | `getByRole`, `getByText`, `getByLabel`, `getByTestId`, `getByAltText`, `getByTitle`, `getByPlaceholder`, `filter`, `and`, `or` | Covered | As the selectors that Playwright writes for them, `internal:role=` and the like |
 | CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js`, loaded into a document when a step needs it. `page.js` finds `#id`, `.class`, `tag` and `[name="x"]` by itself |
 | `:near()`, `:above()` and the like, `:light()`, `*` to capture a part, `internal:describe=` | Easy | They fail with an error here, never silently |

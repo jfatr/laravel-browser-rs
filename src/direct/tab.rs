@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::watch;
@@ -47,12 +48,152 @@ pub(super) struct State {
     pub(super) closed: Option<String>,
     /// The origins of the documents that any frame showed.
     pub(super) origins: Vec<String>,
+    /// The loader of each document the frame showed, in order.
+    pub(super) loaders: Vec<String>,
+    /// The frames that this session has, the main one too, and what each asks of the network.
+    pub(super) frames: HashMap<String, Requests>,
+    /// Whether a frame went to another process, where this session can't follow it.
+    pub(super) has_far_frames: bool,
+    /// The page's own world in every frame, by its number: the frame, and the name that Chrome takes.
+    pub(super) worlds: HashMap<i64, (String, String)>,
+    /// What the main frame's documents sent to each function of [`Page::listen`](super::Page::listen).
+    pub(super) heard: Vec<(String, String)>,
+    /// What a drag of the browser carries, once it began.
+    pub(super) dragged: Option<Value>,
+}
+
+/// How long a frame asks for nothing before Playwright says that its network is idle.
+const QUIET: Duration = Duration::from_millis(500);
+
+/// The requests of a frame, as Playwright counts them: without the icon of the page, `data:` and streams of
+/// events.
+#[derive(Debug)]
+pub(super) struct Requests {
+    open: HashSet<String>,
+    /// Since when there is none.
+    quiet: Option<Instant>,
+    /// Whether its document had a quiet network before one that is open now.
+    was_quiet: bool,
+}
+
+impl Requests {
+    fn new() -> Self {
+        Self {
+            open: HashSet::new(),
+            quiet: Some(Instant::now()),
+            was_quiet: false,
+        }
+    }
+
+    fn begin(&mut self, id: String) {
+        self.was_quiet |= self.quiet.is_some_and(|since| since.elapsed() >= QUIET);
+        self.quiet = None;
+        self.open.insert(id);
+    }
+
+    fn end(&mut self, id: &str) {
+        if self.open.remove(id) && self.open.is_empty() {
+            self.quiet = Some(Instant::now());
+        }
+    }
+
+    /// Another document: only its own request, which has the name of its loader, goes on.
+    fn restart(&mut self, loader: &str) {
+        self.open.retain(|id| id == loader);
+        self.quiet = self.open.is_empty().then(Instant::now);
+        self.was_quiet = false;
+    }
+
+    /// When its network is quiet, unless something else is asked for before.
+    fn quiet_at(&self) -> Option<Instant> {
+        if self.was_quiet {
+            return Some(Instant::now());
+        }
+        self.quiet.map(|since| since + QUIET)
+    }
 }
 
 impl State {
+    /// When the network of the page and its frames is quiet, if nothing else is asked for before.
+    pub(super) fn quiet_at(&self) -> Option<Instant> {
+        self.frames
+            .values()
+            .map(Requests::quiet_at)
+            .try_fold(Instant::now(), |last, one| Some(last.max(one?)))
+    }
+
     /// Whether the page is about to be replaced.
     pub(super) const fn is_leaving(&self) -> bool {
         self.is_scheduled || self.is_started
+    }
+
+    /// What the events say of the frames inside of the page, and of the worlds of all.
+    fn follow_frames(&mut self, event: &str, params: &Value) {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        match event {
+            "Runtime.executionContextCreated" => {
+                let context = &params["context"];
+                if context["auxData"]["isDefault"] == true
+                    && let Some(number) = context["id"].as_i64()
+                {
+                    let world = (
+                        text(&context["auxData"]["frameId"]),
+                        text(&context["uniqueId"]),
+                    );
+                    self.worlds.insert(number, world);
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                let number = params["executionContextId"].as_i64();
+                self.worlds.retain(|known, _| Some(*known) != number);
+            }
+            "Runtime.executionContextsCleared" => self.worlds.clear(),
+            "Page.frameAttached" => {
+                self.frames
+                    .insert(text(&params["frameId"]), Requests::new());
+            }
+            "Network.requestWillBeSent" => {
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let is_counted = params["type"] != "EventSource"
+                    && !url.starts_with("data:")
+                    && !url.ends_with("/favicon.ico");
+                if is_counted && let Some(frame) = self.frames.get_mut(&text(&params["frameId"])) {
+                    frame.begin(text(&params["requestId"]));
+                }
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                let id = params["requestId"].as_str().unwrap_or_default();
+                for frame in self.frames.values_mut() {
+                    frame.end(id);
+                }
+            }
+            "Page.frameDetached" => {
+                self.frames.remove(&text(&params["frameId"]));
+                self.has_far_frames |= params["reason"] == "swap";
+            }
+            "Page.frameNavigated" => {
+                let id = text(&params["frame"]["id"]);
+                if id == self.frame {
+                    self.has_far_frames = false;
+                }
+                let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
+                (self.frames.entry(id))
+                    .or_insert_with(Requests::new)
+                    .restart(loader);
+            }
+            "Runtime.bindingCalled" => {
+                let number = params["executionContextId"].as_i64().unwrap_or_default();
+                if self
+                    .worlds
+                    .get(&number)
+                    .is_some_and(|(frame, _)| *frame == self.frame)
+                {
+                    let call = (text(&params["name"]), text(&params["payload"]));
+                    self.heard.push(call);
+                }
+            }
+            _ => {}
+        }
     }
 
     const fn stay(&mut self) {
@@ -68,6 +209,7 @@ impl Tab {
             state: Mutex::new(State {
                 frame: frame.to_owned(),
                 url: "about:blank".into(),
+                frames: HashMap::from([(frame.to_owned(), Requests::new())]),
                 ..State::default()
             }),
             changed: watch::channel(()).0,
@@ -101,6 +243,29 @@ impl Tab {
         }
     }
 
+    /// Wait until the network of the page and its frames is quiet.
+    pub(super) async fn quiet(&self) -> Result<(), Error> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            let at = {
+                let state = self.state();
+                if let Some(reason) = &state.closed {
+                    return Err(Error::Closed(reason.clone()));
+                }
+                state.quiet_at()
+            };
+            let time = match at {
+                Some(at) if at <= Instant::now() => return Ok(()),
+                Some(at) => at.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            };
+            if let Ok(Err(_)) = tokio::time::timeout(time, changed.changed()).await {
+                return Err(Error::Closed("its driver is gone".into()));
+            }
+        }
+    }
+
     pub(super) fn close(&self, reason: &str) {
         self.state().closed.get_or_insert_with(|| reason.to_owned());
         self.changed.send_replace(());
@@ -108,6 +273,7 @@ impl Tab {
 
     pub(super) fn receive(&self, event: &str, params: &Value) {
         let mut state = self.state();
+        state.follow_frames(event, params);
         let is_main = |id: &Value| id.as_str() == Some(state.frame.as_str());
         match event {
             "Runtime.executionContextCreated" => {
@@ -153,6 +319,7 @@ impl Tab {
                 }
                 let fragment = frame["urlFragment"].as_str().unwrap_or_default();
                 state.url = format!("{}{fragment}", frame["url"].as_str().unwrap_or_default());
+                state.loaders.push(loader.to_owned());
                 state.commits += 1;
                 state.stay();
             }
@@ -241,6 +408,13 @@ impl Tab {
                 let thrown = thrown(&params["exceptionDetails"]);
                 state.errors.push(thrown);
             }
+            // Only the wait for a quiet network looks at these.
+            "Page.frameAttached"
+            | "Page.frameDetached"
+            | "Network.requestWillBeSent"
+            | "Network.loadingFinished"
+            | "Network.loadingFailed" => {}
+            "Input.dragIntercepted" => state.dragged = Some(params["data"].clone()),
             _ => return,
         }
         drop(state);

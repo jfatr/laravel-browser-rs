@@ -5,6 +5,7 @@ pub mod differences;
 pub mod scenarios;
 pub mod selectors;
 pub mod sessions;
+pub mod steps;
 pub mod uploads;
 
 use std::cell::RefCell;
@@ -754,6 +755,20 @@ impl Tab {
                         context.add_init_script(&to).await.map(|()| none())?
                     }
                     "picture-of" => fingerprint(&locator.screenshot(None).await?),
+                    "hold" => page.keyboard().down(&to).await.map(|()| none())?,
+                    "release" => page.keyboard().up(&to).await.map(|()| none())?,
+                    "drag" => {
+                        let (from, to) = to.split_once('|').unwrap();
+                        let to = page.locator(to);
+                        page.locator(from)
+                            .drag_to(&to, None)
+                            .await
+                            .map(|()| none())?
+                    }
+                    "page-title" => page.title().await?,
+                    "page-source" => page.content().await?,
+                    "editable" => locator.is_editable().await?.to_string(),
+                    "all-contents" => locator.all_text_contents().await?.join("|"),
                     "offline" => {
                         let context = page.context()?;
                         context.set_offline(to == "true").await.map(|()| none())?
@@ -827,6 +842,16 @@ impl Tab {
                         tab.wait_for_state(target, state).await.map(|()| none())?
                     }
                     "picture-of" => fingerprint(&tab.screenshot_element(target).await?),
+                    "hold" => tab.hold_key(target).await.map(|()| none())?,
+                    "release" => tab.release_key(target).await.map(|()| none())?,
+                    "drag" => {
+                        let (from, to) = target.split_once('|').unwrap();
+                        tab.drag(from, to).await.map(|()| none())?
+                    }
+                    "page-title" => tab.title().await?,
+                    "page-source" => tab.content().await?,
+                    "editable" => tab.is_editable(target).await?.to_string(),
+                    "all-contents" => tab.text_contents(target).await?.join("|"),
                     "offline" => tab.set_offline(target == "true").await.map(|()| none())?,
                     "picture" => fingerprint(&tab.still_screenshot(target == "full").await?),
                     _ => panic!("no step {verb}"),

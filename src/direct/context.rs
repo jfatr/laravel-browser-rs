@@ -23,6 +23,107 @@ pub struct ContextOptions {
     pub steady: bool,
     /// The proxy of every request, local ones too, such as `http://127.0.0.1:8899`.
     pub proxy: Option<String>,
+    /// Whether it counts the requests of the page and its frames, to wait for a quiet network as Playwright
+    /// does. Without it Chrome says when, which is later and leaves the frames out.
+    pub follows_network: bool,
+    /// The device that shows the page, instead of a window of the computer.
+    pub device: Option<Device>,
+    /// The language of the page and of its requests, such as `es-ES`.
+    pub locale: Option<String>,
+    /// The time zone of the page, such as `Europe/Madrid`.
+    pub timezone: Option<String>,
+    /// `dark` or `light`, for `prefers-color-scheme`.
+    pub color_scheme: Option<String>,
+    /// The name that the browser gives itself.
+    pub user_agent: Option<String>,
+    /// The latitude and longitude that the page finds, once it has the permission.
+    pub geolocation: Option<(f64, f64)>,
+    /// What every page can do without asking, in Chrome's words, such as `geolocation`.
+    pub permissions: Vec<String>,
+}
+
+/// The device of a [`Context`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    /// How many pixels of the screen make one of CSS.
+    pub scale: f64,
+    /// Whether it is a phone or a tablet, which reads the page's `viewport`.
+    pub is_mobile: bool,
+    /// Whether it has a touch screen.
+    pub has_touch: bool,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            is_mobile: false,
+            has_touch: false,
+        }
+    }
+}
+
+/// What tells Chrome the size and the kind of the screen, as Playwright does.
+pub(super) fn metrics((width, height): (u32, u32), device: &Device) -> Value {
+    let (angle, kind) = match (device.is_mobile, width > height) {
+        (true, true) => (90, "landscapePrimary"),
+        (true, false) => (0, "portraitPrimary"),
+        _ => (0, "landscapePrimary"),
+    };
+    json!({
+        "width": width, "height": height, "screenWidth": width, "screenHeight": height,
+        "deviceScaleFactor": device.scale, "mobile": device.is_mobile,
+        "screenOrientation": { "angle": angle, "type": kind },
+    })
+}
+
+/// What a page can ask of the browser about itself, read from its name.
+fn about(agent: &str, is_mobile: bool) -> Value {
+    let after = |mark: &str, separator: char| {
+        let rest = &agent[agent.find(mark)? + mark.len()..];
+        let is_part = |letter: char| letter.is_ascii_digit() || letter == separator;
+        let version: String = rest.chars().take_while(|letter| is_part(*letter)).collect();
+        let version = version.trim_end_matches(separator).to_owned();
+        (!version.is_empty()).then_some(version)
+    };
+    let windows = || {
+        let rest = &agent[agent.find("Windows")? + 7..];
+        let rest = rest.trim_start_matches(|letter: char| !letter.is_ascii_digit());
+        let version: String = (rest.chars())
+            .take_while(|letter| letter.is_ascii_digit() || *letter == '.')
+            .collect();
+        (!version.is_empty()).then_some(version)
+    };
+    let (platform, version, architecture) = if let Some(version) = after("Android ", '.') {
+        ("Android", version, "arm")
+    } else if let Some(version) = after("iPhone OS ", '_').or_else(|| after("iPad; CPU OS ", '_')) {
+        ("iOS", version, "arm")
+    } else if let Some(version) = after("Mac OS X ", '_') {
+        (
+            "macOS",
+            version,
+            if agent.contains("Intel") {
+                "x86"
+            } else {
+                "arm"
+            },
+        )
+    } else if let Some(version) = windows() {
+        ("Windows", version, "x86")
+    } else if agent.to_lowercase().contains("linux") {
+        ("Linux", String::new(), "x86")
+    } else {
+        ("Windows", String::new(), "x86")
+    };
+    let architecture = if agent.contains("ARM") {
+        "arm"
+    } else {
+        architecture
+    };
+    json!({
+        "mobile": is_mobile, "model": "", "architecture": architecture, "platform": platform,
+        "platformVersion": version,
+    })
 }
 
 impl Default for ContextOptions {
@@ -33,7 +134,76 @@ impl Default for ContextOptions {
             assertion_timeout: Duration::from_secs(5),
             steady: true,
             proxy: None,
+            follows_network: false,
+            device: None,
+            locale: None,
+            timezone: None,
+            color_scheme: None,
+            user_agent: None,
+            geolocation: None,
+            permissions: Vec::new(),
         }
+    }
+}
+
+impl ContextOptions {
+    /// What sets the device, the language and the like in a tab.
+    fn commands(&self) -> Vec<(&'static str, Value)> {
+        let mut commands = Vec::new();
+        if self.follows_network {
+            commands.push(("Network.enable", json!({})));
+        }
+        if let Some(device) = &self.device {
+            commands.push((
+                "Emulation.setDeviceMetricsOverride",
+                metrics(self.viewport, device),
+            ));
+            if device.has_touch {
+                commands.push((
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": true }),
+                ));
+            }
+        }
+        if self.user_agent.is_some() || self.locale.is_some() {
+            let mut named = json!({ "userAgent": self.user_agent.as_deref().unwrap_or_default() });
+            if let Some(locale) = &self.locale {
+                named["acceptLanguage"] = json!(locale);
+            }
+            if let Some(agent) = self.user_agent.as_deref().filter(|agent| !agent.is_empty()) {
+                let is_mobile = self.device.as_ref().is_some_and(|device| device.is_mobile);
+                named["userAgentMetadata"] = about(agent, is_mobile);
+            }
+            commands.push(("Emulation.setUserAgentOverride", named));
+        }
+        if let Some(locale) = &self.locale {
+            commands.push(("Emulation.setLocaleOverride", json!({ "locale": locale })));
+        }
+        if let Some(zone) = &self.timezone {
+            commands.push((
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": zone }),
+            ));
+        }
+        if let Some((latitude, longitude)) = self.geolocation {
+            commands.push((
+                "Emulation.setGeolocationOverride",
+                json!({ "latitude": latitude, "longitude": longitude, "accuracy": 0 }),
+            ));
+        }
+        if let Some(scheme) = &self.color_scheme {
+            let features = json!([
+                { "name": "prefers-color-scheme", "value": scheme },
+                { "name": "prefers-reduced-motion", "value": "no-preference" },
+                { "name": "forced-colors", "value": "none" },
+                { "name": "prefers-contrast", "value": "no-preference" },
+            ]);
+            commands.push((
+                "Emulation.setEmulatedMedia",
+                json!({ "media": "", "features": features }),
+            ));
+        }
+        commands
     }
 }
 
@@ -162,12 +332,32 @@ impl Context {
         if let Some(last) = last {
             last.await?;
         }
+        for (method, params) in options.commands() {
+            chrome.call(Some(&session), method, params).await?;
+        }
+        if !options.permissions.is_empty() {
+            let granted = json!({ "browserContextId": id, "permissions": options.permissions });
+            chrome
+                .call(None, "Browser.grantPermissions", granted)
+                .await?;
+        }
         Ok(Self {
             page: Page::new(browser.clone(), session, tab, options),
             browser,
             id,
             base_url: base_url.trim_end_matches('/').to_owned(),
         })
+    }
+
+    /// Close the tab and forget the cookies and the storage, and wait until the browser did. After that the
+    /// page asks nothing more of its server.
+    pub async fn close(self) -> Result<(), Error> {
+        let chrome = Arc::clone(&self.browser.chrome);
+        let id = json!({ "browserContextId": self.id });
+        chrome
+            .call(None, "Target.disposeBrowserContext", id)
+            .await
+            .map(drop)
     }
 
     /// Load `path` in the context's tab.
