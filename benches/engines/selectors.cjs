@@ -1,12 +1,15 @@
 // Reads random selectors on random pages with Playwright's own injected script and with
 // ours, `src/direct/selectors.js` and what `page.js` finds by itself, in one browser, and prints where they differ:
-//   node benches/engines/selectors.cjs <folder of playwright-core> [seconds] [seed]
+//   node benches/engines/selectors.cjs <folder of playwright-core> [seconds] [seed] [list]
+// The list is a file with a selector on each line, as JSON, to read instead of random ones. A `1` before it says
+// that both engines have to read it, and a `0` leaves it out: laravel-testing-rs writes such a list with
+// `php migration/fixtures/selectors.php 50000`.
 // Roles, names, states and visibility of every element are compared too. A selector that only the direct
 // engine refuses is counted, not listed: `tests/engines/selectors.rs` holds those.
 const fs = require('node:fs');
 const path = require('node:path');
 
-const [folder, seconds = '20', seed = '1'] = process.argv.slice(2);
+const [folder, seconds = '20', seed = '1', list] = process.argv.slice(2);
 const { chromium } = require(path.resolve(folder));
 
 // The injected script is a string in the bundle, the longest of those that find elements by role.
@@ -32,8 +35,12 @@ const scripts = `globalThis.theirs = (() => {
     getAriaDisabled, getCheckedAllowMixed, getAriaExpanded, getAriaLevel, getAriaSelected, getAriaPressed, getReadonly, beginAriaCaches, endAriaCaches };
 })(); ${ours}`;
 
+const wanted = list
+  ? fs.readFileSync(list, 'utf8').split('\n').filter((line) => line && line[0] !== '0').map((line) => JSON.parse(line.replace(/^1/, '')))
+  : [];
+
 // Runs in the page.
-function compare(seed, limit) {
+function compare({ seed, limit, wanted }) {
   let state = (seed * 2654435761) >>> 0 || 1;
   const random = (below) => {
     for (const [left, shift] of [[true, 13], [false, 17], [true, 5]]) state = (state ^ (left ? state << shift : state >>> shift)) >>> 0;
@@ -108,6 +115,12 @@ function compare(seed, limit) {
   const quoted = () => JSON.stringify(pick(TEXTS));
   const either = (...ways) => pick(ways)();
   const simple = () => pick(['div', 'span', 'button', 'a', 'input', 'label', 'li', '*', 'p', '.a', '.b', '#i1', '#i2', '[title]', '[data-testid=t1]', 'tr', 'td', '[role=button]', ':checked', ':disabled', ':first-child', ':nth-child(2n + 1)', 'b:last-child', 'option', 'h1']);
+  // The browser reads the list after `of`, where Playwright's own pseudo-classes are a mistake.
+  const siblings = () => {
+    const one = () => pick([simple(), `${simple()}${pick(['.a', '[title]', ':not(.a)', ':is(.a, .b)', ':has(b)', ':has(> .a)', ':nth-child(odd of .b)', ':visible', ':has-text("Save")'])}`, `${simple()}${pick([' > ', ' ', ' + ', ' ~ '])}${simple()}`]);
+    const all = Array.from({ length: 1 + random(3) }, one).join(pick([',', ', ']));
+    return `:${pick(['nth-child', 'nth-last-child', 'NTH-CHILD'])}(${pick(['1', '2', 'odd', 'even', '2n+1', '-n + 2', ' n '])} of ${all})`;
+  };
   const css = (depth) => {
     if (depth > 2) return simple();
     let source = simple();
@@ -115,7 +128,7 @@ function compare(seed, limit) {
       source += either(
         () => `:has(${pick(['', '', '> ', '+ ', '~ '])}${css(depth + 1)})`, () => `:has-text(${quoted()})`, () => `:text(${quoted()})`, () => `:text-is(${quoted()})`,
         () => ':visible', () => `:not(${css(depth + 1)})`, () => `:is(${css(depth + 1)}, ${css(depth + 1)})`, () => `:where(${simple()})`,
-        () => ':text-matches("^sa", "i")', () => ':not(:visible)', () => ':scope',
+        () => ':text-matches("^sa", "i")', () => ':not(:visible)', () => ':scope', () => siblings(),
       );
     }
     return oneIn(4) ? source + pick([' > ', ' ', ' + ', ' ~ ']) + css(depth + 1) : source;
@@ -209,13 +222,14 @@ function compare(seed, limit) {
     });
     theirs.endAriaCaches();
     for (let left = 150; left > 0; left--) {
-      const source = selector(3);
+      const source = wanted.length > 0 ? pick(wanted) : selector(3);
       totals.selectors++;
       const a = attempt(() => named(theirs.script.querySelectorAll(theirs.script.parseSelector(source), document)));
       const b = attempt(() => named(ours.find(source)));
       if (a.value) totals['that match']++;
       if (b.error && a.error) totals['refused by both']++;
-      else if (b.kind === 'selector') totals['refused by ours alone']++;
+      // Whether an expression is one, only the browser says: Playwright finds out when it has an element to try it on.
+      else if (b.kind === 'selector' && (wanted.length === 0 || b.error.startsWith('Invalid regular expression'))) totals['refused by ours alone']++;
       else if (a.error || b.error || a.value !== b.value) differences.push({ selector: source, playwright: a, direct: b });
     }
   }
@@ -229,7 +243,7 @@ function compare(seed, limit) {
       const page = await browser.newPage();
       await page.setContent('<!doctype html><body>');
       await page.evaluate(scripts);
-      return page.evaluate(`(${compare})(${Number(seed) * 1000 + worker}, ${Number(seconds) * 1000})`);
+      return page.evaluate(`(${compare})(${JSON.stringify({ seed: Number(seed) * 1000 + worker, limit: Number(seconds) * 1000, wanted })})`);
     }),
   );
   await browser.close();
