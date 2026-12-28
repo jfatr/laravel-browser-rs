@@ -522,6 +522,38 @@ pub const CASES: &[Case] = &[
         "script history.pushState(null, '', '/pushed'); 1\npath /pushed\nback\npath /html\nforward\npath /pushed",
     ),
     ("reload", "<input id=i>", "fill #i|x\nreload\nread-value #i"),
+    // The other steps have a second, and these pages take longer.
+    (
+        "a longer limit to navigate",
+        "",
+        "navigation-limit 5000\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    (
+        "no limit to navigate",
+        "",
+        "navigation-limit 0\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    ("the first limit to navigate", "", "go /slow?ms=1300"),
+    (
+        "a shorter limit to navigate",
+        "",
+        "navigation-limit 150\ngo /slow?ms=700",
+    ),
+    (
+        "a shorter limit to reload",
+        "",
+        "go /slow?ms=700\nnavigation-limit 150\nreload",
+    ),
+    (
+        "a shorter limit to go back",
+        "",
+        "go /slow?ms=700\ngo /about\nnavigation-limit 150\nback",
+    ),
+    (
+        "a limit to navigate changes no action",
+        "<script>setTimeout(() => document.body.append(Object.assign(document.createElement('button'), { id: 'b', textContent: 'B', onclick: () => log('b') })), 500)</script>",
+        "navigation-limit 100\nclick #b",
+    ),
     (
         "text content",
         "<p id=p>A <b hidden>B</b>\n<i> C</i></p>",
@@ -646,12 +678,18 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
 
 /// The cases that end by when things happen: `repeat_a_case` counts how. Messages of the console can
 /// come after the answer to `goto` on Playwright, and never do on the direct engine's one pipe.
+/// A navigation that times out goes on in Playwright, so its page may come during the next step. The
+/// direct engine stops it.
 /// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
 pub const RACES: &[&str] = &[
     "replaced all the time",
     "navigation during a script",
     "console after loading",
+    "the first limit to navigate",
+    "a shorter limit to navigate",
+    "a shorter limit to reload",
+    "a shorter limit to go back",
 ];
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.

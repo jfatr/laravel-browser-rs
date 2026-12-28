@@ -712,6 +712,11 @@ impl Tab {
                     "back" => page.go_back(None).await.map(|_| none())?,
                     "forward" => page.go_forward(None).await.map(|_| none())?,
                     "reload" => page.reload(None).await.map(|_| none())?,
+                    "navigation-limit" => {
+                        let limit = to.parse().unwrap();
+                        page.set_default_navigation_timeout(limit).await;
+                        none()
+                    }
                     "read-content" => locator.text_content().await?.unwrap_or_default(),
                     "read-html" => locator.inner_html().await?,
                     "by-text" => page.get_by_text(&to, false).count().await?.to_string(),
@@ -788,6 +793,11 @@ impl Tab {
                         tab.click_with(target, &click).await.map(|()| none())?
                     }
                     "back" => tab.back().await.map(|()| none())?,
+                    "navigation-limit" => {
+                        let limit = target.parse().unwrap();
+                        tab.set_navigation_timeout(Duration::from_millis(limit));
+                        none()
+                    }
                     "forward" => tab.forward().await.map(|()| none())?,
                     "reload" => tab.reload().await.map(|()| none())?,
                     "read-content" => tab.text_content(target).await?,

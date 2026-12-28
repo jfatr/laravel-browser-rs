@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -138,6 +138,8 @@ pub struct Page {
     session: String,
     tab: Arc<Tab>,
     options: ContextOptions,
+    /// How long a navigation that names no limit waits.
+    navigation_timeout: Mutex<Duration>,
 }
 
 /// Whether the document that ran a command was replaced before it answered.
@@ -157,6 +159,15 @@ fn late(what: &str, limit: Duration) -> Error {
     Error::Timeout(format!("{what}: {} ms exceeded", limit.as_millis()))
 }
 
+/// Playwright's zero, which is no limit for a navigation.
+const fn or_forever(limit: Duration) -> Duration {
+    if limit.is_zero() {
+        Duration::MAX
+    } else {
+        limit
+    }
+}
+
 impl Page {
     pub(super) const fn new(
         browser: Browser,
@@ -168,6 +179,7 @@ impl Page {
             browser,
             session,
             tab,
+            navigation_timeout: Mutex::new(options.timeout),
             options,
         }
     }
@@ -348,13 +360,25 @@ impl Page {
 
     // --- Navigation -------------------------------------------------------------------------------
 
+    /// How long [`goto`](Self::goto), [`reload`](Self::reload), [`back`](Self::back) and
+    /// [`forward`](Self::forward) wait from now on, as Playwright's default navigation timeout. Zero
+    /// waits without a limit. It begins as [`ContextOptions::timeout`], and changes no other step.
+    pub fn set_navigation_timeout(&self, limit: Duration) {
+        *self.navigation_timeout.lock().unwrap() = limit;
+    }
+
+    /// What [`set_navigation_timeout`](Self::set_navigation_timeout) says.
+    pub fn navigation_timeout(&self) -> Duration {
+        *self.navigation_timeout.lock().unwrap()
+    }
+
     /// Load `url` and wait for its `load` event.
     pub async fn goto(&self, url: &str) -> Result<(), Error> {
-        self.goto_until(url, Ready::Load, self.options.timeout)
+        self.goto_until(url, Ready::Load, self.navigation_timeout())
             .await
     }
 
-    /// Load `url` and wait until it is `ready`, for up to `limit`.
+    /// Load `url` and wait until it is `ready`, for up to `limit`, or without one when it is zero.
     pub async fn goto_until(&self, url: &str, ready: Ready, limit: Duration) -> Result<(), Error> {
         self.load(url, "Page.navigate", json!({ "url": url }), ready, limit)
             .await
@@ -404,8 +428,8 @@ impl Page {
                 })
                 .await
         };
-        let limit = self.options.timeout;
-        tokio::time::timeout(limit, arrived)
+        let limit = self.navigation_timeout();
+        tokio::time::timeout(or_forever(limit), arrived)
             .await
             .map_err(|_| late("going through the history", limit))?
     }
@@ -418,7 +442,7 @@ impl Page {
             "Page.reload",
             json!({}),
             Ready::Load,
-            self.options.timeout,
+            self.navigation_timeout(),
         )
         .await
     }
@@ -447,7 +471,7 @@ impl Page {
                 })
                 .await
         };
-        match tokio::time::timeout(limit, loaded).await {
+        match tokio::time::timeout(or_forever(limit), loaded).await {
             Ok(result) => result,
             Err(_) => {
                 drop(self.send("Page.stopLoading", json!({})));

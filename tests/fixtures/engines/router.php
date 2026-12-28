@@ -112,6 +112,8 @@ switch ($path) {
         $page('Moving', '<p>Moving</p><script>location.href = "/about?from=script"</script>');
         break;
     case '/slow':
+        // Going back asks for it again.
+        header('Cache-Control: no-store');
         usleep((int) ($_GET['ms'] ?? 0) * 1000);
         $page('Slow', '<p>Slow page</p>');
         break;
