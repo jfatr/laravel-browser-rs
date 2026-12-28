@@ -11,6 +11,8 @@
 mod bridge;
 mod browse;
 mod coverage;
+#[cfg(all(feature = "direct-chrome", unix))]
+pub mod direct;
 mod driver;
 mod error;
 mod fake_disk;

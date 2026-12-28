@@ -145,6 +145,12 @@ For development, `cargo test --locked --test next` keeps using `next dev`
 on port 3192. With a custom frontend, use `.command(...)` for other servers
 or output layouts.
 
+## Without Playwright, as an experiment
+
+The `direct-chrome` feature adds `laravel_browser::direct`, an engine that starts Chrome and drives it over a
+pipe, without Node. It is faster and covers less, and nothing uses it unless you call it. See
+[its figures](benches/engines/README.md) and [what it covers](benches/engines/COVERAGE.md).
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;
