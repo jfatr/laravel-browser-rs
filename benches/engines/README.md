@@ -105,17 +105,17 @@ The smallest program that clicks a link, release, from nothing:
 
 | | crates | build | binary | stripped |
 |---|---|---|---|---|
-| playwright-rs | 175 | 41.3 s | 5162 KiB | 3254 KiB |
-| `src/direct` | 19 | 6.4 s | 1367 KiB | 1045 KiB |
+| playwright-rs | 145 | 41.3 s | 5162 KiB | 3254 KiB |
+| `src/direct` | 16 | 6.4 s | 1367 KiB | 1045 KiB |
 
 Playwright also needs its driver, which isn't in those sizes. This crate takes 134.4 s to build and 135.1 s
-with the feature. Removing playwright-rs from it would drop 21 of 406 crates, since `laravel-rust` brings the
+with the feature. Removing playwright-rs from it would drop 39 of 333 crates, since `laravel-rust` brings the
 rest: that build wasn't made, because coverage, `SharedChromium` and `Page` are written on Playwright's types.
 One build of each, not medians.
 
 ## Behaviour
 
-`tests/engines.rs` runs over 100 pages that make a step wait, miss or fail on both engines. All end the same
+`tests/engines.rs` runs over 250 pages that make a step wait, miss or fail on both engines. All end the same
 but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth knowing:
 
 - Filling a date field with a text that isn't a date fails here. Playwright 1.65 empties the field and passes.
@@ -123,13 +123,17 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
   time in a debug build, and can come out of order. Here they come on the same pipe before the answer: 0 of 200.
 - When an element is covered as the pointer reaches it, both fail, but with Playwright the page's own listeners
   can see the stray click. When it is replaced all the time, they saw two clicks in 11 of 100 runs, and one here.
-- A date, a DOM node or a value that refers to itself comes back from a script differently.
 - Frames fail here with an error.
+
+- Selectors: `selectors.cjs` reads random ones on random pages with Playwright's own script and with ours. 2,710,800
+  selectors, of which 332,410 match something, and the role, name and states of 275,196 elements: no difference. The
+  direct engine refuses some that Playwright takes, such as a role that doesn't exist, which would match nothing.
 
 ## Run it
 
 ```shell
-cargo test --features direct-chrome --test engines
+cargo test --features direct-chrome --test engines --test direct_chrome
+node benches/engines/selectors.cjs <folder of playwright-core>
 cargo build --release --features direct-chrome --example engine-bench
 python3 benches/engines/measure.py --output figures.json   # Linux, as root for its cgroup
 benches/engines/sizes.sh

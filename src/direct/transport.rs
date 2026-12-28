@@ -3,59 +3,53 @@
 use std::io::{self, BufRead as _, BufReader, PipeReader, PipeWriter, Write as _};
 use std::process::{Child, Command};
 
-use serde_json::Value;
-
 /// The way to the browser. Dropping it ends the connection.
 pub(super) trait Commands: std::fmt::Debug + Send {
-    fn send(&mut self, message: String) -> io::Result<()>;
+    /// Send messages, in their order.
+    fn send(&mut self, messages: Vec<String>) -> io::Result<()>;
 }
 
 /// The way back.
 pub(super) trait Events: Send {
     /// Wait for the next message. `None` once the connection ended.
-    fn next(&mut self) -> Option<Value>;
+    fn next(&mut self) -> Option<Vec<u8>>;
 }
 
 /// Start a browser that reads commands from its input and writes to its output, each ended by a zero.
-pub(super) fn pipe(command: &mut Command) -> io::Result<(PipeWriter, PipeEvents)> {
+/// It takes the command, which would keep their other ends open.
+pub(super) fn pipe(mut command: Command) -> io::Result<(PipeWriter, PipeEvents)> {
     let (input, commands) = io::pipe()?;
     let (events, output) = io::pipe()?;
     let child = command.stdin(input).stdout(output).spawn()?;
     let events = PipeEvents {
         events: Some(BufReader::with_capacity(64 * 1024, events)),
-        message: Vec::new(),
         child,
     };
     Ok((commands, events))
 }
 
 impl Commands for PipeWriter {
-    fn send(&mut self, message: String) -> io::Result<()> {
-        let mut message = message.into_bytes();
-        message.push(0);
-        self.write_all(&message)
+    fn send(&mut self, messages: Vec<String>) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        for message in messages {
+            bytes.extend(message.into_bytes());
+            bytes.push(0);
+        }
+        self.write_all(&bytes)
     }
 }
 
 pub(super) struct PipeEvents {
     events: Option<BufReader<PipeReader>>,
-    message: Vec<u8>,
     child: Child,
 }
 
 impl Events for PipeEvents {
-    fn next(&mut self) -> Option<Value> {
-        let events = self.events.as_mut()?;
-        loop {
-            self.message.clear();
-            if events.read_until(0, &mut self.message).ok()? == 0 {
-                return None;
-            }
-            self.message.pop();
-            if let Ok(message) = serde_json::from_slice(&self.message) {
-                return Some(message);
-            }
-        }
+    fn next(&mut self) -> Option<Vec<u8>> {
+        let mut message = Vec::new();
+        let length = self.events.as_mut()?.read_until(0, &mut message).ok()?;
+        message.pop();
+        (length > 0).then_some(message)
     }
 }
 
@@ -77,7 +71,6 @@ mod socket {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
-    use serde_json::Value;
     use tungstenite::protocol::{Role, WebSocketConfig};
     use tungstenite::{Message, WebSocket, client::IntoClientRequest as _};
 
@@ -127,17 +120,23 @@ mod socket {
         Ok((Socket(writer), events))
     }
 
-    fn send(writer: &Mutex<WebSocket<TcpStream>>, message: Message) -> io::Result<()> {
+    fn send(
+        writer: &Mutex<WebSocket<TcpStream>>,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> io::Result<()> {
         let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.send(message).map_err(io::Error::other)
+        for message in messages {
+            writer.write(message).map_err(io::Error::other)?;
+        }
+        writer.flush().map_err(io::Error::other)
     }
 
     #[derive(Debug)]
     pub(in super::super) struct Socket(Arc<Mutex<WebSocket<TcpStream>>>);
 
     impl Commands for Socket {
-        fn send(&mut self, message: String) -> io::Result<()> {
-            send(&self.0, Message::text(message))
+        fn send(&mut self, messages: Vec<String>) -> io::Result<()> {
+            send(&self.0, messages.into_iter().map(Message::text))
         }
     }
 
@@ -181,15 +180,11 @@ mod socket {
     }
 
     impl Events for SocketEvents {
-        fn next(&mut self) -> Option<Value> {
+        fn next(&mut self) -> Option<Vec<u8>> {
             loop {
                 match self.reader.read().ok()? {
-                    Message::Text(text) => {
-                        if let Ok(message) = serde_json::from_str(&text) {
-                            return Some(message);
-                        }
-                    }
-                    Message::Ping(data) => send(&self.writer, Message::Pong(data)).ok()?,
+                    Message::Text(text) => return Some(text.as_bytes().to_vec()),
+                    Message::Ping(data) => send(&self.writer, [Message::Pong(data)]).ok()?,
                     Message::Close(_) => return None,
                     _ => {}
                 }
@@ -208,13 +203,12 @@ mod socket {
             let browser = std::thread::spawn(move || {
                 let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
                 socket.send(Message::Ping("are you there".into())).unwrap();
-                socket.send(Message::text("not JSON")).unwrap();
                 socket.send(Message::text(r#"{"id":1}"#)).unwrap();
                 [socket.read().unwrap(), socket.read().unwrap()]
             });
             let (mut commands, mut events) = websocket(&endpoint).unwrap();
-            assert_eq!(events.next().unwrap()["id"], 1);
-            commands.send("a command".into()).unwrap();
+            assert_eq!(events.next().unwrap(), br#"{"id":1}"#);
+            commands.send(vec!["a command".into()]).unwrap();
             assert_eq!(
                 browser.join().unwrap(),
                 [

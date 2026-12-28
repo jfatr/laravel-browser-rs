@@ -86,7 +86,7 @@ fn key(name: &str) -> Option<Key> {
     })
 }
 
-const fn modifier(name: &str) -> u8 {
+pub(super) const fn modifier(name: &str) -> u8 {
     match name.as_bytes() {
         b"Alt" => 1,
         b"Control" => 2,
@@ -119,16 +119,25 @@ fn event(kind: &str, key: &Key, modifiers: u8) -> Value {
     event
 }
 
+/// The names of keys written together, as Playwright reads them: a `+` where a name would begin is the key
+/// itself, and what ends in a `+` between names ends in an empty one, which is no key.
+fn names(keys: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut start = 0;
+    for (at, _) in keys.match_indices('+') {
+        if at > start {
+            names.push(&keys[start..at]);
+            start = at + 1;
+        }
+    }
+    names.push(&keys[start..]);
+    names
+}
+
 /// The events of pressing keys together, such as `Enter` or `Control+A`.
 pub(super) fn press(keys: &str) -> Result<Vec<Value>, Error> {
-    let mut names: Vec<&str> = keys.split('+').collect();
-    // `+` itself, alone or at the end of a combination.
-    if keys.ends_with('+') {
-        names.truncate(names.len() - 2);
-        names.push("+");
-    }
-    let keys = names
-        .iter()
+    let keys = names(keys)
+        .into_iter()
         .map(|name| key(name).ok_or_else(|| Error::Element(format!("Unknown key: \"{name}\""))))
         .collect::<Result<Vec<_>, _>>()?;
     let mut held = 0;
@@ -142,6 +151,16 @@ pub(super) fn press(keys: &str) -> Result<Vec<Value>, Error> {
         events.push(event("keyUp", key, held));
     }
     Ok(events)
+}
+
+/// The events of holding keys down, and those of releasing them.
+pub(super) fn hold(keys: &[&str]) -> Result<(Vec<Value>, Vec<Value>), Error> {
+    if keys.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut down = press(&keys.join("+"))?;
+    let up = down.split_off(keys.len());
+    Ok((down, up))
 }
 
 /// The commands of typing `text` letter by letter. What no key types is inserted.
@@ -194,7 +213,9 @@ mod tests {
     fn a_plus_is_a_key_too() {
         assert_eq!(press("+").unwrap()[0]["code"], "Equal");
         assert_eq!(press("Control++").unwrap()[1]["key"], "+");
-        assert!(press("Nothing").is_err());
+        for nothing in ["Nothing", "Control+", "++", ""] {
+            assert!(press(nothing).is_err(), "{nothing}");
+        }
     }
 
     #[test]

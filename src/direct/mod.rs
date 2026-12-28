@@ -18,21 +18,22 @@
 //! # }
 //! ```
 //!
-//! This module depends on nothing else in the crate, so `benches/direct` can compile it alone.
+//! This module depends on nothing else in the crate, so `benches/engines/sizes.sh` can compile it alone.
 //!
 //! The pipe, waiting inside the page and answering once per step follow the ideas of the native
 //! browser driver proposed for Laravel's Rust framework (MIT, Copyright (c) Laravel Holdings Inc.).
 
 mod chrome;
 mod context;
+mod files;
 mod keyboard;
 mod page;
 mod tab;
 mod transport;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
-pub use self::context::{Context, ContextOptions, Cookie};
-pub use self::page::{ConsoleMessage, Page};
+pub use self::context::{Context, ContextOptions, Cookie, StorageState};
+pub use self::page::{Button, Click, ConsoleMessage, Page, Ready, Rect, State};
 
 /// Why a step of a direct browser test failed.
 #[derive(Debug, Clone, thiserror::Error)]

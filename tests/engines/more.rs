@@ -416,17 +416,17 @@ pub const CASES: &[Case] = &[
     (
         "errors nobody catches",
         "<script>addEventListener('error', event => log(event.message)); addEventListener('unhandledrejection', event => log(event.reason)); setTimeout(() => { throw new Error('late') }, 0); Promise.reject('refused'); null.x</script>",
-        "see late\nerrors",
+        "see late\npage-errors",
     ),
     (
         "syntax error in a page",
         "<script>let (</script><script>log('next')</script>",
-        "see next\nerrors",
+        "see next\npage-errors",
     ),
     (
         "error of a missing name",
         "<button id=b onclick='missing()'>A</button>",
-        "click #b\nerrors",
+        "click #b\npage-errors",
     ),
     (
         "missing module",
@@ -511,17 +511,17 @@ pub const STACK: &[Case] = &[
     (
         "Vue: list, filter and sort",
         "/vue",
-        "see Grace\nread-text #people\nfill #filter|a\ndont-see Nobody\nclick #sort\nscript [...document.querySelectorAll('#people a')].map(link => link.textContent)\nfill #filter|zz\nsee Nobody\nerrors",
+        "see Grace\nread-text #people\nfill #filter|a\ndont-see Nobody\nclick #sort\nscript [...document.querySelectorAll('#people a')].map(link => link.textContent)\nfill #filter|zz\nsee Nobody\npage-errors",
     ),
     (
         "Vue: lazy route and validation",
         "/vue",
-        "click text=Grace\npath /vue/people/2\nsee Person 2\npress Save\nsee A name is needed\nfill #name|Lin\nselect #role|Editor\ncheck #active\npress Save\nsee Saved Lin as Editor\ndont-see A name is needed\nerrors",
+        "click text=Grace\npath /vue/people/2\nsee Person 2\npress Save\nsee A name is needed\nfill #name|Lin\nselect #role|Editor\ncheck #active\npress Save\nsee Saved Lin as Editor\ndont-see A name is needed\npage-errors",
     ),
     (
         "Vue: dialog over the page",
         "/vue/people/3",
-        "click #remove\nsee Are you sure?\nscript document.activeElement.id\nclick #cancel\ndont-see Are you sure?\nclick #remove\nclick #confirm\npath /vue/\nsee Removed 3\nerrors",
+        "click #remove\nsee Are you sure?\nscript document.activeElement.id\nclick #cancel\ndont-see Are you sure?\nclick #remove\nclick #confirm\npath /vue/\nsee Removed 3\npage-errors",
     ),
     (
         "Vue: a dialog covers its page",
@@ -541,33 +541,33 @@ pub const STACK: &[Case] = &[
     (
         "React: list and deferred filter",
         "/react",
-        "see Grace\nfill #filter|al\ndont-see Grace\nread-text #people\nerrors",
+        "see Grace\nfill #filter|al\ndont-see Grace\nread-text #people\npage-errors",
     ),
     (
         "React: action of a form",
         "/react",
-        "fill #title|Report\nclick #save\nsee Saved Report\nread-value #title\nerrors",
+        "fill #title|Report\nclick #save\nsee Saved Report\nread-value #title\npage-errors",
     ),
     ("React: required field", "/react", "click #save\nsee Saved"),
     (
         "React: menu",
         "/react",
-        "click #menu\nclick text=Copy\nsee Picked Copy\nhidden [role=menu]\nerrors",
+        "click #menu\nclick text=Copy\nsee Picked Copy\nhidden [role=menu]\npage-errors",
     ),
     (
         "React: menu by keys",
         "/react",
-        "keys #menu|Enter\nvisible [role=menu]\nkeys [role=menu]|ArrowDown\nkeys [role=menu]|Enter\nsee Picked Copy\nerrors",
+        "keys #menu|Enter\nvisible [role=menu]\nkeys [role=menu]|ArrowDown\nkeys [role=menu]|Enter\nsee Picked Copy\npage-errors",
     ),
     (
         "React: listbox and switch",
         "/react",
-        "click #role\nclick [role=option] >> text=Owner\nread-text #role\nclick #switch\nscript [document.querySelector('#switch').ariaChecked, getComputedStyle(document.querySelector('#switch')).backgroundColor]\nerrors",
+        "click #role\nclick [role=option] >> text=Owner\nread-text #role\nclick #switch\nscript [document.querySelector('#switch').ariaChecked, getComputedStyle(document.querySelector('#switch')).backgroundColor]\npage-errors",
     ),
     (
         "React: dialog",
         "/react",
-        "click #open\nsee Confirm it\nscript document.activeElement.id\nfill #reason|x\nclick #done\ndont-see Confirm it\nerrors",
+        "click #open\nsee Confirm it\nscript document.activeElement.id\nfill #reason|x\nclick #done\ndont-see Confirm it\npage-errors",
     ),
     (
         "React: a dialog covers its page",
@@ -577,17 +577,17 @@ pub const STACK: &[Case] = &[
     (
         "React: lazy part that measures itself",
         "/react",
-        "click #chart\nsee Width 320\nscript document.querySelector('#bar').getBoundingClientRect().width\nerrors",
+        "click #chart\nsee Width 320\nscript document.querySelector('#bar').getBoundingClientRect().width\npage-errors",
     ),
     (
         "Alpine: menu and model",
         "/alpine",
-        "hidden #items\nclick #menu\nvisible #items\nclick text=Grace\nhidden #items\nsee Hello Grace\nread-value #name\nfill #name|Ada\nsee Hello Ada\nerrors",
+        "hidden #items\nclick #menu\nvisible #items\nclick text=Grace\nhidden #items\nsee Hello Grace\nread-value #name\nfill #name|Ada\nsee Hello Ada\npage-errors",
     ),
     (
         "Alpine: click outside",
         "/alpine",
-        "click #menu\nvisible #items\nclick #greeting\nhidden #items\nerrors",
+        "click #menu\nvisible #items\nclick #greeting\nhidden #items\npage-errors",
     ),
     ("Alpine: closed menu", "/alpine", "click text=Grace"),
 ];

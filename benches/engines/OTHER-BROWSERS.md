@@ -113,6 +113,19 @@ UI, and Alpine 3, all with Tailwind 4. 18 checks, 4 of which must fail, end the 
 drivers. A page of Livewire 4 on Laravel 13 (validation, an event, `wire:confirm`, a live search) also ended the same
 through Playwright; it isn't kept here. Pictures aren't the same: another default font, and no focus ring on a menu.
 
+### With the engine as it was a day later
+
+The figures above are of the direct engine of pull request 14. It then got selectors, uploads, sessions and more
+(17, 18 and 19), and the cases of `differences.rs` grew, so everything ran once more:
+
+- Both browsers pass the same scenarios: 12 on Blood with either driver, 6 on bareweb.
+- Of 234 cases, 222 end as on Chrome with the direct engine and 213 with Playwright, 3 of these pictures that never match.
+  The wrong passes on Blood are the same 2. bareweb has 40.
+- **New: `still_screenshot` fails on Blood** with "Iterator is not an object", in the step that stops the page's
+  animations. The same statements in a small script work, so the cause isn't known. Plain screenshots work.
+- The gain stays: 4395 ms on Chrome and 2553 on Blood with 1 worker, 3049 and 1393 with 4 (direct engine, 5 rounds,
+  `results/blood-later-engine.json`).
+
 ## bareweb
 
 Its source has no DevTools protocol, so `tests/engines/bareweb.rs` speaks its JSON-RPC. What is missing is basic,

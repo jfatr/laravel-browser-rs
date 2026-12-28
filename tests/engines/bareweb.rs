@@ -50,7 +50,7 @@ pub struct Bareweb {
     errors: Mutex<Vec<String>>,
 }
 
-fn unsupported<T>(what: &str) -> Step<T> {
+pub fn unsupported<T>(what: &str) -> Step<T> {
     Err(failure(
         Kind::Other,
         &format!("unsupported by bareweb: {what}"),

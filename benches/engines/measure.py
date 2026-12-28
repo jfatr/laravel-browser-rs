@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -30,6 +31,10 @@ RUST = [
 ]
 # On another browser, which --cdp or --bareweb starts: only when --only names them.
 OTHERS = ["playwright-cdp", "direct-cdp", "bareweb"]
+SCENARIOS = 12
+# How many seconds a run may take, and what it started may outlive it.
+LONGEST = 600
+LEFT = 10
 
 
 class Group:
@@ -52,8 +57,29 @@ class Group:
             return int(re.search(r"usage_usec (\d+)", (self.path / "cpu.stat").read_text())[1]) / 1e6
         return int((self.path / "cpuacct.usage").read_text()) / 1e9
 
+    def kill(self):
+        for pid in self.processes():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def is_empty_within(self, seconds):
+        limit = time.monotonic() + seconds
+        while self.processes() and time.monotonic() < limit:
+            time.sleep(0.01)
+        return not self.processes()
+
     def close(self):
         self.path.rmdir()
+
+
+def count(text):
+    """A number of the command line that has to be one or more."""
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text} is less than 1")
+    return number
 
 
 def memory(pids):
@@ -86,35 +112,51 @@ def run(command, group, env, cwd, sample):
                 peak.clear()
                 peak.update(kinds, total=total)
 
-    watcher = threading.Thread(target=watch)
-    if sample:
-        watcher.start()
-    before = group.cpu()
-    start = time.monotonic()
-    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, preexec_fn=group.join)
-    wall = time.monotonic() - start
-    if sample:
-        done.set()
-        watcher.join()
-    limit = time.monotonic() + 10
-    while group.processes() and time.monotonic() < limit:
-        time.sleep(0.01)
-    if group.processes():
-        raise SystemExit(f"{command} left processes behind")
-    if result.returncode:
-        raise SystemExit(f"{command} failed\n{result.stdout[-3000:]}\n{result.stderr[-3000:]}")
+    watcher = threading.Thread(target=watch, daemon=True)
+    # Files and not pipes, whose end would wait for whatever still has them open.
+    with tempfile.TemporaryFile("w+") as output, tempfile.TemporaryFile("w+") as errors:
+        process = None
+        try:
+            if sample:
+                watcher.start()
+            before = group.cpu()
+            start = time.monotonic()
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=output, stderr=errors, preexec_fn=group.join)
+            try:
+                process.wait(LONGEST)
+                problem = f"failed with {process.returncode}" if process.returncode else None
+            except subprocess.TimeoutExpired:
+                problem = f"took more than the {LONGEST} seconds a run may take"
+            wall = time.monotonic() - start
+            if problem is None and not group.is_empty_within(LEFT):
+                problem = "left processes behind"
+        finally:
+            done.set()
+            if watcher.ident:
+                watcher.join()
+            # Nothing is left of a run that ended well: this is for the others, an interrupted one too.
+            while not group.is_empty_within(0.1):
+                group.kill()
+                if process:
+                    process.poll()
+            if process:
+                process.wait()
+        output.seek(0)
+        errors.seek(0)
+        printed = output.read()
+        if problem:
+            raise SystemExit(f"{command} {problem}\n{printed[-3000:]}\n{errors.read()[-3000:]}")
     measured = {"wall_ms": wall * 1000, "cpu_ms": (group.cpu() - before) * 1000}
     if sample:
         measured["peak_mib"] = peak
-    return measured, result.stdout
+    return measured, printed
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rounds", type=int, default=10)
-    parser.add_argument("--workers", type=int, nargs="+", default=[1, 4])
-    parser.add_argument("--repeats", type=int, default=3, help="of the scenarios, per worker count up to 2")
+    parser.add_argument("--rounds", type=count, default=10)
+    parser.add_argument("--workers", type=count, nargs="+", default=[1, 4])
+    parser.add_argument("--repeats", type=count, default=3, help="of the scenarios, per worker count up to 2")
     parser.add_argument("--only", nargs="+", help="names of engines, with +prewarm")
     parser.add_argument("--cdp", help="the command that starts the browser of playwright-cdp and direct-cdp")
     parser.add_argument("--bareweb", help="the command that starts bareweb")
@@ -126,60 +168,64 @@ def main():
     parser.add_argument("--output", required=True)
     arguments = parser.parse_args()
 
-    server_env = dict(os.environ, PHP_CLI_SERVER_WORKERS="6")
-    server = subprocess.Popen(["php", "-S", "127.0.0.1:0", str(ROOT / "tests/fixtures/engines/router.php")],
-                              env=server_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    url = re.search(r"http://[\d.]+:\d+", next(line for line in server.stderr if "http://" in line))[0]
-    threading.Thread(target=server.stderr.read, daemon=True).start()
-
     names = [name + (f"+{option}" if option else "") for name, option in RUST]
     if arguments.pest:
         names.append("pest")
     names = [name for name in names + OTHERS if name in (arguments.only or names)]
-    env = dict(os.environ)
-    for key, value in (("ENGINES_CDP", arguments.cdp), ("ENGINES_BAREWEB", arguments.bareweb),
-                       ("ENGINES_SCENARIOS", arguments.scenarios)):
-        if value:
-            env[key] = value
-    group = Group()
-    pest = Path(tempfile.mkdtemp(prefix="Engines", dir=arguments.pest)) if arguments.pest else None
-    if pest:
-        for copy in range(max(arguments.workers) * 2):
-            shutil.copy(HERE / "EnginesTest.php", pest / f"Copy{copy}Test.php")
+    pest = server = profiles = None
     samples = []
+    group = Group()
     try:
+        # The sweep of an interrupted run takes what deletes its browser profiles too, so they go in here.
+        profiles = tempfile.mkdtemp(prefix="engines-")
+        own = dict(os.environ, TMPDIR=profiles)
+        for key, value in (("ENGINES_CDP", arguments.cdp), ("ENGINES_BAREWEB", arguments.bareweb),
+                           ("ENGINES_SCENARIOS", arguments.scenarios)):
+            if value:
+                own[key] = value
+        server = subprocess.Popen(["php", "-S", "127.0.0.1:0", str(ROOT / "tests/fixtures/engines/router.php")],
+                                  env=dict(os.environ, PHP_CLI_SERVER_WORKERS="6"), stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True)
+        url = re.search(r"http://[\d.]+:\d+", next(line for line in server.stderr if "http://" in line))[0]
+        threading.Thread(target=server.stderr.read, daemon=True).start()
         for workers in arguments.workers:
             repeats = arguments.repeats if workers <= 2 else arguments.repeats * 2
+            if arguments.pest:
+                # Pest shares files out between its workers, not tests: a copy for each repeat.
+                if pest:
+                    shutil.rmtree(pest)
+                pest = Path(tempfile.mkdtemp(prefix="Engines", dir=arguments.pest))
+                for copy in range(repeats):
+                    shutil.copy(HERE / "EnginesTest.php", pest / f"Copy{copy}Test.php")
             for turn in range(arguments.rounds + 1):
                 # Another engine begins each round, and the first round only warms up.
                 order = names[turn % len(names):] + names[: turn % len(names)]
                 for name in order:
                     if name == "pest":
-                        files = [f"{pest.name}/Copy{copy}Test.php" for copy in range(repeats)]
                         command = [arguments.php, "vendor/bin/pest", f"--test-directory={pest.name}", "--colors=never",
                                    "--no-coverage"]
-                        # Pest shares files out between its workers, not tests.
                         if workers > 1:
-                            for copy in pest.glob("Copy*Test.php"):
-                                if copy.name not in {Path(file).name for file in files}:
-                                    copy.unlink()
-                            command += ["--parallel", f"--processes={workers}", pest.name]
-                        else:
-                            command += files
-                        measured, _ = run(command, group, dict(os.environ, ENGINES_URL=url), arguments.pest, arguments.memory)
-                        measured["tests"] = repeats * 12
+                            command += ["--parallel", f"--processes={workers}"]
+                        command.append(pest.name)
+                        measured, _ = run(command, group, dict(own, ENGINES_URL=url), arguments.pest, arguments.memory)
+                        measured["tests"] = repeats * SCENARIOS
                     else:
                         engine, _, option = name.partition("+")
                         command = [str(arguments.binary), engine, str(workers), str(repeats), url] + [option] * bool(option)
-                        measured, output = run(command, group, env, ROOT, arguments.memory)
+                        measured, output = run(command, group, own, ROOT, arguments.memory)
                         measured.update(json.loads(output))
                     if turn > 0:
                         samples.append({"engine": name, "workers": workers, "round": turn, **measured})
     finally:
-        if pest:
-            shutil.rmtree(pest)
-        server.terminate()
-        group.close()
+        try:
+            if server:
+                server.terminate()
+            if pest:
+                shutil.rmtree(pest, ignore_errors=True)
+            if profiles:
+                shutil.rmtree(profiles, ignore_errors=True)
+        finally:
+            group.close()
     model = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())
     machine = {"cores": os.cpu_count(), "cpu": model and model[1],
                "memory_gib": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)}

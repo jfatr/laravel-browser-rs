@@ -1,10 +1,4 @@
-//! Runs the scenarios of `tests/engines` on one engine and prints what they took as JSON.
-//! `benches/engines/measure.py` runs it for every engine in turns.
-//!
-//! `engine-bench <engine> <workers> <repeats> <base URL> [prewarm]`. With 0 repeats it only opens the
-//! browser and one page. Each worker is a thread with a runtime of its own, as `cargo test` gives them.
-
-#[path = "../tests/engines/mod.rs"]
+#[path = "../../tests/engines/mod.rs"]
 mod engines;
 
 use std::collections::BTreeMap;
@@ -26,7 +20,7 @@ fn milliseconds(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-fn main() {
+pub fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [name, workers, repeats, base, rest @ ..] = &arguments[..] else {
         panic!("engine-bench <engine> <workers> <repeats> <base URL> [prewarm]");
@@ -60,6 +54,7 @@ fn main() {
     let tests: Vec<&str> = (0..repeats).flat_map(|_| names.clone()).collect();
     let next = AtomicUsize::new(0);
     let results: Mutex<BTreeMap<&str, Vec<f64>>> = Mutex::default();
+    let surplus = Mutex::new(Vec::new());
     let steps: Mutex<BTreeMap<&str, (f64, usize)>> = Mutex::default();
     let suite = Instant::now();
     std::thread::scope(|scope| {
@@ -75,7 +70,7 @@ fn main() {
                             None => Tab::open(engine, base, Limits::default()).await,
                         };
                         let opened = milliseconds(test);
-                        if prewarm {
+                        if prewarm && next.load(Ordering::Relaxed) < tests.len() {
                             let base = base.clone();
                             warm = Some(tokio::spawn(async move {
                                 Tab::open(engine, &base, Limits::default()).await
@@ -104,11 +99,18 @@ fn main() {
                         }
                     });
                 }
+                // Another worker took the test that this one opened a context for.
+                if let Some(opening) = warm {
+                    surplus.lock().unwrap().push((runtime, opening));
+                }
             });
         }
     });
     let suite = milliseconds(suite);
     let sent = commands(engine) - sent;
+    for (runtime, opening) in surplus.into_inner().unwrap() {
+        runtime.block_on(async { opening.await.unwrap().close().await });
+    }
 
     // The time of a round trip that does nothing.
     let trip = runtime().block_on(async {

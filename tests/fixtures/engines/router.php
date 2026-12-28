@@ -96,6 +96,22 @@ switch ($path) {
         setcookie('user', '', ['expires' => 1, 'path' => '/']);
         $redirect('/login');
         break;
+    case '/headers':
+        echo '<p id="log">'.$text(($_SERVER['HTTP_X_ROLE'] ?? 'none').' '.($_SERVER['HTTP_X_OTHER'] ?? 'none').' '.($_SERVER['HTTP_COOKIE'] ?? 'no cookies')).'</p>';
+        break;
+    case '/no-eval':
+        header("Content-Security-Policy: script-src 'unsafe-inline'");
+        $page('No eval', <<<'HTML'
+            <p id="log"></p>
+            <script>try { eval('1'); log.textContent = 'allowed' } catch { log.textContent = 'forbidden' }</script>
+            HTML);
+        break;
+    case '/remember':
+        echo '<script>localStorage.setItem("role","admin");sessionStorage.setItem("tab","1")</script>';
+        break;
+    case '/remembered':
+        echo '<p id="log"></p><script>document.getElementById("log").textContent=JSON.stringify([{...localStorage},{...sessionStorage}])</script>';
+        break;
     case '/console':
         $page('Console', '<button id="break">Break</button><script>console.log("loaded", 1); console.error("bad thing"); document.getElementById("break").onclick = () => { throw new Error("broken button") }</script>');
         break;
@@ -103,6 +119,8 @@ switch ($path) {
         $page('Moving', '<p>Moving</p><script>location.href = "/about?from=script"</script>');
         break;
     case '/slow':
+        // Going back asks for it again.
+        header('Cache-Control: no-store');
         usleep((int) ($_GET['ms'] ?? 0) * 1000);
         $page('Slow', '<p>Slow page</p>');
         break;
@@ -113,6 +131,10 @@ switch ($path) {
         header('Content-Disposition: attachment; filename="report.txt"');
         header('Content-Type: text/plain');
         echo 'report';
+        break;
+    case '/upload':
+        $file = $_FILES['f'];
+        $page('Uploaded', '<p id="got">'.$text(implode(' ', [$file['name'], $file['type'], $file['size'], file_get_contents($file['tmp_name'])])).'</p>');
         break;
     case '/html':
         // The body of a scenario that tests/engines.rs holds itself.

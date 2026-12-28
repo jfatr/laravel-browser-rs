@@ -14,7 +14,7 @@ const LOG: &str = "<p id=log></p><script>const log = text => document.getElement
 
 pub type Case = (&'static str, &'static str, &'static str);
 
-/// A name, the page, and the steps: one a line, and the first that fails ends the case.
+/// A name, the page, and the steps: one a line, and the first that fails ends the case. `@NL@` is a line break.
 pub const CASES: &[Case] = &[
     ("missing element", "<p>Nothing</p>", "click #absent"),
     (
@@ -410,6 +410,180 @@ pub const CASES: &[Case] = &[
         "<script>console.log('a'); console.error('b')</script>",
         "console",
     ),
+    (
+        "script that gives many kinds",
+        "<p>A</p>",
+        "script ({a: undefined, b: null, c: -0, d: 1e21, e: Infinity, f: 12n, g: /a+/gi, h: new URL('http://a/b'), i: () => 1, j: Symbol('x'), k: [undefined, () => 1], l: 0.1})",
+    ),
+    (
+        "script that gives bytes",
+        "<p>A</p>",
+        "script [new Uint8Array([1, 255]), new Int16Array([-2]), new Float32Array([0.1]), new Float64Array([0.1]), new ArrayBuffer(2)]",
+    ),
+    (
+        "script that gives an error",
+        "<p>A</p>",
+        "script (() => { const e = new TypeError('no'); e.stack = 'here'; return e })()",
+    ),
+    (
+        "script that gives the same object twice",
+        "<p>A</p>",
+        "script (() => { const a = {b: [1]}; return [a, a, {c: a}] })()",
+    ),
+    (
+        "script that gives an object with toJSON",
+        "<p>A</p>",
+        "script [{toJSON: () => 5}, {a: 1, toJSON: () => 5}, new (class { get b() { return 1 } toJSON() { return {c: 2} } })]",
+    ),
+    (
+        "script that gives a map, a set and the window",
+        "<p>A</p>",
+        "script [new Map([[1, 2]]), new Set([1]), window, document, document.body.childNodes[0]]",
+    ),
+    (
+        "script that awaits a promise",
+        "<p>A</p>",
+        "script async () => { await new Promise(done => setTimeout(done, 20)); return [await Promise.resolve(1)] }",
+    ),
+    (
+        "script that rejects",
+        "<p>A</p>",
+        "script Promise.reject(new Error('no'))",
+    ),
+    (
+        "script that declares and is run twice",
+        "<p>A</p>",
+        "script let once = 1; once\nscript let once = 2; once",
+    ),
+    (
+        "hover",
+        "<button id=b style='position:fixed;top:99px' onmouseenter=\"log('over')\">A</button>",
+        "hover #b",
+    ),
+    (
+        "hover what is covered",
+        "<div style='position:relative;width:99px'><button id=b>A</button><div style='position:absolute;inset:0'></div></div>",
+        "hover #b",
+    ),
+    (
+        "hover what is disabled",
+        "<button id=b disabled>A</button>",
+        "hover #b",
+    ),
+    (
+        "focus",
+        "<input id=i value=abc onfocus=\"log('focus')\">",
+        "focus #i\nscript document.activeElement.id",
+    ),
+    (
+        "double click",
+        "<button id=b ondblclick=\"log('double')\">A</button>",
+        "double #b",
+    ),
+    (
+        "right click",
+        "<button id=b oncontextmenu=\"event.preventDefault(); log('menu:' + event.button)\">A</button>",
+        "right #b",
+    ),
+    (
+        "click with a key held",
+        "<button id=b style='position:fixed;top:99px' onclick=\"log(event.shiftKey)\">A</button><script>for (const type of ['keydown', 'keyup']) addEventListener(type, event => log(type + event.key))</script>",
+        "shift-click #b",
+    ),
+    (
+        "forced click on what is covered",
+        "<div style='position:relative;width:99px'><button id=b>A</button><div id=cover style='position:absolute;inset:0'></div></div>",
+        "force #b",
+    ),
+    (
+        "forced click on what is hidden",
+        "<button id=b style='display:none'>A</button>",
+        "force #b",
+    ),
+    (
+        "forced click on what is disabled",
+        "<button id=b disabled>A</button>",
+        "force #b",
+    ),
+    ("forced click on nothing", "<p>A</p>", "force #b"),
+    (
+        "history",
+        "<a id=b href=/about>Go</a>",
+        "click #b\npath /about\nback\npath /html\nforward\npath /about\nforward\npath /about",
+    ),
+    (
+        "history of one document",
+        "<p>A</p>",
+        "script history.pushState(null, '', '/pushed'); 1\npath /pushed\nback\npath /html\nforward\npath /pushed",
+    ),
+    ("reload", "<input id=i>", "fill #i|x\nreload\nread-value #i"),
+    // The other steps have a second, and these pages take longer.
+    (
+        "a longer limit to navigate",
+        "",
+        "navigation-limit 5000\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    (
+        "no limit to navigate",
+        "",
+        "navigation-limit 0\ngo /slow?ms=1300\nreload\nread-text p",
+    ),
+    ("the first limit to navigate", "", "go /slow?ms=1300"),
+    (
+        "a shorter limit to navigate",
+        "",
+        "navigation-limit 150\ngo /slow?ms=700",
+    ),
+    (
+        "a shorter limit to reload",
+        "",
+        "go /slow?ms=700\nnavigation-limit 150\nreload",
+    ),
+    (
+        "a shorter limit to go back",
+        "",
+        "go /slow?ms=700\ngo /about\nnavigation-limit 150\nback",
+    ),
+    (
+        "a limit to navigate changes no action",
+        "<script>setTimeout(() => document.body.append(Object.assign(document.createElement('button'), { id: 'b', textContent: 'B', onclick: () => log('b') })), 500)</script>",
+        "navigation-limit 100\nclick #b",
+    ),
+    (
+        "text content",
+        "<p id=p>A <b hidden>B</b>\n<i> C</i></p>",
+        "read-content #p\nread-html #p\nread-text #p",
+    ),
+    (
+        "text that several contain",
+        "<div>Save <b>it</b></div><p>save</p><input type=submit value=Save><button>Saved</button><p hidden>Save</p>",
+        "by-text save\nby-text SAVE IT\nby-exact-text Save\nby-exact-text save\nby-exact-text Save it",
+    ),
+    (
+        "text with the signs of a selector",
+        "<p>a >> b</p><p>\"quoted\"</p><p>/slash/</p>",
+        "by-text a >> b\nby-text \"quoted\"\nby-exact-text /slash/",
+    ),
+    (
+        "offline",
+        "<p>A</p>",
+        "offline true\nscript navigator.onLine\nscript fetch('/about').then(() => 1, () => 0)\noffline false\nscript navigator.onLine\nscript fetch('/about').then(() => 1, () => 0)",
+    ),
+    (
+        "picture",
+        "<style>@keyframes a { to { margin-left: 90px } }</style><p style='animation: a 9s'>A</p><p style='animation: a 1s infinite'>B</p><input autofocus value=C>",
+        "focus input\npicture window",
+    ),
+    (
+        "picture of a long page",
+        "<div style='height:2000px;background:linear-gradient(red,blue)'>A</div>",
+        "picture full",
+    ),
+    (
+        "picture of a page scrolled down",
+        "<div style='height:2000px;background:linear-gradient(red,blue)'>A</div>",
+        "script scrollTo(0, 500)\npicture window",
+    ),
     ("wrong path", "<p>A</p>", "path /elsewhere"),
     (
         "alert",
@@ -495,28 +669,22 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
     ("select on a field", "Script []", "Element []"),
     // Not covered.
     ("frame selector", "[]", "Selector []"),
-    // The direct engine returns what `JSON.stringify` keeps.
-    (
-        "script that gives a date",
-        "\"1970-01-01T00:00:00.000Z\" []",
-        "{} []",
-    ),
-    (
-        "script that gives an element",
-        "\"ref: <Node>\" []",
-        "{} []",
-    ),
-    ("script that gives a cycle", "{\"a\":null} []", "Script []"),
 ];
 
 /// The cases that end by when things happen: `repeat_a_case` counts how. Messages of the console can
 /// come after the answer to `goto` on Playwright, and never do on the direct engine's one pipe.
+/// A navigation that times out goes on in Playwright, so its page may come during the next step. The
+/// direct engine stops it.
 /// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
 pub const RACES: &[&str] = &[
     "replaced all the time",
     "navigation during a script",
     "console after loading",
+    "the first limit to navigate",
+    "a shorter limit to navigate",
+    "a shorter limit to reload",
+    "a shorter limit to go back",
 ];
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
@@ -532,9 +700,12 @@ pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> Stri
     let result: Step = async {
         opened?;
         for line in steps.lines() {
-            let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let line = line.replace("@NL@", "\n");
+            let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
-                "fill" | "type" | "keys" | "select" | "see-in" => rest.split_once('|').unwrap(),
+                "fill" | "type" | "keys" | "select" | "select-several" | "see-in" => {
+                    rest.split_once('|').unwrap()
+                }
                 _ => (rest, ""),
             };
             match verb {
@@ -543,7 +714,14 @@ pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> Stri
                 "fill" => tab.fill(target, value).await?,
                 "type" => tab.type_text(target, value).await?,
                 "keys" => tab.keys(target, value).await?,
-                "select" => tab.select(target, value).await?,
+                "select" => tab.select(target, &[value]).await?,
+                "select-several" => {
+                    let choices: Vec<_> = value
+                        .split(", ")
+                        .filter(|choice| !choice.is_empty())
+                        .collect();
+                    tab.select(target, &choices).await?;
+                }
                 "check" => tab.set_checked(target, true).await?,
                 "see" => tab.see(target).await?,
                 "dont-see" => tab.dont_see(target).await?,
@@ -556,9 +734,30 @@ pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> Stri
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
-                "errors" => seen.push(format!("{:?}", tab.page_errors())),
+                "page-errors" => seen.push(format!("{:?}", tab.page_errors())),
+                // The elements that match, in order.
+                "ids" => {
+                    let mut ids = Vec::new();
+                    for at in 0..tab.count(target).await? {
+                        let one = format!("{target} >> nth={at}");
+                        ids.push(tab.attribute(&one, "id").await?.unwrap_or("?".into()));
+                    }
+                    seen.push(format!("({})", ids.join(" ")));
+                }
                 "console" => seen.push(tab.console().len().to_string()),
-                _ => panic!("no step {verb}"),
+                "go" => tab.goto(target).await?,
+                "cookies" | "add-cookies" | "clear-cookies" | "storage" | "restore" | "headers" => {
+                    let read = tab.session(verb, target).await?;
+                    if !read.is_empty() {
+                        seen.push(read);
+                    }
+                }
+                _ => {
+                    let read = tab.operate(verb, target).await?;
+                    if !read.is_empty() {
+                        seen.push(read);
+                    }
+                }
             }
         }
         Ok(())

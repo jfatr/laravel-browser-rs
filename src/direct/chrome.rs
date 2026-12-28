@@ -1,15 +1,17 @@
 use std::collections::HashMap;
+use std::io::PipeWriter;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::Error;
 use super::context::{Context, ContextOptions};
-use super::tab::Tab;
+use super::tab::{Setting, Tab};
 use super::transport::{self, Commands, Events};
 
 /// The switches Playwright 1.65 starts Chromium with, so both engines run the same browser.
@@ -58,13 +60,34 @@ const SWITCHES: &[&str] = &[
 
 /// Moves the pipes to the descriptors 3 and 4 that Chrome reads and writes, which `Command` can't do
 /// without unsafe code. The shell stays to delete the profile, however this process ends: Chrome
-/// quits when its pipe closes.
+/// quits when its pipe closes, and is killed if it didn't ten seconds after [`Chrome::_alive`] closed,
+/// which the shell has as its standard error.
 const START: &str = r#"
 profile=$(mktemp -d "${TMPDIR:-/tmp}/laravel-direct-XXXXXX") || exit 1
 trap '' INT TERM HUP
-"$0" "$@" "--user-data-dir=$profile" 3<&0 4>&1 0</dev/null 1>/dev/null
+exec 3<&0 4>&1 0</dev/null 1>/dev/null
+"$0" "$@" "--user-data-dir=$profile" 2>/dev/null &
+chrome=$!
+exec 3<&- 4>&-
+{
+    read -r _ <&2
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$chrome" 2>/dev/null || exit
+        sleep 1
+    done
+    kill -KILL "$chrome"
+} 2<&2 &
+guard=$!
+wait "$chrome"
+kill -KILL "$guard"
 rm -rf -- "$profile"
 "#;
+
+/// How long Chrome may take to answer what is no step of a page, such as opening a context.
+const ANSWER: Duration = Duration::from_secs(30);
+
+/// How long a setting waits for the workers and the frames in another process that a tab has.
+const BUSY: Duration = Duration::from_millis(500);
 
 /// How to start Chrome.
 #[derive(Debug, Clone, Default)]
@@ -101,7 +124,7 @@ impl Browser {
     #[cfg(feature = "direct-websocket")]
     pub fn connect(endpoint: &str) -> Result<Self, Error> {
         let connected = transport::websocket(endpoint)
-            .and_then(|(commands, events)| Chrome::over(commands, events));
+            .and_then(|(commands, events)| Chrome::over(commands, events, None));
         connected
             .map(|chrome| Self { chrome })
             .map_err(|error| Error::Chrome(format!("couldn't connect to {endpoint}: {error}")))
@@ -121,10 +144,7 @@ impl Browser {
 
     /// The browser's name and version, such as `HeadlessChrome/159.0.8154.112`.
     pub async fn version(&self) -> Result<String, Error> {
-        let version = self
-            .chrome
-            .call(None, "Browser.getVersion", json!({}))
-            .await?;
+        let version = self.chrome.ask("Browser.getVersion", json!({})).await?;
         Ok(version["product"].as_str().unwrap_or_default().to_owned())
     }
 
@@ -208,36 +228,68 @@ struct Pending {
 struct Routes {
     replies: HashMap<u64, Pending>,
     tabs: HashMap<String, Arc<Tab>>,
+    /// The sessions of the workers of a tab and of its frames in another process.
+    children: HashMap<String, Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    tab: Arc<Tab>,
+    is_frame: bool,
+}
+
+impl Routes {
+    fn remove_tab(&mut self, session: &str) -> Option<Arc<Tab>> {
+        let tab = self.tabs.remove(session)?;
+        self.children
+            .retain(|_, child| !Arc::ptr_eq(&child.tab, &tab));
+        Some(tab)
+    }
+
+    /// Take the replies that a session still owes.
+    fn owed(&mut self, session: &str) -> Vec<Pending> {
+        self.replies
+            .extract_if(|_, pending| pending.session.as_deref() == Some(session))
+            .map(|(_, pending)| pending)
+            .collect()
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct Chrome {
-    commands: Mutex<Box<dyn Commands>>,
+    /// What the thread of [`write`] sends. The connection ends when this goes, and Chrome quits.
+    commands: mpsc::Sender<String>,
     routes: Mutex<Routes>,
+    /// Closes when this goes, or when the process ends. A browser that runs already has none.
+    _alive: Option<PipeWriter>,
     last_id: AtomicU64,
     has_quit: Arc<AtomicBool>,
 }
 
 impl Chrome {
     fn start(executable: &Path, args: &[String]) -> std::io::Result<Arc<Self>> {
+        let (watched, alive) = std::io::pipe()?;
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", START])
             .arg(executable)
             .args(SWITCHES)
             .args(args)
-            .stderr(Stdio::null());
-        let (commands, events) = transport::pipe(&mut command)?;
-        Self::over(commands, events)
+            .stderr(watched);
+        let (commands, events) = transport::pipe(command)?;
+        Self::over(commands, events, Some(alive))
     }
 
     fn over(
         commands: impl Commands + 'static,
         events: impl Events + 'static,
+        alive: Option<PipeWriter>,
     ) -> std::io::Result<Arc<Self>> {
+        let (sender, queue) = mpsc::channel();
         let chrome = Arc::new(Self {
-            commands: Mutex::new(Box::new(commands)),
+            commands: sender,
             routes: Mutex::default(),
+            _alive: alive,
             last_id: AtomicU64::new(0),
             has_quit: Arc::default(),
         });
@@ -247,6 +299,9 @@ impl Chrome {
         std::thread::Builder::new()
             .name("chrome-events".into())
             .spawn(move || read(&reader, &has_quit, events))?;
+        std::thread::Builder::new()
+            .name("chrome-commands".into())
+            .spawn(move || write(&queue, commands))?;
         Ok(chrome)
     }
 
@@ -263,17 +318,27 @@ impl Chrome {
     }
 
     pub(super) fn remove_tab(&self, session: &str) {
-        self.routes().tabs.remove(session);
+        self.routes().remove_tab(session);
     }
 
-    /// Write a command. Chrome runs those of one session in the order they were written, so several
-    /// can go out before the first reply is awaited.
+    /// Send a command. Chrome runs those of one session in the order they were sent, so several can go out
+    /// before the first reply is awaited. It waits for nothing: whoever awaits the reply sets the limit.
     pub(super) fn send(
         &self,
         session: Option<&str>,
         method: &'static str,
         params: Value,
     ) -> impl Future<Output = Reply> + Send + use<> {
+        let receiver = self.begin(session, method, params);
+        async move { receiver.await.unwrap_or_else(|_| Err(quit())) }
+    }
+
+    fn begin(
+        &self,
+        session: Option<&str>,
+        method: &'static str,
+        params: Value,
+    ) -> oneshot::Receiver<Reply> {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
@@ -288,43 +353,90 @@ impl Chrome {
                 sender,
             },
         );
-        let written = self
-            .commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(message.to_string())
-            .is_ok();
+        let sent = self.commands.send(message.to_string()).is_ok();
         // Quitting drops every pending reply, which may have happened before this one was added.
-        if !written || self.has_quit() {
+        if !sent || self.has_quit() {
             self.routes().replies.remove(&id);
         }
-        async move {
-            receiver
-                .await
-                .unwrap_or_else(|_| Err(Error::Chrome("Chrome quit".into())))
-        }
+        receiver
     }
 
-    pub(super) async fn call(
+    /// Set something of a tab, of its workers and of its frames in another process, those there are and those
+    /// to come. Two at once go one after the other, and the tab's state stays locked while its children are told,
+    /// here and in [`Chrome::attach_child`], so the last thing that each hears is the last one set.
+    pub(super) async fn set(
         &self,
-        session: Option<&str>,
+        session: &str,
+        tab: &Arc<Tab>,
         method: &'static str,
         params: Value,
-    ) -> Reply {
-        self.send(session, method, params).await
+    ) -> Result<(), Error> {
+        let one_at_a_time = tab.setting.lock().await;
+        self.send(Some(session), method, params.clone()).await?;
+        let setting = Setting { method, params };
+        let sent: Vec<_> = {
+            let mut state = tab.state();
+            state.keep(setting.clone());
+            let children: Vec<String> = (self.routes().children.iter())
+                .filter(|(_, child)| Arc::ptr_eq(&child.tab, tab))
+                .filter(|(_, child)| child.is_frame || setting.is_for_workers())
+                .map(|(session, _)| session.clone())
+                .collect();
+            (children.iter())
+                .map(|child| self.send(Some(child), method, setting.params.clone()))
+                .collect()
+        };
+        drop(one_at_a_time);
+        // One that ended has nothing to set, and one that is busy will find it when it goes on.
+        let told = async {
+            for reply in sent {
+                let _ = reply.await;
+            }
+        };
+        let _ = tokio::time::timeout(BUSY, told).await;
+        Ok(())
+    }
+
+    /// Send a command to the browser itself and wait for its answer.
+    pub(super) async fn ask(&self, method: &'static str, params: Value) -> Reply {
+        limited(method, self.send(None, method, params)).await
+    }
+
+    /// Send a command that makes a context or a target. What it makes goes again when nobody takes the
+    /// answer, such as when the test that asked for it ended.
+    pub(super) async fn make(self: &Arc<Self>, method: &'static str, params: Value) -> Reply {
+        let mut making = Making {
+            chrome: Arc::clone(self),
+            method,
+            answer: self.begin(None, method, params),
+        };
+        (&mut making.answer).await.unwrap_or_else(|_| Err(quit()))
+    }
+
+    /// Take away what a command made.
+    fn undo(&self, method: &str, made: &Value) {
+        let (undo, name) = match method {
+            "Target.createBrowserContext" => ("Target.disposeBrowserContext", "browserContextId"),
+            "Target.createTarget" => ("Target.closeTarget", "targetId"),
+            _ => return,
+        };
+        drop(self.send(None, undo, json!({ name: made[name] })));
     }
 
     fn receive(&self, mut message: Value) {
         if let Some(id) = message["id"].as_u64() {
             let pending = self.routes().replies.remove(&id);
             if let Some(Pending { method, sender, .. }) = pending {
-                let _ = sender.send(match message["error"]["message"].as_str() {
+                let answer = match message["error"]["message"].as_str() {
                     Some(error) => Err(Error::Protocol {
                         method,
                         message: error.to_owned(),
                     }),
                     None => Ok(message["result"].take()),
-                });
+                };
+                if let Err(Ok(made)) = sender.send(answer) {
+                    self.undo(method, &made);
+                }
             }
             return;
         }
@@ -339,11 +451,38 @@ impl Chrome {
             }
             return;
         };
-        let tab = self.routes().tabs.get(session).cloned();
-        let Some(tab) = tab else {
-            return;
+        let (tab, is_child) = {
+            let routes = self.routes();
+            match (routes.tabs.get(session), routes.children.get(session)) {
+                (Some(tab), _) => (Arc::clone(tab), false),
+                (None, Some(child)) => (Arc::clone(&child.tab), true),
+                (None, None) => return,
+            }
         };
         match event {
+            "Target.attachedToTarget" => self.attach_child(&message["params"], &tab),
+            "Target.detachedFromTarget" => {
+                let child = message["params"]["sessionId"].as_str().unwrap_or_default();
+                let owed = {
+                    let mut routes = self.routes();
+                    routes.children.remove(child);
+                    routes.owed(child)
+                };
+                drop(owed);
+            }
+            // The rest of what a child says is about its own documents, not about the tab's.
+            _ if is_child => {
+                if [
+                    "Runtime.consoleAPICalled",
+                    "Runtime.exceptionThrown",
+                    "Log.entryAdded",
+                    "Page.frameNavigated",
+                ]
+                .contains(&event)
+                {
+                    tab.receive(event, &message["params"]);
+                }
+            }
             // Playwright dismisses the dialogs that nobody listens to.
             "Page.javascriptDialogOpening" => {
                 let accept = message["params"]["type"] == "beforeunload";
@@ -353,26 +492,56 @@ impl Chrome {
                     json!({ "accept": accept }),
                 ));
             }
+            // Only the tabs that read and write the storage of an origin ask for this.
+            "Fetch.requestPaused" => drop(self.send(
+                Some(session),
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": message["params"]["requestId"], "responseCode": 200,
+                    "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+                    // <html></html>
+                    "body": "PGh0bWw+PC9odG1sPg==",
+                }),
+            )),
             "Inspector.targetCrashed" => self.end_session(session, "it crashed"),
             _ => tab.receive(event, &message["params"]),
         }
     }
 
+    /// Hear what a worker, or a frame in another process, writes and throws. It waits for this before it
+    /// runs anything, as with Playwright.
+    fn attach_child(&self, params: &Value, tab: &Arc<Tab>) {
+        let Some(session) = params["sessionId"].as_str() else {
+            return;
+        };
+        let is_frame = params["targetInfo"]["type"] == "iframe";
+        if is_frame {
+            for method in ["Page.enable", "Log.enable"] {
+                drop(self.send(Some(session), method, json!({})));
+            }
+        }
+        let child = Inner {
+            tab: Arc::clone(tab),
+            is_frame,
+        };
+        {
+            let state = tab.state();
+            self.routes().children.insert(session.to_owned(), child);
+            for setting in &state.settings {
+                if is_frame || setting.is_for_workers() {
+                    drop(self.send(Some(session), setting.method, setting.params.clone()));
+                }
+            }
+        }
+        drop(self.send(Some(session), "Runtime.enable", json!({})));
+        drop(self.send(Some(session), "Target.setAutoAttach", children()));
+        drop(self.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({})));
+    }
+
     fn end_session(&self, session: &str, reason: &str) {
         let (tab, replies) = {
             let mut routes = self.routes();
-            let tab = routes.tabs.remove(session);
-            let ids: Vec<u64> = routes
-                .replies
-                .iter()
-                .filter(|(_, pending)| pending.session.as_deref() == Some(session))
-                .map(|(id, _)| *id)
-                .collect();
-            let replies: Vec<Pending> = ids
-                .iter()
-                .filter_map(|id| routes.replies.remove(id))
-                .collect();
-            (tab, replies)
+            (routes.remove_tab(session), routes.owed(session))
         };
         if let Some(tab) = tab {
             tab.close(reason);
@@ -383,19 +552,131 @@ impl Chrome {
     }
 }
 
+/// What `Target.setAutoAttach` takes to give the workers and the frames of another process to a session.
+pub(super) fn children() -> Value {
+    json!({
+        "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+        "filter": [{ "type": "iframe" }, { "type": "worker" }],
+    })
+}
+
+fn quit() -> Error {
+    Error::Chrome("Chrome quit".into())
+}
+
+/// Wait for an answer of the browser for as long as [`ANSWER`].
+pub(super) async fn limited<T>(
+    what: &str,
+    answer: impl Future<Output = Result<T, Error>> + Send,
+) -> Result<T, Error> {
+    tokio::time::timeout(ANSWER, answer)
+        .await
+        .map_err(|_| Error::Timeout(format!("{what}: {} ms exceeded", ANSWER.as_millis())))?
+}
+
+/// The answer to [`Chrome::make`], which is undone if it came and nobody took it.
+struct Making {
+    chrome: Arc<Chrome>,
+    method: &'static str,
+    answer: oneshot::Receiver<Reply>,
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        // One that comes from now on is undone by who receives it.
+        self.answer.close();
+        if let Ok(Ok(made)) = self.answer.try_recv() {
+            self.chrome.undo(self.method, &made);
+        }
+    }
+}
+
+/// Write the commands, which waits when the browser doesn't read. Those that queued up meanwhile go together.
+fn write(queue: &mpsc::Receiver<String>, mut commands: impl Commands) {
+    while let Ok(message) = queue.recv() {
+        let messages = std::iter::once(message).chain(queue.try_iter());
+        if commands.send(messages.collect()).is_err() {
+            break;
+        }
+    }
+}
+
+/// Read JSON whose strings may have half of a surrogate pair, as JavaScript's may. Each of those is read
+/// as U+FFFD, which is what Playwright gives.
+pub(super) fn parse(text: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(text).or_else(|_| serde_json::from_slice(&well_formed(text)))
+}
+
+fn well_formed(text: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = text.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut written = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let length = match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => 12,
+            (Some(0xd800..=0xdfff), _) => {
+                written.extend(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // An escape is read whole: what follows two backslashes is no escape.
+            _ if text[at] == b'\\' => 2,
+            _ => 1,
+        };
+        let end = text.len().min(at + length);
+        written.extend(&text[at..end]);
+        at = end;
+    }
+    written
+}
+
 fn read(chrome: &std::sync::Weak<Chrome>, has_quit: &AtomicBool, mut events: impl Events) {
+    let mut reason = "Chrome quit".to_owned();
     while let Some(message) = events.next() {
         let Some(chrome) = chrome.upgrade() else {
             break;
         };
-        chrome.receive(message);
+        match parse(&message) {
+            Ok(message) => chrome.receive(message),
+            // It may have been the answer that a step waits for.
+            Err(error) => {
+                reason = format!("Chrome wrote what can't be read: {error}");
+                break;
+            }
+        }
     }
     has_quit.store(true, Ordering::Release);
     if let Some(chrome) = chrome.upgrade() {
-        let Routes { replies, tabs } = std::mem::take(&mut *chrome.routes());
-        drop(replies);
-        for tab in tabs.into_values() {
-            tab.close("Chrome quit");
+        let Routes { replies, tabs, .. } = std::mem::take(&mut *chrome.routes());
+        for pending in replies.into_values() {
+            let _ = pending.sender.send(Err(Error::Chrome(reason.clone())));
         }
+        for tab in tabs.into_values() {
+            tab.close(&reason);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn half_of_a_pair_is_read_as_a_replacement() {
+        for (text, read) in [
+            (r#""\ud83d\ude00""#, "\u{1f600}"),
+            (r#""\uD83Dx""#, "\u{fffd}x"),
+            (r#""\ude00\ud83d""#, "\u{fffd}\u{fffd}"),
+            (r#""\ud83d\ud83d\ude00""#, "\u{fffd}\u{1f600}"),
+            (r#""\\ud83d \ud83d""#, "\\ud83d \u{fffd}"),
+            (r#""\\\ud83d\n""#, "\\\u{fffd}\n"),
+        ] {
+            assert_eq!(parse(text.as_bytes()).unwrap(), read, "{text}");
+        }
+        assert!(parse(br#"{"a":"#).is_err());
+        assert!(parse(br#""\ud8"#).is_err());
     }
 }

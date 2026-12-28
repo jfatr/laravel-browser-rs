@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::chrome::Browser;
+use super::chrome::{Browser, parse};
 use super::context::ContextOptions;
-use super::tab::{Tab, thrown};
-use super::{Error, keyboard};
+use super::tab::{End, SCRIPT, SELECTORS, Tab, WORLD, thrown};
+use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
 const MARGIN: Duration = Duration::from_millis(500);
@@ -25,9 +26,110 @@ pub struct ConsoleMessage {
     pub text: String,
 }
 
-/// The tab of a [`Context`](super::Context). Selectors are the part of Playwright's syntax that
-/// `page.js` reads: CSS, `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `nth=`, `visible=`,
-/// joined by `>>`, and `:has-text()`, `:text()`, `:text-is()` and `:visible` at the end of CSS.
+/// A button of the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Button {
+    /// The main one.
+    #[default]
+    Left,
+    /// The one of the context menu.
+    Right,
+    /// The wheel.
+    Middle,
+}
+
+/// How [`Page::click_with`] clicks.
+#[derive(Debug, Clone)]
+pub struct Click {
+    /// The button.
+    pub button: Button,
+    /// How many times, such as 2 for a double click.
+    pub count: u8,
+    /// Keys held meanwhile: `Alt`, `Control`, `Meta` or `Shift`.
+    pub modifiers: Vec<&'static str>,
+    /// Click without waiting until the element can take it.
+    pub force: bool,
+}
+
+impl Default for Click {
+    fn default() -> Self {
+        Self {
+            button: Button::Left,
+            count: 1,
+            modifiers: Vec::new(),
+            force: false,
+        }
+    }
+}
+
+/// What [`Page::wait_for_state`] waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// It has a size and isn't hidden by a style.
+    Visible,
+    /// It isn't visible, or isn't there any more.
+    Hidden,
+    /// It keeps its place.
+    Stable,
+    /// It isn't disabled.
+    Enabled,
+    /// It is disabled.
+    Disabled,
+    /// It is enabled and not read-only.
+    Editable,
+}
+
+/// The place of an element in the window, in pixels of CSS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// From the left.
+    pub x: f64,
+    /// From the top.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+}
+
+/// How far a document has to be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ready {
+    /// The page shows it.
+    Commit,
+    /// Its `DOMContentLoaded` event.
+    DomContentLoaded,
+    /// Its `load` event.
+    #[default]
+    Load,
+    /// No request for half a second.
+    NetworkIdle,
+}
+
+impl Ready {
+    /// Chrome's name of the event. `commit` can come before the document is shown.
+    fn is_met(self, seen: &std::collections::HashSet<String>) -> bool {
+        match self {
+            Self::Commit => true,
+            Self::DomContentLoaded => seen.contains("DOMContentLoaded"),
+            Self::Load => seen.contains("load"),
+            Self::NetworkIdle => seen.contains("networkIdle"),
+        }
+    }
+}
+
+/// The tab of a [`Context`](super::Context).
+///
+/// Selectors are Playwright's, as `selectors.js` reads them, joined by `>>`:
+/// - CSS across shadow roots, with `:has()`, `:is()`, `:not()`, `:scope`, `:visible`, `:has-text()`,
+///   `:text()`, `:text-is()`, `:text-matches()` and `:nth-match()` anywhere in it;
+/// - `text=`, `role=`, `xpath=`, `id=`, `data-testid=`, `data-test-id=`, `data-test=`, `nth=` and
+///   `visible=`;
+/// - what Playwright's `getBy...` and `filter` write: `internal:role=`, `text=`, `label=`, `attr=`,
+///   `testid=`, `has-text=`, `has-not-text=`, `has=`, `has-not=`, `and=`, `or=` and `chain=`.
+///
+/// Frames, `:near()` and the other pseudo-classes about places, `:light()` and `*` to capture a part
+/// are missing. They, a role that doesn't exist and anything else unknown are an [`Error::Selector`].
 ///
 /// Every step waits for its element and fails with an [`Error`] when two match.
 #[derive(Debug)]
@@ -36,6 +138,8 @@ pub struct Page {
     session: String,
     tab: Arc<Tab>,
     options: ContextOptions,
+    /// How long a navigation that names no limit waits.
+    navigation_timeout: Mutex<Duration>,
 }
 
 /// Whether the document that ran a command was replaced before it answered.
@@ -55,6 +159,15 @@ fn late(what: &str, limit: Duration) -> Error {
     Error::Timeout(format!("{what}: {} ms exceeded", limit.as_millis()))
 }
 
+/// Playwright's zero, which is no limit for a navigation.
+const fn or_forever(limit: Duration) -> Duration {
+    if limit.is_zero() {
+        Duration::MAX
+    } else {
+        limit
+    }
+}
+
 impl Page {
     pub(super) const fn new(
         browser: Browser,
@@ -66,6 +179,7 @@ impl Page {
             browser,
             session,
             tab,
+            navigation_timeout: Mutex::new(options.timeout),
             options,
         }
     }
@@ -78,6 +192,25 @@ impl Page {
         self.tab.close("its context was dropped");
     }
 
+    pub(super) const fn timeout(&self) -> Duration {
+        self.options.timeout
+    }
+
+    /// The origins of the documents that the tab showed.
+    pub(super) fn origins(&self) -> Vec<String> {
+        self.tab.state().origins.clone()
+    }
+
+    pub(super) fn set_origins(&self, origins: Vec<String>) {
+        self.tab.state().origins = origins;
+    }
+
+    pub(super) async fn clear_cache(&self) -> Result<(), Error> {
+        self.ask("Network.clearBrowserCache", json!({}))
+            .await
+            .map(drop)
+    }
+
     fn send(
         &self,
         method: &'static str,
@@ -86,6 +219,41 @@ impl Page {
         self.browser
             .chrome
             .send(Some(&self.session), method, params)
+    }
+
+    /// Send a command that is no step of its own, and wait for its answer as long as a step does.
+    async fn ask(&self, method: &'static str, params: Value) -> Result<Value, Error> {
+        let limit = self.options.timeout;
+        tokio::time::timeout(limit + MARGIN, self.send(method, params))
+            .await
+            .map_err(|_| late(method, limit))?
+    }
+
+    /// Set something of the tab and of all that runs in it, within the time of a step.
+    async fn set(&self, method: &'static str, params: Value) -> Result<(), Error> {
+        let limit = self.options.timeout;
+        let set = (self.browser.chrome).set(&self.session, &self.tab, method, params);
+        tokio::time::timeout(limit + MARGIN, set)
+            .await
+            .map_err(|_| late(method, limit))?
+    }
+
+    /// This driver's world in the current document. The empty document that a tab begins with gets one
+    /// when a step asks for it, because most tests go somewhere else first.
+    async fn world(&self) -> Result<String, Error> {
+        let frame = {
+            let state = self.tab.state();
+            let is_first = !state.has_document() && state.driver_world.is_none();
+            is_first.then(|| state.frame.clone())
+        };
+        if let Some(frame) = frame {
+            let created = json!({ "frameId": frame, "worldName": WORLD });
+            let created = self.send("Page.createIsolatedWorld", created).await?;
+            let script =
+                json!({ "expression": SCRIPT, "contextId": created["executionContextId"] });
+            self.send("Runtime.evaluate", script).await?;
+        }
+        self.tab.wait(|state| state.driver_world.clone()).await
     }
 
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
@@ -100,7 +268,7 @@ impl Page {
         let deadline = Instant::now() + limit;
         let attempt = async {
             loop {
-                let world = self.tab.wait(|state| state.driver_world.clone()).await?;
+                let world = self.world().await?;
                 let left = deadline.saturating_duration_since(Instant::now());
                 argument["timeout"] = json!(left.as_secs_f64() * 1000.0);
                 let reply = self
@@ -117,6 +285,14 @@ impl Page {
                 match reply {
                     Err(error) if is_replaced(&error) => {
                         self.forget(&world);
+                    }
+                    // The step did nothing yet.
+                    Ok(reply) if reply["result"]["value"]["kind"] == "load" => {
+                        let script = json!({ "expression": SELECTORS, "uniqueContextId": world });
+                        match self.send("Runtime.evaluate", script).await {
+                            Err(error) if !is_replaced(&error) => return Err(error),
+                            _ => {}
+                        }
                     }
                     reply => return reply,
                 }
@@ -201,41 +377,137 @@ impl Page {
 
     // --- Navigation -------------------------------------------------------------------------------
 
+    /// How long [`goto`](Self::goto), [`reload`](Self::reload), [`back`](Self::back) and
+    /// [`forward`](Self::forward) wait from now on, as Playwright's default navigation timeout. Zero
+    /// waits without a limit. It begins as [`ContextOptions::timeout`], and changes no other step.
+    pub fn set_navigation_timeout(&self, limit: Duration) {
+        *self.navigation_timeout.lock().unwrap() = limit;
+    }
+
+    /// What [`set_navigation_timeout`](Self::set_navigation_timeout) says.
+    pub fn navigation_timeout(&self) -> Duration {
+        *self.navigation_timeout.lock().unwrap()
+    }
+
     /// Load `url` and wait for its `load` event.
     pub async fn goto(&self, url: &str) -> Result<(), Error> {
-        self.load(url, "Page.navigate", json!({ "url": url })).await
+        self.goto_until(url, Ready::Load, self.navigation_timeout())
+            .await
+    }
+
+    /// Load `url` and wait until it is `ready`, for up to `limit`, or without one when it is zero.
+    pub async fn goto_until(&self, url: &str, ready: Ready, limit: Duration) -> Result<(), Error> {
+        self.load(url, "Page.navigate", json!({ "url": url }), ready, limit)
+            .await
+    }
+
+    /// Wait until the current document is `ready`.
+    pub async fn wait_until(&self, ready: Ready) -> Result<(), Error> {
+        let limit = self.options.timeout;
+        let reached = self
+            .tab
+            .wait(|state| ready.is_met(&state.lifecycle).then_some(()));
+        tokio::time::timeout(limit, reached)
+            .await
+            .map_err(|_| late(&format!("waiting until {ready:?}"), limit))?
+    }
+
+    /// Go back in the tab's history. Does nothing on its first page.
+    pub async fn back(&self) -> Result<(), Error> {
+        self.travel(-1).await
+    }
+
+    /// Go forward in the tab's history. Does nothing on its last page.
+    pub async fn forward(&self) -> Result<(), Error> {
+        self.travel(1).await
+    }
+
+    async fn travel(&self, steps: i64) -> Result<(), Error> {
+        let arrived = async {
+            let history = self.send("Page.getNavigationHistory", json!({})).await?;
+            let at = history["currentIndex"].as_i64().unwrap_or_default() + steps;
+            let entry = usize::try_from(at)
+                .ok()
+                .and_then(|at| history["entries"].get(at));
+            let Some(entry) = entry else {
+                return Ok(());
+            };
+            let before = self.tab.state().before();
+            let id = json!({ "entryId": entry["id"] });
+            self.send("Page.navigateToHistoryEntry", id).await?;
+            let url = entry["url"].as_str().unwrap_or_default();
+            self.tab
+                .wait(|state| state.since(before).next().map(|end| end.arrival(url)))
+                .await??;
+            // Within the document too, which may still be loading.
+            self.tab
+                .wait(|state| Ready::Load.is_met(&state.lifecycle).then_some(()))
+                .await
+        };
+        let limit = self.navigation_timeout();
+        tokio::time::timeout(or_forever(limit), arrived)
+            .await
+            .map_err(|_| late("going through the history", limit))?
     }
 
     /// Load the page again.
     pub async fn reload(&self) -> Result<(), Error> {
         let url = self.url();
-        self.load(&url, "Page.reload", json!({})).await
+        self.load(
+            &url,
+            "Page.reload",
+            json!({}),
+            Ready::Load,
+            self.navigation_timeout(),
+        )
+        .await
     }
 
-    async fn load(&self, url: &str, method: &'static str, params: Value) -> Result<(), Error> {
-        let before = self.tab.state().commits;
+    async fn load(
+        &self,
+        url: &str,
+        method: &'static str,
+        params: Value,
+        ready: Ready,
+        limit: Duration,
+    ) -> Result<(), Error> {
+        let before = self.tab.state().before();
         let loaded = async {
             let reply = self.send(method, params).await?;
             if let Some(error) = reply["errorText"].as_str() {
                 return Err(Error::Navigation(format!("{error} at {url}")));
             }
-            // Going to another fragment of the same page loads nothing.
-            if method == "Page.navigate" && reply["loaderId"].is_null() {
-                return Ok(());
-            }
+            let loader = reply["loaderId"].as_str();
             self.tab
-                .wait(|state| {
-                    (state.commits > before && state.lifecycle.contains("load")).then_some(())
+                .wait(|state| match loader {
+                    Some(loader) => state.document(before).map(|first| {
+                        // Another document came first, such as one that the page went to by itself.
+                        (first == loader).then_some(()).ok_or_else(|| {
+                            Error::Navigation(format!(
+                                "navigating to {url} was interrupted by another navigation"
+                            ))
+                        })
+                    }),
+                    None if method == "Page.reload" => {
+                        state.reloaded(before).map(|end| end.arrival(url))
+                    }
+                    // Another fragment of the same page loads nothing.
+                    None => (state.since(before))
+                        .any(|end| matches!(end, End::Within))
+                        .then_some(Ok(())),
                 })
+                .await??;
+            // The page may have gone on to another document since, which is the one to wait for then.
+            self.tab
+                .wait(|state| ready.is_met(&state.lifecycle).then_some(()))
                 .await
         };
-        let limit = self.options.timeout;
-        match tokio::time::timeout(limit, loaded).await {
+        match tokio::time::timeout(or_forever(limit), loaded).await {
             Ok(result) => result,
             Err(_) => {
                 drop(self.send("Page.stopLoading", json!({})));
                 Err(late(
-                    &format!("navigating to {url}, waiting until \"load\""),
+                    &format!("navigating to {url}, waiting until {ready:?}"),
                     limit,
                 ))
             }
@@ -264,11 +536,27 @@ impl Page {
 
     /// Click the element `selector` matches, once it is visible, enabled, still and not covered.
     pub async fn click(&self, selector: &str) -> Result<(), Error> {
+        self.click_with(selector, &Click::default()).await
+    }
+
+    /// Click with another button, more than once or with keys held.
+    pub async fn click_with(&self, selector: &str, click: &Click) -> Result<(), Error> {
+        let (down, up) = keyboard::hold(&click.modifiers)?;
+        let held = (click.modifiers.iter()).fold(0, |held, key| held | keyboard::modifier(key));
+        let button = match click.button {
+            Button::Left => "left",
+            Button::Right => "right",
+            Button::Middle => "middle",
+        };
         let deadline = Instant::now() + self.options.timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let aim =
-                json!({ "selector": selector, "steady": self.options.steady, "enabled": true });
+            let aim = json!({
+                "selector": selector,
+                "steady": self.options.steady,
+                "enabled": true,
+                "force": click.force,
+            });
             let aimed = self.run("aim", aim, left).await?;
             let mouse = |kind: &str, button: &str, count: u8| {
                 (
@@ -279,15 +567,18 @@ impl Page {
                         "y": aimed["point"][1],
                         "button": button,
                         "clickCount": count,
+                        "modifiers": held,
                     }),
                 )
             };
-            self.input(vec![
-                mouse("mouseMoved", "none", 0),
-                mouse("mousePressed", "left", 1),
-                mouse("mouseReleased", "left", 1),
-            ])
-            .await?;
+            let mut commands = key_commands(down.clone());
+            commands.push(mouse("mouseMoved", "none", 0));
+            for count in 1..=click.count {
+                commands.push(mouse("mousePressed", button, count));
+                commands.push(mouse("mouseReleased", button, count));
+            }
+            commands.extend(key_commands(up.clone()));
+            self.input(commands).await?;
             let landed = self.act("landed", json!({})).await?;
             self.arrive().await?;
             match landed.as_str() {
@@ -302,6 +593,41 @@ impl Page {
                 _ => return Ok(()),
             }
         }
+    }
+
+    /// Move the pointer over an element.
+    pub async fn hover(&self, selector: &str) -> Result<(), Error> {
+        let aim = json!({ "selector": selector, "steady": self.options.steady, "enabled": false });
+        let aimed = self.act("aim", aim).await?;
+        let point = &aimed["point"];
+        self.input(vec![(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": point[0], "y": point[1], "button": "none" }),
+        )])
+        .await?;
+        self.settle().await
+    }
+
+    /// Scroll until the first element that matches now is in the window, once it is still.
+    pub async fn scroll_into_view(&self, selector: &str) -> Result<(), Error> {
+        self.act("scroll", json!({ "selector": selector }))
+            .await
+            .map(drop)
+    }
+
+    /// Wait until the first element that matches now is in a state.
+    pub async fn wait_for_state(&self, selector: &str, state: State) -> Result<(), Error> {
+        let state = format!("{state:?}").to_lowercase();
+        self.act("state", json!({ "selector": selector, "state": state }))
+            .await
+            .map(drop)
+    }
+
+    /// Give an element the focus.
+    pub async fn focus(&self, selector: &str) -> Result<(), Error> {
+        self.act("focus", json!({ "selector": selector, "keep": true }))
+            .await
+            .map(drop)
     }
 
     /// Click the button or link whose accessible name contains `text`.
@@ -339,6 +665,22 @@ impl Page {
         self.settle().await
     }
 
+    /// Type `text` as [`Page::type_text`] does, with a pause after each letter.
+    pub async fn type_slowly(
+        &self,
+        selector: &str,
+        text: &str,
+        pause: Duration,
+    ) -> Result<(), Error> {
+        self.act("focus", json!({ "selector": selector })).await?;
+        for letter in text.chars() {
+            self.input(keyboard::type_text(letter.encode_utf8(&mut [0; 4])))
+                .await?;
+            tokio::time::sleep(pause).await;
+        }
+        self.settle().await
+    }
+
     async fn press_keys(&self, keys: &str) -> Result<(), Error> {
         self.input(key_commands(keyboard::press(keys)?)).await
     }
@@ -359,6 +701,72 @@ impl Page {
             .await?;
         self.settle().await?;
         Ok(strings(&selected["selected"]))
+    }
+
+    /// Give files to a file input, hidden or not, or to the one that a label is for, in place of those it
+    /// has. No files clear it.
+    ///
+    /// The page gets copies of the files as they are now, and the `input` and `change` events that
+    /// Playwright sends.
+    pub async fn set_input_files(
+        &self,
+        selector: &str,
+        paths: &[impl AsRef<Path> + Sync],
+    ) -> Result<(), Error> {
+        let files = (paths.iter().map(|path| files::Upload::new(path.as_ref())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let read: Vec<_> = (files.iter())
+            .filter(|file| file.content.is_none())
+            .map(|file| file.path.as_path())
+            .collect();
+        let given: Vec<_> = (files.iter())
+            .map(|file| json!({ "name": file.name, "type": files::type_of(&file.name), "content": file.content }))
+            .collect();
+        let given = json!({ "files": given });
+        let deadline = Instant::now() + self.options.timeout;
+        loop {
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let wanted = json!({ "selector": selector, "count": files.len() });
+            self.run("takesFiles", wanted, left()).await?;
+            // An input of our own, outside the page, takes them from Chrome. The page never sees it.
+            match tokio::time::timeout(left() + MARGIN, self.load_files(&read)).await {
+                Ok(Err(error)) if is_replaced(&error) => {}
+                Ok(loaded) => loaded?,
+                Err(_) => {
+                    return Err(late(
+                        &format!("upload to {selector}, the page didn't take the files"),
+                        self.options.timeout,
+                    ));
+                }
+            }
+            if self.run("giveFiles", given.clone(), left()).await? == true {
+                return self.settle().await;
+            }
+            // The input was replaced meanwhile.
+            if left().is_zero() {
+                return Err(late(
+                    &format!("upload to {selector}, element was detached from the DOM"),
+                    self.options.timeout,
+                ));
+            }
+        }
+    }
+
+    async fn load_files(&self, paths: &[&Path]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let world = self.world().await?;
+        let carrier = self
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": "__direct.carrier()", "uniqueContextId": world }),
+            )
+            .await?;
+        let id = json!({ "objectId": carrier["result"]["objectId"] });
+        let files = json!({ "files": paths, "objectId": id["objectId"] });
+        self.send("DOM.setFileInputFiles", files).await?;
+        self.send("Runtime.releaseObject", id).await.map(drop)
     }
 
     /// Check a checkbox or radio button.
@@ -396,6 +804,31 @@ impl Page {
         Ok(string(&self.read(selector, "text", "").await?))
     }
 
+    /// The text of an element and of all it contains, hidden or not.
+    pub async fn text_content(&self, selector: &str) -> Result<String, Error> {
+        Ok(string(&self.read(selector, "content", "").await?))
+    }
+
+    /// The markup inside an element.
+    pub async fn inner_html(&self, selector: &str) -> Result<String, Error> {
+        Ok(string(&self.read(selector, "html", "").await?))
+    }
+
+    /// The selector of the field that `name` names: by its id, else by its name, else by its whole text.
+    pub async fn field(&self, name: &str) -> Result<String, Error> {
+        Ok(string(&self.act("field", json!({ "name": name })).await?))
+    }
+
+    /// Whether one of the elements has the focus.
+    pub async fn is_focused(&self, selector: &str) -> Result<bool, Error> {
+        Ok(self.act("focused", json!({ "selector": selector })).await? == true)
+    }
+
+    /// Whether a checkbox is neither checked nor unchecked.
+    pub async fn is_indeterminate(&self, selector: &str) -> Result<bool, Error> {
+        Ok(self.read(selector, "indeterminate", "").await? == true)
+    }
+
     /// The value of a field.
     pub async fn value(&self, selector: &str) -> Result<String, Error> {
         Ok(string(&self.read(selector, "value", "").await?))
@@ -422,6 +855,18 @@ impl Page {
         Ok(self.read(selector, "enabled", "").await? == true)
     }
 
+    /// Where the first element that matches now is, if it is there and has a place.
+    pub async fn bounding_box(&self, selector: &str) -> Result<Option<Rect>, Error> {
+        let rect = self.act("rect", json!({ "selector": selector })).await?;
+        let side = |name: &str| rect[name].as_f64().unwrap_or_default();
+        Ok(rect.is_object().then(|| Rect {
+            x: side("x"),
+            y: side("y"),
+            width: side("width"),
+            height: side("height"),
+        }))
+    }
+
     /// How many elements match now.
     pub async fn count(&self, selector: &str) -> Result<usize, Error> {
         let count = self.act("count", json!({ "selector": selector })).await?;
@@ -439,19 +884,15 @@ impl Page {
     }
 
     /// Run a script of the test in the page and await its value: an expression, or a function,
-    /// which is called with `argument`.
+    /// which is called with `argument`. The value is the one playwright-rs gives.
     pub async fn evaluate(&self, script: &str, argument: Option<&Value>) -> Result<Value, Error> {
-        let called = |argument: &Value| format!("({script})({argument})");
-        let source = argument.map_or_else(|| script.to_owned(), called);
-        let result = self.evaluate_source(&source).await?;
-        if result["type"] == "function" {
-            return Ok(self.evaluate_source(&called(&Value::Null)).await?["value"].take());
-        }
-        Ok(result["value"].clone())
-    }
-
-    async fn evaluate_source(&self, source: &str) -> Result<Value, Error> {
         let limit = self.options.timeout;
+        let source = format!(
+            "({})({}, {})",
+            include_str!("evaluate.js"),
+            Value::from(script),
+            argument.unwrap_or(&Value::Null)
+        );
         let evaluated = async {
             let world = self.tab.wait(|state| state.page_world.clone()).await?;
             self.send(
@@ -467,7 +908,7 @@ impl Page {
             .await
         };
         // Never run it again: a script may have acted before its document went away.
-        let mut reply = tokio::time::timeout(limit, evaluated)
+        let reply = tokio::time::timeout(limit, evaluated)
             .await
             .map_err(|_| late("evaluating a script", limit))?
             .map_err(|error| {
@@ -477,17 +918,72 @@ impl Page {
                             .into(),
                     );
                 }
-                match error {
-                    // Such as a value that refers to itself.
-                    Error::Protocol { message, .. } => Error::Script(message),
-                    error => error,
-                }
+                error
             })?;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
-        Ok(reply["result"].take())
+        let written = reply["result"]["value"].as_str().unwrap_or("null");
+        parse(written.as_bytes()).map_err(|error| Error::Script(error.to_string()))
     }
+
+    // --- The tab ----------------------------------------------------------------------------------
+
+    /// Run `script` in each later document of the tab, before its own scripts.
+    pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
+        self.set(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": script }),
+        )
+        .await
+    }
+
+    /// The size of the window, and how many pixels of the screen make one of its own.
+    pub async fn resize(&self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
+        self.ask(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
+                "screenWidth": width, "screenHeight": height,
+            }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The time zone that scripts see, such as `Europe/Madrid`.
+    pub async fn set_timezone(&self, zone: &str) -> Result<(), Error> {
+        self.set(
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": zone }),
+        )
+        .await
+    }
+
+    /// Cut the tab off from the network, or connect it again.
+    pub async fn set_offline(&self, offline: bool) -> Result<(), Error> {
+        self.set("Network.enable", json!({})).await?;
+        self.set(
+            "Network.emulateNetworkConditions",
+            json!({
+                "offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
+            }),
+        )
+        .await
+    }
+
+    /// Send these headers with every later request of the tab, in the place of the ones given before.
+    pub async fn set_extra_headers(&self, headers: &[(String, String)]) -> Result<(), Error> {
+        let headers: serde_json::Map<String, Value> = headers
+            .iter()
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect();
+        self.set("Network.enable", json!({})).await?;
+        let headers = json!({ "headers": headers });
+        self.set("Network.setExtraHTTPHeaders", headers).await
+    }
+
+    // --- What the page left -----------------------------------------------------------------------
 
     /// What the page wrote to its console since the context opened.
     pub fn console_messages(&self) -> Vec<ConsoleMessage> {
@@ -504,26 +1000,55 @@ impl Page {
         if !full {
             return self.capture(json!({})).await;
         }
-        let metrics = self.send("Page.getLayoutMetrics", json!({})).await?;
+        let metrics = self.ask("Page.getLayoutMetrics", json!({})).await?;
         self.capture_clip(&metrics["cssContentSize"]).await
     }
 
-    /// A PNG of one element.
+    /// A PNG of the window, or of the whole page, with one pixel for each of CSS, no caret and no
+    /// animation under way. Documents in frames keep theirs.
+    pub async fn still_screenshot(&self, full: bool) -> Result<Vec<u8>, Error> {
+        let still = self.act("still", json!({ "stops": true })).await?;
+        let shot = async {
+            let area = if full {
+                self.ask("Page.getLayoutMetrics", json!({})).await?["cssContentSize"].take()
+            } else {
+                still.clone()
+            };
+            self.capture(json!({
+                "captureBeyondViewport": full,
+                "clip": {
+                    "x": area["x"], "y": area["y"], "width": area["width"], "height": area["height"],
+                    "scale": still["scale"],
+                },
+            }))
+            .await
+        }
+        .await;
+        self.act("moving", json!({})).await?;
+        shot
+    }
+
+    /// A PNG of one element, with no caret.
     pub async fn screenshot_element(&self, selector: &str) -> Result<Vec<u8>, Error> {
-        let area = self.act("box", json!({ "selector": selector })).await?;
-        self.capture_clip(&area).await
+        self.act("still", json!({ "stops": false })).await?;
+        let shot = match self.act("box", json!({ "selector": selector })).await {
+            Ok(area) => self.capture_clip(&area).await,
+            Err(error) => Err(error),
+        };
+        self.act("moving", json!({})).await?;
+        shot
     }
 
     async fn capture_clip(&self, area: &Value) -> Result<Vec<u8>, Error> {
         // Whole pixels, as Playwright cuts them.
         let edge = |at: &str| area[at].as_f64().unwrap_or_default();
-        let (x, y) = (edge("x").floor(), edge("y").floor());
+        let (x, y) = ((edge("x") + 1e-3).floor(), (edge("y") + 1e-3).floor());
         let (right, bottom) = (
-            (edge("x") + edge("width")).ceil(),
-            (edge("y") + edge("height")).ceil(),
+            (edge("x") + edge("width") - 1e-3).ceil(),
+            (edge("y") + edge("height") - 1e-3).ceil(),
         );
         self.capture(json!({
-            "captureBeyondViewport": true,
+            "captureBeyondViewport": area["fits"] != true,
             "clip": { "x": x, "y": y, "width": right - x, "height": bottom - y, "scale": 1 },
         }))
         .await
@@ -620,9 +1145,15 @@ fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// The buttons and links whose accessible name contains `text`.
+/// The buttons and links whose accessible name contains `text`, as Playwright's
+/// `getByRole('button', { name }).or(getByRole('link', { name }))` writes them.
 fn named(text: &str) -> String {
-    format!("button-or-link={}", Value::from(text))
+    let name = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let link = format!("internal:role=link[name=\"{name}\"i]");
+    format!(
+        "internal:role=button[name=\"{name}\"i] >> internal:or={}",
+        Value::from(link)
+    )
 }
 
 fn string(value: &Value) -> String {
