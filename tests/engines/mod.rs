@@ -712,6 +712,11 @@ impl Tab {
                     "back" => page.go_back(None).await.map(|_| none())?,
                     "forward" => page.go_forward(None).await.map(|_| none())?,
                     "reload" => page.reload(None).await.map(|_| none())?,
+                    "resize" => {
+                        let (width, height) = size(&to);
+                        let size = pw::protocol::Viewport { width, height };
+                        page.set_viewport_size(size).await.map(|()| none())?
+                    }
                     "navigation-limit" => {
                         let limit = to.parse().unwrap();
                         page.set_default_navigation_timeout(limit).await;
@@ -791,6 +796,10 @@ impl Tab {
                             _ => click.force = true,
                         }
                         tab.click_with(target, &click).await.map(|()| none())?
+                    }
+                    "resize" => {
+                        let (width, height) = size(target);
+                        tab.resize(width, height, 1.0).await.map(|()| none())?
                     }
                     "back" => tab.back().await.map(|()| none())?,
                     "navigation-limit" => {
@@ -944,6 +953,12 @@ impl Tab {
                 .collect(),
         }
     }
+}
+
+/// `800x600`
+fn size(step: &str) -> (u32, u32) {
+    let (width, height) = step.split_once('x').unwrap();
+    (width.parse().unwrap(), height.parse().unwrap())
 }
 
 /// A field and the files for it, from `field|one, other`. They are in a folder with some files.

@@ -119,6 +119,19 @@ async fn a_step_before_the_first_page() {
     page.assert_path("/").await.unwrap();
 }
 
+/// Before it goes anywhere, a tab has the size that it will have.
+#[tokio::test]
+async fn the_size_of_the_first_document() {
+    let server = Server::start(1);
+    let mut sizes = Vec::new();
+    for engine in [Engine::Playwright, Engine::Direct] {
+        let tab = Tab::open(engine, &server.url, Limits::default()).await;
+        sizes.push(tab.script(engines::differences::SIZE).await.unwrap());
+        tab.close().await;
+    }
+    assert_eq!(sizes[0], sizes[1]);
+}
+
 /// Counts how a case ends when it runs often: `ENGINES_CASE="moves for a while" ENGINES_TIMES=100`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]

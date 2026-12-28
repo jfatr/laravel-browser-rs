@@ -136,6 +136,8 @@ impl Ready {
 pub struct Page {
     browser: Browser,
     session: String,
+    /// The number of its window.
+    window: Value,
     tab: Arc<Tab>,
     options: ContextOptions,
     /// How long a navigation that names no limit waits.
@@ -172,12 +174,14 @@ impl Page {
     pub(super) const fn new(
         browser: Browser,
         session: String,
+        window: Value,
         tab: Arc<Tab>,
         options: ContextOptions,
     ) -> Self {
         Self {
             browser,
             session,
+            window,
             tab,
             navigation_timeout: Mutex::new(options.timeout),
             options,
@@ -902,17 +906,12 @@ impl Page {
         .map(drop)
     }
 
-    /// The size of the window, and how many pixels of the screen make one of its own.
+    /// The size of the window and of its screen, and how many pixels of the screen make one of its own.
     pub async fn resize(&self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
-        self.send(
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
-                "screenWidth": width, "screenHeight": height,
-            }),
-        )
-        .await
-        .map(drop)
+        let [bounds, metrics] = size(&self.window, width, height, scale)
+            .map(|(method, params)| self.send(method, params));
+        bounds.await?;
+        metrics.await.map(drop)
     }
 
     /// The time zone that scripts see, such as `Europe/Madrid`.
@@ -1102,6 +1101,30 @@ impl Page {
         )
         .await
     }
+}
+
+/// The commands that give a window its size. As Playwright's do, they change the window itself, which is what
+/// `outerWidth` says, and make the screen as large, always in landscape.
+pub(super) fn size(
+    window: &Value,
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> [(&'static str, Value); 2] {
+    [
+        (
+            "Browser.setWindowBounds",
+            json!({ "windowId": window, "bounds": { "width": width, "height": height } }),
+        ),
+        (
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
+                "screenWidth": width, "screenHeight": height,
+                "screenOrientation": { "angle": 0, "type": "landscapePrimary" },
+            }),
+        ),
+    ]
 }
 
 fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {

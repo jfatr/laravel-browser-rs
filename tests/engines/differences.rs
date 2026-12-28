@@ -12,6 +12,15 @@ pub const LIMITS: Limits = Limits {
 const LOG: &str = "<p id=log></p><script>const log = text => document.getElementById('log').textContent += text + ' ';\
     addEventListener('click', event => log('click:' + (event.target.id || event.target.localName)), true)</script>";
 
+/// All that a page can read of the size of its window and of the screen, with an event when it changes.
+macro_rules! size {
+    () => {
+        "JSON.stringify([innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.height, screen.availWidth, screen.availHeight, screen.availLeft, screen.availTop, screenX, screenY, devicePixelRatio, screen.orientation.type, screen.orientation.angle, visualViewport.width, visualViewport.height, visualViewport.scale, document.documentElement.clientWidth, matchMedia(`(device-width: ${innerWidth}px)`).matches, matchMedia('(orientation: portrait)').matches])"
+    };
+}
+
+pub const SIZE: &str = size!();
+
 pub type Case = (&'static str, &'static str, &'static str);
 
 /// A name, the page, and the steps: one a line, and the first that fails ends the case. `@NL@` is a line break.
@@ -588,6 +597,33 @@ pub const CASES: &[Case] = &[
         "picture of a page scrolled down",
         "<div style='height:2000px;background:linear-gradient(red,blue)'>A</div>",
         "script scrollTo(0, 500)\npicture window",
+    ),
+    (
+        "size of the window",
+        "<script>log([innerWidth, outerWidth, outerHeight, screen.width, screen.availHeight])</script>",
+        concat!("script ", size!()),
+    ),
+    (
+        "size of the window once it changes",
+        "<script>addEventListener('resize', () => log([innerWidth, innerHeight, outerWidth, outerHeight, screen.width]))</script>",
+        concat!(
+            "resize 1728x1117\nscript ",
+            size!(),
+            "\nresize 500x900\nscript ",
+            size!(),
+            "\nresize 500x900\nresize 1280x720\nscript ",
+            size!()
+        ),
+    ),
+    (
+        "size of the window in the pages that follow",
+        "",
+        concat!(
+            "resize 500x900\ngo /about\nscript ",
+            size!(),
+            "\nreload\nscript ",
+            size!()
+        ),
     ),
     ("wrong path", "<p>A</p>", "path /elsewhere"),
     (

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::Error;
 use super::chrome::{Browser, Chrome};
-use super::page::Page;
+use super::page::{self, Page};
 use super::tab::{SCRIPT, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
@@ -135,8 +135,17 @@ impl Context {
         let tab = Arc::new(Tab::new(&target));
         chrome.add_tab(&session, Arc::clone(&tab));
 
+        let window = chrome
+            .call(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": target }),
+            )
+            .await?;
+        let window = window["windowId"].clone();
         let (width, height) = options.viewport;
         let mut last = None;
+        let size = page::size(&window, width, height, 1.0);
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
@@ -152,18 +161,17 @@ impl Context {
                 "Emulation.setFocusEmulationEnabled",
                 json!({ "enabled": true }),
             ),
-            (
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
-            ),
-        ] {
+        ]
+        .into_iter()
+        .chain(size)
+        {
             last = Some(chrome.send(Some(&session), method, params));
         }
         if let Some(last) = last {
             last.await?;
         }
         Ok(Self {
-            page: Page::new(browser.clone(), session, tab, options),
+            page: Page::new(browser.clone(), session, window, tab, options),
             browser,
             id,
             base_url: base_url.trim_end_matches('/').to_owned(),
