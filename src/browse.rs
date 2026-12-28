@@ -257,8 +257,10 @@ pub(crate) fn valid_case(id: &str) -> bool {
 // Chromium follows redirects outside Playwright's route handler. A per-context
 // loopback listener checks each hop and never places the ID in the browser.
 // It may start before its test is known, and refuses every request until then.
+/// A local proxy that marks the requests to one server as those of one test case, and refuses the
+/// rest. [`Browse::connect_case`] has its own. It stops when dropped.
 #[derive(Debug)]
-pub(crate) struct CaseProxy {
+pub struct CaseProxy {
     url: String,
     case: Arc<OnceLock<(reqwest::Url, String)>>,
     task: tokio::task::JoinHandle<()>,
@@ -288,11 +290,26 @@ fn case_origin(url: &str) -> reqwest::Url {
 const CASE_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl CaseProxy {
-    pub(crate) async fn start() -> Self {
+    /// Start a proxy for the requests of the test `id` to the local server at `base`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `base` isn't a local HTTP server or `id` isn't a case's.
+    pub async fn start(base: &str, id: &str) -> Self {
+        assert!(valid_case(id), "invalid case identifier");
+        let origin = case_origin(base);
+        let proxy = Self::ahead().await;
+        proxy.serve(origin, id.to_owned());
+        proxy
+    }
+
+    /// Start a proxy whose test comes later, with [`CaseProxy::serve`].
+    pub(crate) async fn ahead() -> Self {
         Self::start_with(CASE_PROXY_TIMEOUT).await
     }
 
-    pub(crate) fn url(&self) -> &str {
+    /// The proxy's own URL.
+    pub fn url(&self) -> &str {
         &self.url
     }
 

@@ -12,6 +12,8 @@ mod bridge;
 mod browse;
 mod compile_cache;
 mod coverage;
+#[cfg(all(feature = "direct-chrome", unix))]
+pub mod direct;
 mod driver;
 mod error;
 mod fake_disk;
@@ -27,7 +29,7 @@ mod shared;
 mod warm;
 pub use shared::SharedChromium;
 
-pub use self::browse::{Browse, BrowsesFrontend};
+pub use self::browse::{Browse, BrowsesFrontend, CaseProxy};
 pub use self::error::Error;
 pub use self::frontend::Frontend;
 pub use self::lane::HEADER as LANE_HEADER;

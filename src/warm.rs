@@ -154,7 +154,7 @@ async fn create(kind: Kind) -> Result<Opened, Error> {
     let (context, proxy) = match kind {
         Kind::Plain => (browser.new_context().await?, None),
         Kind::Case => {
-            let proxy = CaseProxy::start().await;
+            let proxy = CaseProxy::ahead().await;
             let options = BrowserContextOptions::builder()
                 .proxy(ProxySettings::new(proxy.url().to_owned()).bypass("<-loopback>"))
                 .build();

@@ -1,0 +1,128 @@
+<?php
+// The pages that both browser engines and Pest Browser visit: `php -S 127.0.0.1:0 router.php`.
+declare(strict_types=1);
+
+$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$text = static fn (mixed $value): string => htmlspecialchars((string) $value, ENT_QUOTES);
+$page = static function (string $title, string $body) use ($text): void {
+    header('Content-Type: text/html; charset=UTF-8');
+    echo '<!doctype html><html lang="en"><head><title>', $text($title), '</title><link rel="icon" href="data:,">',
+        '<style>body{font:16px sans-serif;margin:20px}[hidden]{display:none}</style></head><body>', $body, '</body></html>';
+};
+$redirect = static function (string $to): void {
+    header("Location: {$to}", true, 302);
+};
+
+switch ($path) {
+    case '/':
+        $page('Home', <<<'HTML'
+            <button type="button" id="submit-btn" onclick="document.getElementById('result').textContent='Button Pressed'">Submit</button>
+            <div id="result"></div>
+            <a href="/about">About Us</a>
+            HTML);
+        break;
+    case '/about':
+        $page('About', '<h1>About Page</h1><a href="/">Home</a>');
+        break;
+    case '/form':
+        $page('Form', <<<'HTML'
+            <h1>New report</h1>
+            <form method="post" action="/reports">
+              <label for="name">Name</label> <input id="name" name="name">
+              <label>Notes <textarea id="notes" name="notes"></textarea></label>
+              <select id="lang" name="lang"><option value="es">Spanish</option><option value="en">English</option></select>
+              <label><input id="urgent" name="urgent" type="checkbox" value="1"> Urgent</label>
+              <label><input id="copy" name="copy" type="checkbox" value="1" checked> Copy</label>
+              <input name="side" type="radio" value="L"> <input name="side" type="radio" value="R">
+              <button>Save report</button>
+            </form>
+            HTML);
+        break;
+    case '/reports':
+        $fields = array_map(static fn (string $name): string => $name.'='.($_POST[$name] ?? '-'), ['name', 'notes', 'lang', 'urgent', 'copy', 'side']);
+        $page('Saved', '<h1>Report saved</h1><p id="fields">'.$text(implode(';', $fields)).'</p>');
+        break;
+    case '/list':
+        $page('List', <<<'HTML'
+            <button id="add">Add row</button> <button id="clear" disabled>Clear</button>
+            <p id="status">Loading</p><ul id="rows"></ul><p id="empty">No rows</p>
+            <script>
+              const [add, clear, rows, empty, status] = ['add', 'clear', 'rows', 'empty', 'status'].map(id => document.getElementById(id));
+              const update = () => { clear.disabled = rows.children.length === 0; empty.hidden = rows.children.length > 0 };
+              add.onclick = () => setTimeout(() => {
+                rows.insertAdjacentHTML('beforeend', `<li>Row ${rows.children.length + 1} <button>Remove</button></li>`); update();
+              }, 10);
+              clear.onclick = () => { rows.replaceChildren(); update() };
+              rows.onclick = event => { event.target.closest('li').remove(); update() };
+              setTimeout(() => status.textContent = 'Ready', 30);
+            </script>
+            HTML);
+        break;
+    case '/late':
+        $page('Late', <<<'HTML'
+            <p id="state">waiting</p>
+            <script>
+              setTimeout(() => {
+                document.body.insertAdjacentHTML('beforeend', '<button id="late" disabled>Continue</button>');
+                const late = document.getElementById('late');
+                late.onclick = () => document.getElementById('state').textContent = 'continued';
+                setTimeout(() => late.disabled = false, 40);
+              }, 40);
+            </script>
+            HTML);
+        break;
+    case '/login':
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (($_POST['password'] ?? '') !== 'secret') {
+                $redirect('/login?failed=1');
+                break;
+            }
+            setcookie('user', (string) $_POST['email'], ['path' => '/', 'httponly' => true, 'samesite' => 'Lax']);
+            $redirect('/dashboard?welcome=1');
+            break;
+        }
+        $page('Sign in', (isset($_GET['failed']) ? '<p role="alert">Wrong password</p>' : '').<<<'HTML'
+            <form method="post"><input name="email" type="email" aria-label="Email"><input name="password" type="password" aria-label="Password"><button>Sign in</button></form>
+            HTML);
+        break;
+    case '/dashboard':
+        if (! isset($_COOKIE['user'])) {
+            $redirect('/login');
+            break;
+        }
+        $page('Dashboard', '<h1>Hello '.$text($_COOKIE['user']).'</h1><nav><a href="/list">Rows</a> <a href="/logout">Sign out</a></nav>');
+        break;
+    case '/logout':
+        setcookie('user', '', ['expires' => 1, 'path' => '/']);
+        $redirect('/login');
+        break;
+    case '/console':
+        $page('Console', '<button id="break">Break</button><script>console.log("loaded", 1); console.error("bad thing"); document.getElementById("break").onclick = () => { throw new Error("broken button") }</script>');
+        break;
+    case '/redirects':
+        $page('Moving', '<p>Moving</p><script>location.href = "/about?from=script"</script>');
+        break;
+    case '/slow':
+        usleep((int) ($_GET['ms'] ?? 0) * 1000);
+        $page('Slow', '<p>Slow page</p>');
+        break;
+    case '/nothing':
+        http_response_code(204);
+        break;
+    case '/file':
+        header('Content-Disposition: attachment; filename="report.txt"');
+        header('Content-Type: text/plain');
+        echo 'report';
+        break;
+    case '/upload':
+        $file = $_FILES['f'];
+        $page('Uploaded', '<p id="got">'.$text(implode(' ', [$file['name'], $file['type'], $file['size'], file_get_contents($file['tmp_name'])])).'</p>');
+        break;
+    case '/html':
+        // The body of a scenario that tests/engines.rs holds itself.
+        $page('Scenario', $_GET['body'] ?? '');
+        break;
+    default:
+        http_response_code(404);
+        $page('Not found', '<h1>Not found</h1>');
+}
