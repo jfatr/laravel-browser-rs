@@ -119,6 +119,28 @@ async fn a_step_before_the_first_page() {
     page.assert_path("/").await.unwrap();
 }
 
+/// A tab that something still holds when its test ends goes nowhere, as Playwright's.
+#[tokio::test]
+async fn a_closed_context_takes_no_more_steps() {
+    use laravel_browser::direct::{Browser, Error};
+    let server = Server::start(1);
+    let browser = Browser::shared().unwrap();
+    let (first, second) = (
+        browser.context(&server.url).await.unwrap(),
+        browser.context(&server.url).await.unwrap(),
+    );
+    first.visit("/about").await.unwrap();
+    first.close();
+    first.close();
+    let went = first.page().goto("about:blank").await;
+    assert!(matches!(went, Err(Error::Closed(_))), "{went:?}");
+    let read = first.page().evaluate("1", None).await;
+    assert!(matches!(read, Err(Error::Closed(_))), "{read:?}");
+    assert!(first.page().text("h1").await.is_err());
+    assert!(first.cookies().await.is_err());
+    second.visit("/about").await.unwrap();
+}
+
 /// Before it goes anywhere, a tab has the size that it will have.
 #[tokio::test]
 async fn the_size_of_the_first_document() {

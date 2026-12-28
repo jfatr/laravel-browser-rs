@@ -465,7 +465,11 @@ pub const CASES: &[Case] = &[
     ("unknown: capture", "<p>A</p>", "hidden *css=i >> b"),
     ("unknown: end of a comment", "<p>A</p>", "hidden -->b"),
     ("unknown: no letter", "<p>A</p>", "hidden .a\\0"),
-    ("unknown: a sign that is escaped", "<p>A</p>", "hidden p, .\\-"),
+    (
+        "unknown: a sign that is escaped",
+        "<p>A</p>",
+        "hidden p, .\\-",
+    ),
     (
         "unknown: no letter in a text",
         "<p>A</p>",

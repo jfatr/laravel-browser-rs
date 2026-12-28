@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -110,6 +111,7 @@ pub struct Context {
     id: String,
     base_url: String,
     page: Page,
+    is_closed: AtomicBool,
 }
 
 impl Context {
@@ -175,6 +177,7 @@ impl Context {
             browser,
             id,
             base_url: base_url.trim_end_matches('/').to_owned(),
+            is_closed: AtomicBool::new(false),
         })
     }
 
@@ -184,6 +187,23 @@ impl Context {
             .goto(&format!("{}{path}", self.base_url))
             .await
             .map(|()| &self.page)
+    }
+
+    /// Close the tab and forget the cookies and the storage now, whoever still has the context. Every later step
+    /// is an [`Error::Closed`].
+    pub fn close(&self) {
+        if self.is_closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let chrome = &self.browser.chrome;
+        chrome.remove_tab(self.page.session());
+        self.page.closed();
+        // Nobody waits for the answer: the next test has a context of its own.
+        drop(chrome.send(
+            None,
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": self.id }),
+        ));
     }
 
     /// The context's tab.
@@ -435,15 +455,7 @@ async fn attach(chrome: &Chrome, context: &str) -> Result<(String, String), Erro
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let chrome = &self.browser.chrome;
-        chrome.remove_tab(self.page.session());
-        self.page.closed();
-        // Nobody waits for the answer: the next test has a context of its own.
-        drop(chrome.send(
-            None,
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": self.id }),
-        ));
+        self.close();
     }
 }
 
