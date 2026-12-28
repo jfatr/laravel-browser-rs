@@ -377,6 +377,23 @@ async fn repeat_a_case() {
     }
 }
 
+/// A process that keeps one processor busy until this goes, also when the test panics.
+struct Busy(std::process::Child);
+
+impl Busy {
+    fn start() -> Self {
+        let mut busy = std::process::Command::new("/bin/sh");
+        Self(busy.args(["-c", "while :; do :; done"]).spawn().unwrap())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// How long a text that comes late takes to be seen, with other work on the machine:
 /// `LATE_PAGE=rows LATE_RUNS=100 LATE_WORKERS=4 LATE_LOAD=8`. `LATE_LOAD` is how many processes keep it busy.
 /// A page can be a script too, `LATE_PAGE=/path/of/one.js`, such as a framework with what it renders.
@@ -392,12 +409,7 @@ async fn a_text_that_comes_late() {
     let (runs, workers) = (read("LATE_RUNS", 100), read("LATE_WORKERS", 4));
     let pages = std::env::var("LATE_PAGE").unwrap_or_else(|_| "rows,tree,request,timer".into());
     let server = &Server::start(workers.max(2));
-    let mut load: Vec<_> = (0..read("LATE_LOAD", 0))
-        .map(|_| {
-            let mut busy = std::process::Command::new("/bin/sh");
-            busy.args(["-c", "while :; do :; done"]).spawn().unwrap()
-        })
-        .collect();
+    let _load: Vec<_> = (0..read("LATE_LOAD", 0)).map(|_| Busy::start()).collect();
     for page in pages.split(',') {
         for engine in [Engine::Playwright, Engine::Direct] {
             let mut took: Vec<(bool, f64, f64)> = futures_util::stream::iter(0..runs)
@@ -437,9 +449,5 @@ async fn a_text_that_comes_late() {
                 rendered[rendered.len() - 1],
             );
         }
-    }
-    for busy in &mut load {
-        busy.kill().unwrap();
-        busy.wait().unwrap();
     }
 }

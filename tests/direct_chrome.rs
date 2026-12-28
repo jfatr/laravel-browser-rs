@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use laravel_browser::direct::{Browser, Context, ContextOptions, Error, LaunchOptions, Ready};
+use laravel_browser::direct::{
+    Browser, Context, ContextOptions, Device, Error, LaunchOptions, Ready,
+};
 
 /// The limit of each step, and the time after which one counts as hung.
 const LIMIT: Duration = Duration::from_secs(1);
@@ -61,7 +63,7 @@ fn browser_process(mark: &str) -> u32 {
 }
 
 /// How many processes of pages the browser has, directly or through another process.
-fn renderers(browser: u32) -> usize {
+fn renderers(browser: u32) -> Vec<u32> {
     let all = processes();
     let mut family = vec![browser];
     let mut at = 0;
@@ -75,7 +77,8 @@ fn renderers(browser: u32) -> usize {
     }
     all.iter()
         .filter(|(pid, _, command)| family.contains(pid) && command.contains("--type=renderer"))
-        .count()
+        .map(|(pid, ..)| *pid)
+        .collect()
 }
 
 fn signal(name: &str, process: u32) {
@@ -170,17 +173,17 @@ async fn a_context_that_fails_to_open_leaves_nothing() {
     drop(open(&browser).await);
     let process = browser_process(&mark);
     tokio::time::sleep(LIMIT).await;
-    let before = renderers(process);
+    let before = renderers(process).len();
     for _ in 0..4 {
         let mut options = ContextOptions::default();
         options.viewport.0 = u32::MAX;
         assert!(browser.context_with("", options).await.is_err());
     }
     let started = Instant::now();
-    let mut left = renderers(process);
+    let mut left = renderers(process).len();
     while left > before && started.elapsed() < HUNG {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        left = renderers(process);
+        left = renderers(process).len();
     }
     assert!(left <= before, "{left} pages, and {before} before");
 }
@@ -192,16 +195,16 @@ async fn a_context_whose_opening_is_dropped_leaves_nothing() {
     drop(open(&browser).await);
     let process = browser_process(&mark);
     tokio::time::sleep(LIMIT).await;
-    let before = renderers(process);
+    let before = renderers(process).len();
     for turn in 0..40 {
         let opening = browser.context("");
         let _ = tokio::time::timeout(Duration::from_millis(turn), opening).await;
     }
     let started = Instant::now();
-    let mut left = renderers(process);
+    let mut left = renderers(process).len();
     while left > before && started.elapsed() < HUNG {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        left = renderers(process);
+        left = renderers(process).len();
     }
     assert!(left <= before, "{left} pages, and {before} before");
 }
@@ -523,5 +526,554 @@ async fn a_reload_after_a_page_that_took_too_long_loads() {
         assert!(matches!(late, Err(Error::Timeout(_))), "{late:?}");
         page.set_navigation_timeout(limit);
         page.reload().await.unwrap();
+    }
+}
+
+/// The size is of the window, and the device stays: a phone still reads the page's `viewport`.
+#[tokio::test]
+async fn a_phone_that_changes_its_size_is_still_a_phone() {
+    let (browser, _) = launch("phone", &[]);
+    let mut options = ContextOptions::default();
+    options.viewport = (375, 812);
+    options.device = Some(Device {
+        scale: 3.0,
+        is_mobile: true,
+        has_touch: true,
+    });
+    let context = browser.context_with("", options).await.unwrap();
+    let page = context.page();
+    page.goto("data:text/html,<meta name=viewport content='width=500'><p>A</p>")
+        .await
+        .unwrap();
+    let width = "document.documentElement.clientWidth";
+    assert_eq!(page.evaluate(width, None).await.unwrap(), 500);
+    page.resize(812, 375, 3.0).await.unwrap();
+    assert_eq!(page.evaluate(width, None).await.unwrap(), 500);
+}
+
+/// Playwright aborts the function in the page when its wait ends.
+#[tokio::test]
+async fn a_function_runs_no_more_once_its_wait_is_over() {
+    let (browser, _) = launch("function", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<p>A</p>").await.unwrap();
+    let asked = "() => { window.asked = (window.asked ?? 0) + 1; return false }";
+    let waited = page.wait_for_function(asked).await;
+    assert!(matches!(waited, Err(Error::Timeout(_))), "{waited:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = page.evaluate("window.asked", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = page.evaluate("window.asked", None).await.unwrap();
+    assert_eq!(before, after);
+}
+
+/// The page takes the wait only once it is over, and has to hear that nobody waits any more.
+#[tokio::test]
+async fn a_function_that_a_busy_page_gets_late_runs_no_more() {
+    let (browser, _) = launch("function-late", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<p>A</p>").await.unwrap();
+    let busy = "setTimeout(() => { for (const end = performance.now() + 1500; performance.now() < end;); }, 0)";
+    page.evaluate(busy, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Its own clock begins when the page takes it, so that alone would go on for another second.
+    let asked = "() => { window.asked = (window.asked ?? 0) + 1; return false }";
+    let waited = page.wait_for_function(asked).await;
+    assert!(matches!(waited, Err(Error::Timeout(_))), "{waited:?}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let before = page.evaluate("window.asked ?? 0", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = page.evaluate("window.asked ?? 0", None).await.unwrap();
+    assert_eq!(before, after);
+}
+
+/// A picture has one limit with the wait for its element, which comes late in a page that then takes long for
+/// each of its drawings. The page moves again after it.
+#[tokio::test]
+async fn a_picture_has_one_limit_for_all_its_parts() {
+    let (browser, _) = launch("picture", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(
+        "data:text/html,<p id=a hidden>A</p><script>setTimeout(() => { a.hidden = false; \
+         const slow = () => { for (const end = performance.now() + 120; performance.now() < end;); requestAnimationFrame(slow) }; \
+         requestAnimationFrame(slow) }, 600)</script>",
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let shot = page.screenshot_element("#a").await;
+    let took = started.elapsed();
+    let shot = shot.map(|picture| picture.len());
+    assert!(matches!(shot, Err(Error::Timeout(_))), "{shot:?}");
+    assert!(took < 2 * LIMIT, "{took:?}");
+    let caret = "getComputedStyle(document.body).caretColor";
+    let caret = page.evaluate(caret, None).await.unwrap();
+    assert_ne!(caret, "rgba(0, 0, 0, 0)");
+}
+
+/// What says whether it is the URL may ask the page for more. In a thread of its own, which a lock would stop.
+#[test]
+fn the_page_can_be_read_while_it_waits_for_a_url() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (browser, _) = launch("url", &[]);
+            let context = open(&browser).await;
+            let page = context.page();
+            page.goto("data:text/html,<p>A</p>").await.unwrap();
+            let waited = page.wait_for_url(|url| page.url() == url).await;
+            let _ = sender.send(waited);
+        });
+    });
+    let waited = receiver.recv_timeout(HUNG);
+    waited.expect("the wait never ends").unwrap();
+}
+
+/// Also once the browser ended the session, when it no longer knows the tab.
+#[tokio::test]
+async fn a_step_long_after_its_context_closed_says_so() {
+    let (browser, _) = launch("closed", &[]);
+    let context = open(&browser).await;
+    context.close();
+    tokio::time::sleep(LIMIT).await;
+    let page = context.page();
+    let went = page.goto("about:blank").await;
+    assert!(matches!(went, Err(Error::Closed(_))), "{went:?}");
+    let held = page.hold_key("Shift").await;
+    assert!(matches!(held, Err(Error::Closed(_))), "{held:?}");
+}
+
+/// Every caller waits for the browser, also when another one asked it to close the context.
+#[tokio::test]
+async fn waiting_for_a_context_that_is_closing_waits_for_the_browser() {
+    let (browser, mark) = launch("closing", &[]);
+    let context = open(&browser).await;
+    let process = browser_process(&mark);
+    signal("-STOP", process);
+    context.close();
+    let closed = tokio::time::timeout(LIMIT, context.close_and_wait()).await;
+    signal("-CONT", process);
+    assert!(closed.is_err(), "{closed:?} from a browser that is stopped");
+}
+
+/// A server whose pages `answer` gives, from the path and with the time it takes. Gives its port.
+fn serve(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> u16 {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let answer = std::sync::Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let answer = std::sync::Arc::clone(&answer);
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let mut asked = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut asked);
+                let body = answer(asked.split(' ').nth(1).unwrap_or_default());
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                let length = body.len();
+                let _ = write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{body}");
+            });
+        }
+    });
+    port
+}
+
+/// The page was quiet for long enough before its frame was, and asks for something meanwhile. Playwright
+/// forgets that quiet time, so its wait goes on until the page has what it asked for.
+#[tokio::test]
+async fn a_quiet_network_is_quiet_in_every_frame_at_once() {
+    let is_answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answered = std::sync::Arc::clone(&is_answered);
+    let port = serve(move |path| {
+        match path {
+        "/" => "<iframe src=/frame></iframe><script>setTimeout(() => fetch('/slow'), 700)</script>".into(),
+        "/frame" => "<script>(async () => { for (let at = 0; at < 3; at++) await (await fetch('/short')).text() })()</script>".into(),
+        "/short" => {
+            std::thread::sleep(Duration::from_millis(300));
+            String::new()
+        }
+        "/slow" => {
+            std::thread::sleep(Duration::from_secs(3));
+            answered.store(true, std::sync::atomic::Ordering::Relaxed);
+            String::new()
+        }
+        _ => String::new(),
+    }
+    });
+    let (browser, _) = launch("quiet", &[]);
+    let mut options = ContextOptions::default();
+    options.follows_network = true;
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context_with(&base, options).await.unwrap();
+    let page = context.visit("/").await.unwrap();
+    page.wait_until(Ready::NetworkIdle).await.unwrap();
+    let is_answered = is_answered.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(is_answered, "the page still waits for an answer");
+}
+
+/// Playwright counts the requests of a frame of another site too, which has a process of its own.
+#[tokio::test]
+async fn a_quiet_network_is_quiet_in_a_frame_of_another_site() {
+    let is_answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answered = std::sync::Arc::clone(&is_answered);
+    let port = serve(move |path| match path.split_once('?') {
+        Some(("/", port)) => format!("<iframe src='http://localhost:{port}/frame'></iframe>"),
+        None if path == "/frame" => "<script>fetch('/slow')</script>".into(),
+        None if path == "/slow" => {
+            std::thread::sleep(Duration::from_secs(3));
+            answered.store(true, std::sync::atomic::Ordering::Relaxed);
+            String::new()
+        }
+        _ => String::new(),
+    });
+    let (browser, _) = launch("far", &["--site-per-process"]);
+    let mut options = ContextOptions::default();
+    options.follows_network = true;
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context_with(&base, options).await.unwrap();
+    let page = context.visit(&format!("/?{port}")).await.unwrap();
+    page.wait_until(Ready::NetworkIdle).await.unwrap();
+    let is_answered = is_answered.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(is_answered, "the frame still waits for an answer");
+}
+
+/// As Playwright's `evaluate` in each frame, which awaits what the script gives.
+#[tokio::test]
+async fn a_script_for_every_frame_that_rejects_later_is_an_error() {
+    let (browser, _) = launch("everywhere", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<p>A</p>").await.unwrap();
+    let late = "new Promise((_, reject) => setTimeout(() => reject(new Error('broken')), 50))";
+    let ran = page.evaluate_everywhere(late).await;
+    assert!(matches!(ran, Err(Error::Script(_))), "{ran:?}");
+}
+
+/// Playwright writes the flags of an expression and the bytes of a buffer.
+#[tokio::test]
+async fn values_that_differ_are_written_differently() {
+    let (browser, _) = launch("typed", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<p>A</p>").await.unwrap();
+    for (one, other) in [
+        ("/x/i", "/x/g"),
+        ("new Uint8Array([1]).buffer", "new Uint8Array([2]).buffer"),
+    ] {
+        let written = page.evaluate_typed(one).await.unwrap();
+        let different = page.evaluate_typed(other).await.unwrap();
+        assert_ne!(written, different, "{one} and {other}");
+    }
+}
+
+/// The context outlives its tab, as in Playwright.
+#[tokio::test]
+async fn a_context_whose_tab_is_gone_still_has_its_cookies() {
+    let (browser, mark) = launch("tabless", &[]);
+    let port = serve(|_| "<p>A</p>".into());
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context(&base).await.unwrap();
+    context.visit("/").await.unwrap();
+    context.set_cookie("a", "b").await.unwrap();
+    let page = context.page();
+    for process in renderers(browser_process(&mark)) {
+        signal("-KILL", process);
+    }
+    let gone = page.wait_for_function("false").await;
+    assert!(matches!(gone, Err(Error::Closed(_))), "{gone:?}");
+    assert_eq!(context.cookies().await.unwrap().len(), 1);
+    context.close();
+    let read = context.cookies().await;
+    assert!(matches!(read, Err(Error::Closed(_))), "{read:?}");
+    let state = context.storage_state().await;
+    assert!(matches!(state, Err(Error::Closed(_))), "{state:?}");
+}
+
+/// Open a page that counts its requests.
+async fn counted(browser: &Browser, port: u16, path: &str) -> (Context, Result<(), Error>) {
+    let mut options = ContextOptions::default();
+    options.follows_network = true;
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context_with(&base, options).await.unwrap();
+    let page = context.visit(path).await.unwrap();
+    page.set_timeout(Duration::from_secs(5));
+    let waited = page.wait_until(Ready::NetworkIdle).await;
+    (context, waited)
+}
+
+/// A worker's requests are of the frame that it is in.
+#[tokio::test]
+async fn a_quiet_network_is_quiet_in_the_workers() {
+    let is_answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answered = std::sync::Arc::clone(&is_answered);
+    let port = serve(move |path| match path {
+        "/" => {
+            let script = "URL.createObjectURL(new Blob([`fetch('${location.origin}/slow')`]))";
+            format!("<script>new Worker({script})</script>")
+        }
+        "/slow" => {
+            std::thread::sleep(Duration::from_secs(2));
+            answered.store(true, std::sync::atomic::Ordering::Relaxed);
+            String::new()
+        }
+        _ => String::new(),
+    });
+    let (browser, _) = launch("worker", &[]);
+    let (_context, waited) = counted(&browser, port, "/").await;
+    waited.unwrap();
+    let is_answered = is_answered.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(is_answered, "the worker still waits for an answer");
+}
+
+/// What one session began and another one ended, and what went with its frame, is waited for no more.
+#[tokio::test]
+async fn a_network_gets_quiet_whoever_ends_a_request() {
+    let is_answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answered = std::sync::Arc::clone(&is_answered);
+    let port = serve(move |path| match path.split_once('?') {
+        // A frame of another site whose document takes its time.
+        Some(("/late", port)) => format!("<iframe src='http://localhost:{port}/frame'></iframe>"),
+        None if path == "/frame" => {
+            std::thread::sleep(Duration::from_millis(700));
+            "<p>B</p>".into()
+        }
+        // The same, which goes away while it still waits.
+        Some(("/gone", port)) => format!(
+            "<iframe id=a src='http://localhost:{port}/busy'></iframe><script>setTimeout(() => a.remove(), 700)</script>"
+        ),
+        None if path == "/busy" => "<script>fetch('/never')</script>".into(),
+        None if path == "/never" => {
+            std::thread::sleep(Duration::from_secs(20));
+            String::new()
+        }
+        // A frame that comes back from the other site.
+        Some(("/back", port)) => format!(
+            "<iframe id=a src='http://localhost:{port}/frame'></iframe><script>a.onload = () => {{ a.onload = null; a.src = '/frame' }}</script>"
+        ),
+        // The same, with a document that asks for more once it is back.
+        Some(("/still", port)) => format!(
+            "<iframe id=a src='http://localhost:{port}/frame'></iframe><script>a.onload = () => {{ a.onload = null; a.src = '/asks' }}</script>"
+        ),
+        None if path == "/asks" => "<script>fetch('/slow')</script>".into(),
+        None if path == "/slow" => {
+            std::thread::sleep(Duration::from_secs(2));
+            answered.store(true, std::sync::atomic::Ordering::Relaxed);
+            String::new()
+        }
+        None if path == "/worker" => "<script>new Worker('/script.js')</script>".into(),
+        _ => String::new(),
+    });
+    let (browser, _) = launch("ends", &["--site-per-process"]);
+    let late = format!("/late?{port}");
+    let gone = format!("/gone?{port}");
+    let back = format!("/back?{port}");
+    let still = format!("/still?{port}");
+    let ((_a, late), (_b, gone), (_c, back), (_d, worker), (_e, still)) = tokio::join!(
+        counted(&browser, port, &late),
+        counted(&browser, port, &gone),
+        counted(&browser, port, &back),
+        counted(&browser, port, "/worker"),
+        counted(&browser, port, &still),
+    );
+    late.expect("a frame with a slow document");
+    gone.expect("a frame that is gone");
+    back.expect("a frame that came back");
+    worker.expect("a worker with a script of its own");
+    still.expect("a frame that asks for more when it is back");
+    let is_answered = is_answered.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(is_answered, "the frame that is back still waits");
+}
+
+/// In the frames too, and in the document that each shows now.
+#[tokio::test]
+async fn a_script_for_every_frame_runs_in_each() {
+    let (browser, _) = launch("frames", &[]);
+    let port = serve(|path| match path {
+        "/" => "<iframe src=/frame></iframe>".into(),
+        _ => "<p>A</p>".into(),
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context(&base).await.unwrap();
+    let page = context.visit("/").await.unwrap();
+    let mark = "document.body.dataset.ran = (document.body.dataset.ran ?? '') + 'x'";
+    let read = "document.body.dataset.ran + frames[0].document.body.dataset.ran + frames[0].location.pathname";
+    page.evaluate_everywhere(mark).await.unwrap();
+    assert_eq!(page.evaluate(read, None).await.unwrap(), "xx/frame");
+    let go = "new Promise((done) => { const frame = document.querySelector('iframe'); frame.onload = () => done(1); frame.src = '/other' })";
+    page.evaluate(go, None).await.unwrap();
+    page.evaluate_everywhere(mark).await.unwrap();
+    assert_eq!(page.evaluate(read, None).await.unwrap(), "xxx/other");
+}
+
+/// Each frame waits for what the script does in the other one, so it has to run in both before either ends.
+#[tokio::test]
+async fn a_script_for_every_frame_waits_for_none_before_the_others() {
+    let (browser, _) = launch("together", &[]);
+    let port = serve(|path| match path {
+        "/" => "<iframe src=/frame></iframe>".into(),
+        _ => "<p>A</p>".into(),
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let mut options = ContextOptions::default();
+    options.timeout = LIMIT;
+    let context = browser.context_with(&base, options).await.unwrap();
+    let page = context.visit("/").await.unwrap();
+    let both = "new Promise(done => { top.ran = (top.ran ?? 0) + 1; \
+        const look = () => top.ran === 2 ? done() : setTimeout(look, 10); look() })";
+    page.evaluate_everywhere(both).await.unwrap();
+}
+
+/// Also when the page has a frame that no script can reach.
+#[tokio::test]
+async fn a_script_for_every_frame_of_a_closed_context_says_so() {
+    let (browser, _) = launch("closed-frames", &["--site-per-process"]);
+    let port = serve(|path| match path.split_once('?') {
+        Some(("/", port)) => format!("<iframe src='http://localhost:{port}/frame'></iframe>"),
+        _ => "<p>A</p>".into(),
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let context = browser.context(&base).await.unwrap();
+    let page = context.visit(&format!("/?{port}")).await.unwrap();
+    assert!(page.has_far_frames());
+    context.close();
+    let ran = page.evaluate_everywhere("1").await;
+    assert!(matches!(ran, Err(Error::Closed(_))), "{ran:?}");
+}
+
+/// What the page still does once the time is over is no success, also when its answer comes a moment later.
+#[tokio::test]
+async fn a_fill_that_the_page_ends_after_its_limit_is_late() {
+    let (browser, _) = launch("fill", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    let busy = "const end = Date.now() + 1250; while (Date.now() < end);";
+    page.goto(&format!(
+        "data:text/html,<input id=f type=date onchange='{busy}'>"
+    ))
+    .await
+    .unwrap();
+    let filled = page.fill("#f", "2026-12-28").await;
+    assert!(matches!(filled, Err(Error::Timeout(_))), "{filled:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_answered_after_its_limit_is_late_and_a_look_is_not() {
+    let (browser, _) = launch("looks", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<input id=f value=here>")
+        .await
+        .unwrap();
+    // The page is busy before each of them asks.
+    let busy = "setTimeout(() => { const end = Date.now() + 1300; while (Date.now() < end); }, 20)";
+    let begin = async || {
+        page.evaluate(&format!("() => {{ {busy}; }}"), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    begin().await;
+    assert_eq!(page.count("#f").await.unwrap(), 1);
+    begin().await;
+    let read = page.value("#f").await;
+    assert!(matches!(read, Err(Error::Timeout(_))), "{read:?}");
+}
+
+/// A click that ran out of time leaves nothing in the page that stops what comes next.
+#[tokio::test]
+async fn a_click_that_is_late_leaves_the_next_step_alone() {
+    let (browser, _) = launch("guard", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<p>A</p><button id=a>A</button><button id=b onclick='window.pressed = 1'>B</button>")
+        .await
+        .unwrap();
+    let busy =
+        "setTimeout(() => { const end = Date.now() + 1200; while (Date.now() < end); }, 0) && 1";
+    page.evaluate(busy, None).await.unwrap();
+    let clicked = page.click("#a").await;
+    assert!(matches!(clicked, Err(Error::Timeout(_))), "{clicked:?}");
+    page.press_key("#b", "Enter").await.unwrap();
+    assert_eq!(page.evaluate("window.pressed", None).await.unwrap(), 1);
+}
+
+/// The limit that a step began with is its own, whatever is set while it runs.
+#[tokio::test]
+async fn a_limit_set_during_a_step_is_for_the_next_ones() {
+    let (browser, _) = launch("limit", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    let busy = "const end = Date.now() + 1250; while (Date.now() < end);";
+    page.goto(&format!(
+        "data:text/html,<input id=f type=date onchange='{busy}'>"
+    ))
+    .await
+    .unwrap();
+    let (filled, ()) = tokio::join!(page.fill("#f", "2026-12-28"), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        page.set_timeout(Duration::ZERO);
+    });
+    assert!(matches!(filled, Err(Error::Timeout(_))), "{filled:?}");
+}
+
+/// A picture that is taken isn't lost because the page doesn't answer to what comes after it.
+#[tokio::test]
+async fn a_picture_comes_from_a_page_that_is_busy_after_it() {
+    let (browser, _) = launch("after", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    // Busy once the style that a picture needs goes away.
+    let busy = "new MutationObserver((all) => { if (!all.some((one) => one.removedNodes.length)) return; \
+                const end = Date.now() + 2500; while (Date.now() < end); }).observe(document.documentElement, { childList: true })";
+    page.goto(&format!(
+        "data:text/html,<p>A</p><script>onload = () => {{ {busy} }}</script>"
+    ))
+    .await
+    .unwrap();
+    let picture = page.still_screenshot(false).await.unwrap();
+    assert!(picture.starts_with(b"\x89PNG"));
+}
+
+/// A click that waits still looks at where it lands when another one, begun after it, ended without its element.
+#[tokio::test]
+async fn a_click_that_ends_leaves_the_guard_of_another() {
+    let (browser, _) = launch("two-clicks", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto("data:text/html,<style>*{margin:0}button,div{width:60px;height:60px}</style><button id=a hidden>A</button><script>\
+        setTimeout(() => a.hidden = false, 600);\
+        a.addEventListener('mousemove', () => a.insertAdjacentHTML('afterend', '<div style=\"margin-top:-60px;position:relative\">C</div>'), { once: true })</script>")
+        .await
+        .unwrap();
+    page.set_timeout(Duration::from_millis(1800));
+    let (first, second) = tokio::join!(page.click("#a"), async {
+        page.set_timeout(Duration::from_millis(300));
+        page.click("#absent").await
+    });
+    assert!(matches!(second, Err(Error::Timeout(_))), "{second:?}");
+    assert!(matches!(first, Err(Error::Timeout(_))), "{first:?}");
+}
+
+/// Two clicks at once each look at where their own events land, so one that says it clicked did.
+#[tokio::test]
+async fn two_clicks_at_once_click_both_buttons() {
+    let (browser, _) = launch("clicks-at-once", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    // Which one the page hears first varies.
+    for round in 0..150 {
+        page.goto("data:text/html,<button id=a>A</button><button id=b>B</button><script>\
+            let clicked = new Set(); addEventListener('click', event => clicked.add(event.target.id), true)</script>")
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(page.click("#a"), page.click("#b"));
+        first.unwrap();
+        second.unwrap();
+        let clicked = page.evaluate("[...clicked].sort().join()", None).await;
+        assert_eq!(clicked.unwrap(), "a,b", "round {round}");
     }
 }

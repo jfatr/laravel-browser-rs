@@ -1,9 +1,19 @@
 // Runs a script of the test in the page's own world, as Playwright's `evaluate` does with a text, and gives
 // its value in the form that Playwright writes: `{v}` for what JSON lacks, `{d}` a date, `{o}` the names and
-// values of an object in their order, `{a}` a list. Unlike there, `{c}` is an object inside itself.
+// values of an object in their order, `{a}` a list, `{r}` an expression with its flags, `{ab}` and `{ta}` the bytes
+// of a buffer and of an array of numbers, in base 64. Unlike there, `{c}` is an object inside itself.
 async (source) => {
   const kindOf = (value) => Object.prototype.toString.call(value).slice(8, -1);
   const is = (value, name) => (typeof globalThis[name] === 'function' && value instanceof globalThis[name]) || kindOf(value) === name;
+  const KINDS = Object.entries({
+    Int8Array: 'i8', Uint8Array: 'ui8', Uint8ClampedArray: 'ui8c', Int16Array: 'i16', Uint16Array: 'ui16', Int32Array: 'i32',
+    Uint32Array: 'ui32', Float32Array: 'f32', Float64Array: 'f64', BigInt64Array: 'bi64', BigUint64Array: 'bui64',
+  });
+  const bytes = (buffer, from = 0, length = buffer.byteLength) => {
+    let text = '';
+    for (const byte of new Uint8Array(buffer, from, length)) text += String.fromCharCode(byte);
+    return btoa(text);
+  };
   const inside = [];
   const write = (value, isWrapped = false) => {
     if (typeof value === 'object' && value !== null && !isWrapped) {
@@ -20,9 +30,9 @@ async (source) => {
     if (value instanceof Error || Object.getPrototypeOf(value)?.name === 'Error') return { e: { n: value.name, m: value.message } };
     if (is(value, 'Date')) return { d: value.toJSON() };
     if (is(value, 'URL')) return { u: value.toJSON() };
-    if (is(value, 'RegExp')) return { r: value.source };
-    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) return { ta: Array.from(value, (item) => write(item)) };
-    if (is(value, 'ArrayBuffer')) return { ab: '' };
+    if (is(value, 'RegExp')) return { r: { p: value.source, f: value.flags } };
+    for (const [name, k] of KINDS) if (is(value, name)) return { ta: { b: bytes(value.buffer, value.byteOffset, value.byteLength), k } };
+    if (is(value, 'ArrayBuffer')) return { ab: { b: bytes(value) } };
     if (inside.includes(value)) return { c: true };
     inside.push(value);
     try {

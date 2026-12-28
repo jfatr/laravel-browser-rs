@@ -1,12 +1,10 @@
 //! What a page of Pest Browser needs besides the steps of `page.rs`: keys that stay down, drags, scripts
 //! whose values keep their types, and waits for the first match.
-use std::time::Instant;
-
 use serde_json::{Value, json};
 
 use super::Error;
-use super::context::metrics;
-use super::page::{Page, is_replaced, key_commands, late, string};
+use super::chrome::Chrome;
+use super::page::{Deadline, Page, is_replaced, key_commands, late, string};
 use super::tab::thrown;
 
 /// What [`Page::wait_for`] waits for.
@@ -28,13 +26,13 @@ impl Page {
     /// Hold a key down, for every later step until [`release_key`](Self::release_key).
     pub async fn hold_key(&self, key: &str) -> Result<(), Error> {
         let event = self.held().down(key)?;
-        self.input(key_commands(vec![event])).await
+        self.input(key_commands(vec![event]), self.deadline()).await
     }
 
     /// Release a key.
     pub async fn release_key(&self, key: &str) -> Result<(), Error> {
         let event = self.held().up(key)?;
-        self.input(key_commands(vec![event])).await
+        self.input(key_commands(vec![event]), self.deadline()).await
     }
 
     /// Whether [`hold_key`](Self::hold_key) holds a key that changes clicks.
@@ -45,45 +43,55 @@ impl Page {
     /// Drag an element to another one: with the events of the pointer, and with those of a native drag and
     /// drop when the page begins one.
     pub async fn drag(&self, from: &str, to: &str) -> Result<(), Error> {
-        let deadline = Instant::now() + self.timeout();
-        let from = self.point_of(from, deadline).await?;
-        self.input(vec![
-            self.mouse("mouseMoved", &from, "none", 0),
-            self.mouse("mousePressed", &from, "left", 1),
-        ])
+        let deadline = self.deadline();
+        let aim = json!({ "enabled": false, "events": "mouse" });
+        self.point_at("drag", from, aim, deadline, |from, number| {
+            // The button stays down after a press that something else got, as Playwright's does.
+            let (button, buttons) = if number == 0 {
+                ("none", 0)
+            } else {
+                ("left", 1)
+            };
+            vec![
+                self.mouse("mouseMoved", from, button, buttons),
+                self.mouse("mousePressed", from, "left", 1),
+            ]
+        })
         .await?;
         let to = self.point_of(to, deadline).await?;
         self.tab.state().dragged = None;
-        self.act("watchDrag", json!({})).await?;
-        self.ask("Input.setInterceptDrags", json!({ "enabled": true }))
+        self.act_by("watchDrag", json!({}), deadline).await?;
+        let intercept = json!({ "enabled": true });
+        self.ask_by("Input.setInterceptDrags", intercept, deadline)
             .await?;
         let moved = self
-            .input(vec![self.mouse("mouseMoved", &to, "left", 1)])
+            .input(vec![self.mouse("mouseMoved", &to, "left", 1)], deadline)
             .await;
         let is_native = match moved {
             Ok(()) => self
-                .act("dragged", json!({}))
+                .act_by("dragged", json!({}), deadline)
                 .await
                 .map(|begun| begun == true),
             Err(error) => Err(error),
         };
         let data = match is_native {
             Ok(true) => {
-                let left = deadline.saturating_duration_since(Instant::now());
                 let data = self.tab.wait(|state| state.dragged.clone());
-                tokio::time::timeout(left, data)
+                tokio::time::timeout(deadline.left(), data)
                     .await
-                    .map_err(|_| late("waiting for the drag to begin", self.timeout()))?
+                    .map_err(|_| deadline.late("waiting for the drag to begin"))?
                     .map(Some)
             }
             Ok(false) => Ok(None),
             Err(error) => Err(error),
         };
-        self.ask("Input.setInterceptDrags", json!({ "enabled": false }))
+        // Whatever came of the drag, and with some time of its own.
+        let intercept = json!({ "enabled": false });
+        self.ask_by("Input.setInterceptDrags", intercept, deadline.with_margin())
             .await?;
         let Some(data) = data? else {
             return self
-                .input(vec![self.mouse("mouseReleased", &to, "left", 1)])
+                .input(vec![self.mouse("mouseReleased", &to, "left", 1)], deadline)
                 .await;
         };
         let modifiers = self.held().modifiers;
@@ -91,20 +99,25 @@ impl Page {
             let event = json!({ "type": kind, "x": to[0], "y": to[1], "data": data, "modifiers": modifiers });
             ("Input.dispatchDragEvent", event)
         };
-        self.input(vec![event("dragEnter")]).await?;
-        self.input(vec![event("drop")]).await
+        self.input(vec![event("dragEnter")], deadline).await?;
+        self.input(vec![event("drop")], deadline).await
     }
 
-    async fn point_of(&self, selector: &str, deadline: Instant) -> Result<Value, Error> {
+    async fn point_of(&self, selector: &str, deadline: Deadline) -> Result<Value, Error> {
         let aim = json!({
-            "selector": selector, "steady": self.options.steady, "enabled": false, "unguarded": true,
+            "selector": selector, "steady": self.options.steady, "enabled": false,
         });
-        let left = deadline.saturating_duration_since(Instant::now());
-        Ok(self.run("aim", aim, left).await?["point"].take())
+        Ok(self.act_by("aim", aim, deadline).await?["point"].take())
     }
 
     /// An event of the pointer. `buttons` are the ones that are down, one for the main one.
-    fn mouse(&self, kind: &str, at: &Value, button: &str, buttons: u8) -> (&'static str, Value) {
+    pub(super) fn mouse(
+        &self,
+        kind: &str,
+        at: &Value,
+        button: &str,
+        buttons: u8,
+    ) -> (&'static str, Value) {
         let mut event = json!({
             "type": kind, "x": at[0], "y": at[1], "button": button, "buttons": buttons,
             "modifiers": self.held().modifiers,
@@ -128,9 +141,10 @@ impl Page {
         strict: bool,
     ) -> Result<(), Error> {
         let state = format!("{there:?}").to_lowercase();
-        self.act(
+        self.act_by(
             "await",
             json!({ "selector": selector, "state": state, "strict": strict }),
+            self.deadline(),
         )
         .await
         .map(drop)
@@ -144,7 +158,7 @@ impl Page {
     /// Whether a field is enabled and not read-only.
     pub async fn is_editable(&self, selector: &str) -> Result<bool, Error> {
         let read = json!({ "selector": selector, "what": "editable" });
-        Ok(self.act("read", read).await?["value"] == true)
+        Ok(self.act_by("read", read, self.deadline()).await?["value"] == true)
     }
 
     /// The texts of every element that matches now and of all they contain, hidden or not.
@@ -171,9 +185,17 @@ impl Page {
         is_it: impl Fn(&str) -> bool + Send + Sync,
     ) -> Result<(), Error> {
         let limit = self.timeout();
-        let arrived = self
-            .tab
-            .wait(|state| (state.lifecycle.contains("load") && is_it(&state.url)).then_some(()));
+        let arrived = async {
+            let mut seen = None;
+            loop {
+                // Asked once for each navigation, without the lock: it may ask the page for more.
+                let (count, url) = self.tab.wait(|state| state.loaded(seen)).await?;
+                if is_it(&url) {
+                    return Ok(());
+                }
+                seen = Some(count);
+            }
+        };
         tokio::time::timeout(limit, arrived)
             .await
             .map_err(|_| late("waiting for a URL", limit))?
@@ -224,25 +246,22 @@ impl Page {
     }
 
     /// Wait until `script` gives something true, asked in each frame of the page's drawing, and then for the
-    /// promise it may be. One that throws ends the wait, and a new document begins it again.
+    /// promise it may be. One that gives a function is run once, and the function asked each time. One that
+    /// throws ends the wait, and a new document begins it again.
     pub async fn wait_for_function(&self, script: &str) -> Result<(), Error> {
         let limit = self.timeout();
-        let source = format!(
-            "(async (source) => {{ for (;;) {{ let value = globalThis.eval(source); if (typeof value === 'function') value = value(null); \
-             if (value) {{ await value; return true; }} await new Promise((resolve) => requestAnimationFrame(resolve)); }} }})({})",
-            Value::from(script)
-        );
+        let deadline = Deadline::after(limit);
         let held = async {
             loop {
                 let world = self.tab.wait(|state| state.page_world.clone()).await?;
-                match self.in_page(&world, &source).await {
-                    Err(Error::Script(message)) if message == REPLACED => {
+                match self.look(&world, script, deadline).await {
+                    Err(error) if is_replaced(&error) => {
                         let mut state = self.tab.state();
                         if state.page_world.as_deref() == Some(&world) {
                             state.page_world = None;
                         }
                     }
-                    done => return done.map(drop),
+                    done => return done,
                 }
             }
         };
@@ -251,9 +270,39 @@ impl Page {
             .map_err(|_| late("waiting for a function", limit))?
     }
 
-    /// Run a script in the page and in each frame inside of it. One in another process is an error, because
-    /// this engine can't reach it.
+    /// Look in one document until `script` gives something true.
+    async fn look(&self, world: &str, script: &str, deadline: Deadline) -> Result<(), Error> {
+        let source = format!(
+            "({})({}, {})",
+            include_str!("look.js"),
+            Value::from(script),
+            deadline.left().as_secs_f64() * 1000.0
+        );
+        let began = json!({
+            "expression": source, "uniqueContextId": world, "userGesture": true,
+        });
+        let began = self.make("Runtime.evaluate", began, stop_looking).await?;
+        if !began["exceptionDetails"].is_null() {
+            return Err(Error::Script(thrown(&began["exceptionDetails"])));
+        }
+        // From here on dropping it stops the looks.
+        let looks = Looks { page: self, began };
+        let done = json!({
+            "objectId": looks.began["result"]["objectId"],
+            "functionDeclaration": "function () { return this.done; }",
+            "awaitPromise": true, "returnByValue": true, "userGesture": true,
+        });
+        let done = self.send("Runtime.callFunctionOn", done).await?;
+        if !done["exceptionDetails"].is_null() {
+            return Err(Error::Script(thrown(&done["exceptionDetails"])));
+        }
+        Ok(())
+    }
+
+    /// Run a script in the page and in each frame inside of it, in all of them before it waits for the promises
+    /// it gives. A frame in another process is an error, because this engine can't reach it.
     pub async fn evaluate_everywhere(&self, script: &str) -> Result<(), Error> {
+        self.tab.check()?;
         let worlds: Vec<String> = {
             let state = self.tab.state();
             if state.has_far_frames || state.worlds.len() != state.frames.len() {
@@ -265,16 +314,24 @@ impl Page {
                 .map(|(_, world)| world.clone())
                 .collect()
         };
-        for world in worlds {
-            let evaluated = json!({
-                "expression": script, "uniqueContextId": world,
-            });
-            let reply = self.ask("Runtime.evaluate", evaluated).await?;
-            if !reply["exceptionDetails"].is_null() {
-                return Err(Error::Script(thrown(&reply["exceptionDetails"])));
+        let limit = self.timeout();
+        // Without its value, which may be one that can't be written.
+        let sent: Vec<_> = (worlds.into_iter())
+            .map(|world| json!({ "expression": script, "uniqueContextId": world, "awaitPromise": true, "userGesture": true }))
+            .map(|evaluated| self.send("Runtime.evaluate", evaluated))
+            .collect();
+        let evaluated = async {
+            for reply in sent {
+                let reply = reply.await?;
+                if !reply["exceptionDetails"].is_null() {
+                    return Err(Error::Script(thrown(&reply["exceptionDetails"])));
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        tokio::time::timeout(limit, evaluated)
+            .await
+            .map_err(|_| late("evaluating a script in every frame", limit))?
     }
 
     /// Whether the page has a frame of another process, which this engine doesn't follow.
@@ -300,13 +357,12 @@ impl Page {
 
     /// The size of the window, on the device that the context has.
     pub async fn set_viewport(&self, width: u32, height: u32) -> Result<(), Error> {
-        let device = self.options.device.clone().unwrap_or_default();
-        self.ask(
-            "Emulation.setDeviceMetricsOverride",
-            metrics((width, height), &device),
-        )
-        .await
-        .map(drop)
+        let scale = self
+            .options
+            .device
+            .as_ref()
+            .map_or(1.0, |device| device.scale);
+        self.resize(width, height, scale).await
     }
 
     /// A JPEG of one element, with no caret. `quality` goes up to 100.
@@ -314,6 +370,26 @@ impl Page {
         self.element_picture(selector, json!({ "format": "jpeg", "quality": quality }))
             .await
     }
+}
+
+/// What `look.js` gave: a page that goes on looking until this goes.
+struct Looks<'a> {
+    page: &'a Page,
+    began: Value,
+}
+
+impl Drop for Looks<'_> {
+    fn drop(&mut self) {
+        self.page.end(&self.began, stop_looking);
+    }
+}
+
+fn stop_looking(chrome: &Chrome, session: Option<&str>, began: &Value) {
+    let object = &began["result"]["objectId"];
+    let stop = json!({ "objectId": object, "functionDeclaration": "function () { this.stop(); }" });
+    drop(chrome.send(session, "Runtime.callFunctionOn", stop));
+    let object = json!({ "objectId": object });
+    drop(chrome.send(session, "Runtime.releaseObject", object));
 }
 
 const REPLACED: &str = "Execution context was destroyed, most likely because of a navigation";

@@ -19,6 +19,8 @@ macro_rules! size {
     };
 }
 
+pub(super) use size;
+
 pub const SIZE: &str = size!();
 
 pub type Case = (&'static str, &'static str, &'static str);
@@ -604,9 +606,10 @@ pub const CASES: &[Case] = &[
         "<script>log([innerWidth, innerHeight, screen.width, screen.availHeight])</script>",
         concat!("script ", size!()),
     ),
+    // On both engines the window itself may change after the event, so the log leaves its size out.
     (
         "size of the window once it changes",
-        "<script>addEventListener('resize', () => document.getElementById('log').textContent = [innerWidth, innerHeight, outerWidth, outerHeight, screen.width])</script>",
+        "<script>addEventListener('resize', () => document.getElementById('log').textContent = [innerWidth, innerHeight, screen.width])</script>",
         concat!(
             "resize 1728x1117\nscript ",
             size!(),

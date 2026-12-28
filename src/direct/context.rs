@@ -1,11 +1,12 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::Error;
-use super::chrome::{Browser, Chrome, children, limited};
+use super::chrome::{Browser, Chrome, children, limited, received};
 use super::page::{self, Page};
 use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
 
@@ -24,8 +25,8 @@ pub struct ContextOptions {
     pub steady: bool,
     /// The proxy of every request, local ones too, such as `http://127.0.0.1:8899`.
     pub proxy: Option<String>,
-    /// Whether it counts the requests of the page and its frames, to wait for a quiet network as Playwright
-    /// does. Without it Chrome says when, which is later and leaves the frames out.
+    /// Whether it counts the requests of the page, of its frames and of their workers, to wait for a quiet
+    /// network as Playwright does. Without it Chrome says when, which is later and leaves those out.
     pub follows_network: bool,
     /// The device that shows the page, instead of a window of the computer.
     pub device: Option<Device>,
@@ -154,17 +155,11 @@ impl ContextOptions {
         if self.follows_network {
             commands.push(("Network.enable", json!({})));
         }
-        if let Some(device) = &self.device {
+        if self.device.as_ref().is_some_and(|device| device.has_touch) {
             commands.push((
-                "Emulation.setDeviceMetricsOverride",
-                metrics(self.viewport, device),
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": true }),
             ));
-            if device.has_touch {
-                commands.push((
-                    "Emulation.setTouchEmulationEnabled",
-                    json!({ "enabled": true }),
-                ));
-            }
         }
         if self.user_agent.is_some() || self.locale.is_some() {
             let mut named = json!({ "userAgent": self.user_agent.as_deref().unwrap_or_default() });
@@ -279,27 +274,53 @@ struct Isolated {
     browser: Browser,
     id: String,
     is_disposed: AtomicBool,
+    /// The answer to disposing of it, until somebody waits for it.
+    answer: Mutex<Option<oneshot::Receiver<Result<Value, Error>>>>,
 }
 
+/// Why the steps of a context that was closed are errors.
+pub(super) const DROPPED: &str = "its context was dropped";
+
 impl Isolated {
+    /// Dispose of it, once. Nobody has to wait for the answer: the next test has a context of its own.
     fn dispose(&self) {
-        // Nobody waits for the answer: the next test has a context of its own.
-        drop(self.disposed());
+        if !self.is_disposed.swap(true, Ordering::Relaxed) {
+            let id = json!({ "browserContextId": self.id });
+            let answer = (self.browser.chrome).begin(None, "Target.disposeBrowserContext", id);
+            *self.kept() = Some(answer);
+        }
     }
 
-    /// Dispose of it at once. The answer is what this gives.
-    fn disposed(&self) -> impl Future<Output = Result<(), Error>> + use<> {
-        let is_first = !self.is_disposed.swap(true, Ordering::Relaxed);
-        let answer = is_first.then(|| {
-            let id = json!({ "browserContextId": self.id });
-            (self.browser.chrome).send(None, "Target.disposeBrowserContext", id)
-        });
-        async {
-            match answer {
-                Some(answer) => limited("closing a context", answer).await.map(drop),
-                None => Ok(()),
-            }
+    fn kept(&self) -> MutexGuard<'_, Option<oneshot::Receiver<Result<Value, Error>>>> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Dispose of it, and wait until the browser did.
+    async fn disposed(&self) -> Result<(), Error> {
+        self.dispose();
+        let answer = self.kept().take();
+        match answer {
+            Some(answer) => limited("closing a context", received(answer))
+                .await
+                .map(drop),
+            None => Ok(()),
         }
+    }
+
+    /// An error once it is closed. A tab that crashed or closed itself doesn't end its context.
+    fn check(&self) -> Result<(), Error> {
+        if self.is_disposed.load(Ordering::Relaxed) {
+            return Err(Error::Closed(DROPPED.into()));
+        }
+        Ok(())
+    }
+
+    /// What Chrome answered. When it refuses a command because the context went meanwhile, that is the error.
+    fn answered<T>(&self, answer: Result<T, Error>) -> Result<T, Error> {
+        if matches!(answer, Err(Error::Protocol { .. })) {
+            self.check()?;
+        }
+        answer
     }
 }
 
@@ -339,12 +360,17 @@ impl Context {
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
             .make(
+                None,
                 "Target.createBrowserContext",
                 options.proxy.as_ref().map_or_else(
                     || json!({}),
                     // Chrome leaves local hosts out unless told otherwise.
                     |proxy| json!({ "proxyServer": proxy, "proxyBypassList": "<-loopback>" }),
                 ),
+                |chrome, _, made| {
+                    let context = json!({ "browserContextId": made["browserContextId"] });
+                    drop(chrome.send(None, "Target.disposeBrowserContext", context));
+                },
             )
             .await?;
         // From here on it goes if anything fails, or if nobody waits for it any more.
@@ -352,6 +378,7 @@ impl Context {
             browser: browser.clone(),
             id: text(&created, "browserContextId"),
             is_disposed: AtomicBool::new(false),
+            answer: Mutex::default(),
         };
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
@@ -367,8 +394,8 @@ impl Context {
             .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
             .await?;
         let window = window["windowId"].clone();
-        let (width, height) = options.viewport;
-        let [bounds, metrics] = page::size(&window, width, height, 1.0);
+        let device = options.device.clone().unwrap_or_default();
+        let [bounds, metrics] = page::size(&window, options.viewport, &device);
         let set_up = [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
@@ -393,11 +420,11 @@ impl Context {
             done.await?;
         }
         for (method, params) in options.commands() {
-            // The size is of the page, and its requests are counted without those of other processes.
-            if !["Emulation.setDeviceMetricsOverride", "Network.enable"].contains(&method) {
-                let params = params.clone();
-                tab.state().keep(Setting { method, params });
-            }
+            let kept = params.clone();
+            tab.state().keep(Setting {
+                method,
+                params: kept,
+            });
             chrome.send(Some(&session), method, params).await?;
         }
         if !options.permissions.is_empty() {
@@ -568,8 +595,10 @@ impl Context {
     }
 
     async fn storage(&self, method: &'static str, mut params: Value) -> Result<Value, Error> {
+        self.isolated.check()?;
         params["browserContextId"] = json!(self.isolated.id);
-        self.isolated.browser.chrome.ask(method, params).await
+        let answer = self.chrome().ask(method, params).await;
+        self.isolated.answered(answer)
     }
 }
 
@@ -589,7 +618,9 @@ impl<'a> Blank<'a> {
 
     async fn set_up(context: &'a Context) -> Result<Self, Error> {
         let chrome = context.chrome();
-        let target = open_tab(chrome, &context.isolated.id).await?;
+        context.isolated.check()?;
+        let target = open_tab(chrome, &context.isolated.id).await;
+        let target = context.isolated.answered(target)?;
         // From here on dropping it closes the tab.
         let mut blank = Self {
             context,
@@ -597,7 +628,8 @@ impl<'a> Blank<'a> {
             target,
             session: String::new(),
         };
-        blank.session = attach(chrome, &blank.target).await?;
+        let session = attach(chrome, &blank.target).await;
+        blank.session = context.isolated.answered(session)?;
         chrome.add_tab(&blank.session, Arc::clone(&blank.tab));
         for (method, params) in [
             ("Page.enable", json!({})),
@@ -612,8 +644,13 @@ impl<'a> Blank<'a> {
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, Error> {
-        let chrome = self.context.chrome();
-        limited(method, chrome.send(Some(&self.session), method, params)).await
+        let isolated = &self.context.isolated;
+        isolated.check()?;
+        let answer = self
+            .context
+            .chrome()
+            .send(Some(&self.session), method, params);
+        isolated.answered(limited(method, answer).await)
     }
 
     /// Run `script` at `origin` and give its value.
@@ -661,7 +698,12 @@ impl Drop for Blank<'_> {
 /// Open a tab in a context, and give its target. The main frame of a tab has the identifier of its target.
 async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> {
     let target = json!({ "url": "about:blank", "browserContextId": context });
-    let target = chrome.make("Target.createTarget", target).await?;
+    let target = chrome
+        .make(None, "Target.createTarget", target, |chrome, _, made| {
+            let target = json!({ "targetId": made["targetId"] });
+            drop(chrome.send(None, "Target.closeTarget", target));
+        })
+        .await?;
     Ok(text(&target, "targetId"))
 }
 

@@ -51,9 +51,11 @@ pub(super) struct State {
     pub(super) closed: Option<String>,
     /// The origins of the documents that any frame showed.
     pub(super) origins: Vec<String>,
-    /// The frames that this session has, the main one too, and what each asks of the network.
+    /// The frames of the page, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
-    /// Whether a frame went to another process, where this session can't follow it.
+    /// Whether the network of the page and of all its frames was quiet at once, in the documents there are.
+    was_quiet: bool,
+    /// Whether a frame went to another process, where scripts for every frame can't reach it.
     pub(super) has_far_frames: bool,
     /// The page's own world in every frame, by its number: the frame, and the name that Chrome takes.
     pub(super) worlds: HashMap<i64, (String, String)>,
@@ -68,52 +70,78 @@ pub(super) struct State {
 /// How long a frame asks for nothing before Playwright says that its network is idle.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// The requests of a frame, as Playwright counts them: without the icon of the page, `data:` and streams of
-/// events.
+/// The requests of a frame and of its workers, as Playwright counts them: without the icon of the page, `data:`
+/// and streams of events.
 #[derive(Debug)]
 pub(super) struct Requests {
-    open: HashSet<String>,
+    /// The ones that go on, with the session that has each.
+    open: HashMap<String, Home>,
     /// Since when there is none.
     quiet: Option<Instant>,
-    /// Whether its document had a quiet network before one that is open now.
-    was_quiet: bool,
+    /// The frame it is in. The main one is in none.
+    parent: Option<String>,
+    /// Where it runs. What another session says of it is old.
+    home: Home,
 }
 
+/// A session: of a child, or the tab's own.
+type Home = Option<String>;
+
 impl Requests {
-    fn new() -> Self {
+    fn new(parent: Option<String>, home: Home) -> Self {
         Self {
-            open: HashSet::new(),
+            open: HashMap::new(),
             quiet: Some(Instant::now()),
-            was_quiet: false,
+            parent,
+            home,
         }
     }
 
-    fn begin(&mut self, id: String) {
-        self.was_quiet |= self.quiet.is_some_and(|since| since.elapsed() >= QUIET);
+    fn begin(&mut self, id: String, session: Home) {
         self.quiet = None;
-        self.open.insert(id);
+        self.open.insert(id, session);
     }
 
     fn end(&mut self, id: &str) {
-        if self.open.remove(id) && self.open.is_empty() {
-            self.quiet = Some(Instant::now());
+        self.open.remove(id);
+        self.rest();
+    }
+
+    /// Keep only some of the requests.
+    fn keep(&mut self, is_kept: impl Fn(&str, &Home) -> bool) {
+        self.open.retain(|id, session| is_kept(id, session));
+        self.rest();
+    }
+
+    /// It is quiet from now on if nothing is left, and if it wasn't before.
+    fn rest(&mut self) {
+        if self.open.is_empty() {
+            self.quiet.get_or_insert_with(Instant::now);
         }
     }
 
     /// Another document: only its own request, which has the name of its loader, goes on.
     fn restart(&mut self, loader: &str) {
-        self.open.retain(|id| id == loader);
-        self.quiet = self.open.is_empty().then(Instant::now);
-        self.was_quiet = false;
+        self.quiet = None;
+        self.keep(|id, _| id == loader);
     }
 
-    /// When its network is quiet, unless something else is asked for before.
-    fn quiet_at(&self) -> Option<Instant> {
-        if self.was_quiet {
-            return Some(Instant::now());
+    /// Its document goes on in another session, and what it asked for too.
+    fn move_to(&mut self, home: &Home) {
+        for session in self.open.values_mut() {
+            if *session == self.home {
+                session.clone_from(home);
+            }
         }
-        self.quiet.map(|since| since + QUIET)
+        self.home.clone_from(home);
     }
+}
+
+/// Who says an event: a child session of the tab, or none for the tab's own, and the frame that it is of.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Source {
+    pub(super) session: Home,
+    pub(super) frame: String,
 }
 
 /// How a navigation of a frame ended.
@@ -169,10 +197,62 @@ impl Setting {
 impl State {
     /// When the network of the page and its frames is quiet, if nothing else is asked for before.
     pub(super) fn quiet_at(&self) -> Option<Instant> {
-        self.frames
-            .values()
-            .map(Requests::quiet_at)
+        if self.was_quiet {
+            return Some(Instant::now());
+        }
+        (self.frames.values())
+            .map(|frame| frame.quiet.map(|since| since + QUIET))
             .try_fold(Instant::now(), |last, one| Some(last.max(one?)))
+    }
+
+    /// Remember whether the network is quiet now, before something changes it.
+    fn note_quiet(&mut self) {
+        self.was_quiet = (self.quiet_at()).is_some_and(|at| at <= Instant::now());
+    }
+
+    /// Take away the frames inside of one.
+    fn empty(&mut self, frame: &str) {
+        let inside: Vec<String> = (self.frames.iter())
+            .filter(|(_, one)| one.parent.as_deref() == Some(frame))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in inside {
+            self.frames.remove(&id);
+            self.empty(&id);
+        }
+    }
+
+    /// A frame runs in this session from now on. What it asked for before goes on.
+    pub(super) fn settle(&mut self, id: &str, parent: Option<String>, home: &Home) {
+        self.has_far_frames |= home.is_some();
+        if let Some(frame) = self.frames.get_mut(id) {
+            frame.move_to(home);
+            self.empty(id);
+        } else {
+            self.note_quiet();
+            let frame = Requests::new(parent, home.clone());
+            self.frames.insert(id.to_owned(), frame);
+        }
+    }
+
+    /// A child session is gone, with the frames that still ran in it and what it asked for.
+    fn forget(&mut self, session: &Home) {
+        let gone: Vec<String> = (self.frames.iter())
+            .filter(|(_, frame)| frame.home == *session)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.frames.remove(&id);
+            self.empty(&id);
+        }
+        for frame in self.frames.values_mut() {
+            frame.keep(|_, one| one != session);
+        }
+    }
+
+    /// Whether the frame is known and runs in another session than the one that speaks of it.
+    fn is_elsewhere(&self, frame: &str, session: &Home) -> bool {
+        (self.frames.get(frame)).is_some_and(|frame| frame.home != *session)
     }
 
     pub(super) const fn before(&self) -> Before {
@@ -205,6 +285,12 @@ impl State {
         })
     }
 
+    /// The URL of a page that loaded, with the number of navigations it had, when that isn't `seen`.
+    pub(super) fn loaded(&self, seen: Option<usize>) -> Option<(usize, String)> {
+        let is_new = seen != Some(self.ends.len()) && self.lifecycle.contains("load");
+        is_new.then(|| (self.ends.len(), self.url.clone()))
+    }
+
     /// The navigation that began ends without a document.
     fn come_to_nothing(&mut self) {
         if self.is_started {
@@ -227,7 +313,7 @@ impl State {
     }
 
     /// What the events say of the frames inside of the page, and of the worlds of all.
-    fn follow_frames(&mut self, event: &str, params: &Value) {
+    fn follow_frames(&mut self, source: &Source, event: &str, params: &Value) {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         match event {
             "Runtime.executionContextCreated" => {
@@ -248,37 +334,56 @@ impl State {
             }
             "Runtime.executionContextsCleared" => self.worlds.clear(),
             "Page.frameAttached" => {
-                self.frames
-                    .insert(text(&params["frameId"]), Requests::new());
+                let parent = params["parentFrameId"].as_str().map(str::to_owned);
+                self.settle(&text(&params["frameId"]), parent, &source.session);
             }
             "Network.requestWillBeSent" => {
                 let url = params["request"]["url"].as_str().unwrap_or_default();
                 let is_counted = params["type"] != "EventSource"
                     && !url.starts_with("data:")
                     && !url.ends_with("/favicon.ico");
-                if is_counted && let Some(frame) = self.frames.get_mut(&text(&params["frameId"])) {
-                    frame.begin(text(&params["requestId"]));
+                // A worker's have no frame: they are of the one that it is in.
+                let frame = params["frameId"].as_str().unwrap_or(&source.frame);
+                if is_counted && self.frames.contains_key(frame) {
+                    self.note_quiet();
+                    if let Some(frame) = self.frames.get_mut(frame) {
+                        frame.begin(text(&params["requestId"]), source.session.clone());
+                    }
                 }
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 let id = params["requestId"].as_str().unwrap_or_default();
+                // Another session may say it than the one that said it began.
                 for frame in self.frames.values_mut() {
                     frame.end(id);
                 }
             }
             "Page.frameDetached" => {
-                self.frames.remove(&text(&params["frameId"]));
-                self.has_far_frames |= params["reason"] == "swap";
+                let id = text(&params["frameId"]);
+                let is_swap = params["reason"] == "swap";
+                self.has_far_frames |= is_swap;
+                if !self.is_elsewhere(&id, &source.session) {
+                    self.empty(&id);
+                    // One that only changes its process stays, with what it asks for.
+                    if !is_swap {
+                        self.frames.remove(&id);
+                    }
+                }
             }
             "Page.frameNavigated" => {
                 let id = text(&params["frame"]["id"]);
+                if self.is_elsewhere(&id, &source.session) {
+                    return;
+                }
                 if id == self.frame {
                     self.has_far_frames = false;
                     self.frames.retain(|frame, _| *frame == id);
                 }
                 let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
+                self.was_quiet = false;
+                let parent = params["frame"]["parentId"].as_str().map(str::to_owned);
                 (self.frames.entry(id))
-                    .or_insert_with(Requests::new)
+                    .or_insert_with(|| Requests::new(parent, source.session.clone()))
                     .restart(loader);
             }
             "Runtime.bindingCalled" => {
@@ -309,7 +414,7 @@ impl Tab {
             state: Mutex::new(State {
                 frame: frame.to_owned(),
                 url: "about:blank".into(),
-                frames: HashMap::from([(frame.to_owned(), Requests::new())]),
+                frames: HashMap::from([(frame.to_owned(), Requests::new(None, None))]),
                 ..State::default()
             }),
             changed: watch::channel(()).0,
@@ -367,14 +472,36 @@ impl Tab {
         }
     }
 
+    /// An error once the tab is closed.
+    pub(super) fn check(&self) -> Result<(), Error> {
+        match &self.state().closed {
+            Some(reason) => Err(Error::Closed(reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// What Chrome answered. When it refuses a command because the tab was closed meanwhile, that is the error.
+    pub(super) fn answered<T>(&self, answer: Result<T, Error>) -> Result<T, Error> {
+        if matches!(answer, Err(Error::Protocol { .. })) {
+            self.check()?;
+        }
+        answer
+    }
+
     pub(super) fn close(&self, reason: &str) {
         self.state().closed.get_or_insert_with(|| reason.to_owned());
         self.changed.send_replace(());
     }
 
-    pub(super) fn receive(&self, event: &str, params: &Value) {
+    /// A child session is gone.
+    pub(super) fn forget(&self, session: &str) {
+        self.state().forget(&Some(session.to_owned()));
+        self.changed.send_replace(());
+    }
+
+    pub(super) fn receive(&self, source: &Source, event: &str, params: &Value) {
         let mut state = self.state();
-        state.follow_frames(event, params);
+        state.follow_frames(source, event, params);
         let is_main = |id: &Value| id.as_str() == Some(state.frame.as_str());
         match event {
             "Runtime.executionContextCreated" => {
@@ -570,7 +697,7 @@ pub(super) fn thrown(details: &Value) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{End, Error, Tab};
+    use super::{End, Error, Source, Tab};
 
     /// Whoever waits may look only after the page went on, and hears how the first navigation ended.
     #[test]
@@ -579,9 +706,15 @@ mod tests {
         let before = tab.state().before();
         let begin = || {
             let begun = json!({ "frameId": "main", "navigationType": "differentDocument" });
-            tab.receive("Page.frameStartedNavigating", &begun);
+            tab.receive(&Source::default(), "Page.frameStartedNavigating", &begun);
         };
-        let stop = || tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        let stop = || {
+            tab.receive(
+                &Source::default(),
+                "Page.frameStoppedLoading",
+                &json!({ "frameId": "main" }),
+            )
+        };
         let is_refused = || {
             let state = tab.state();
             let end = state
@@ -596,7 +729,11 @@ mod tests {
 
         begin();
         let frame = json!({ "id": "main", "loaderId": "about", "url": "http://localhost/about" });
-        tab.receive("Page.frameNavigated", &json!({ "frame": frame }));
+        tab.receive(
+            &Source::default(),
+            "Page.frameNavigated",
+            &json!({ "frame": frame }),
+        );
         stop();
         assert!(is_refused(), "after another page");
 
@@ -613,16 +750,24 @@ mod tests {
     fn the_end_of_an_earlier_navigation_is_no_end_of_the_next() {
         let tab = Tab::new("main");
         let begun = json!({ "frameId": "main", "navigationType": "reload", "loaderId": "a" });
-        tab.receive("Page.frameStartedNavigating", &begun);
+        tab.receive(&Source::default(), "Page.frameStartedNavigating", &begun);
         let before = tab.state().before();
-        tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        tab.receive(
+            &Source::default(),
+            "Page.frameStoppedLoading",
+            &json!({ "frameId": "main" }),
+        );
         assert!(tab.state().since(before).next().is_none());
 
-        tab.receive("Page.frameStartedNavigating", &begun);
+        tab.receive(&Source::default(), "Page.frameStartedNavigating", &begun);
         let frame = json!({ "id": "main", "loaderId": "a", "url": "http://localhost/a" });
-        tab.receive("Page.frameNavigated", &json!({ "frame": frame }));
+        tab.receive(
+            &Source::default(),
+            "Page.frameNavigated",
+            &json!({ "frame": frame }),
+        );
         let moved = json!({ "frameId": "main", "url": "http://localhost/b" });
-        tab.receive("Page.navigatedWithinDocument", &moved);
+        tab.receive(&Source::default(), "Page.navigatedWithinDocument", &moved);
         let state = tab.state();
         assert!(matches!(
             state.since(before).next(),
@@ -636,7 +781,7 @@ mod tests {
         let tab = Tab::new("main");
         let before = tab.state().before();
         let moved = json!({ "frameId": "main", "url": "http://localhost/b" });
-        tab.receive("Page.navigatedWithinDocument", &moved);
+        tab.receive(&Source::default(), "Page.navigatedWithinDocument", &moved);
         assert!(tab.state().reloaded(before).is_none());
         assert!(matches!(
             tab.state().since(before).next(),
@@ -644,8 +789,12 @@ mod tests {
         ));
 
         let begun = json!({ "frameId": "main", "navigationType": "reload" });
-        tab.receive("Page.frameStartedNavigating", &begun);
-        tab.receive("Page.frameStoppedLoading", &json!({ "frameId": "main" }));
+        tab.receive(&Source::default(), "Page.frameStartedNavigating", &begun);
+        tab.receive(
+            &Source::default(),
+            "Page.frameStoppedLoading",
+            &json!({ "frameId": "main" }),
+        );
         assert!(matches!(
             tab.state().reloaded(before),
             Some(End::Nothing { .. })

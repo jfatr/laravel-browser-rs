@@ -459,6 +459,23 @@ impl Held {
         Ok(event("keyUp", &key, self.modifiers))
     }
 
+    /// The events after which only `wanted` are down of the keys that change others.
+    fn change_to(&mut self, wanted: u8) -> Result<Vec<Value>, Error> {
+        let mut events = Vec::new();
+        for name in ["Alt", "Control", "Meta", "Shift"] {
+            let (is_wanted, is_down) = (
+                wanted & modifier(name) != 0,
+                self.modifiers & modifier(name) != 0,
+            );
+            if is_wanted && !is_down {
+                events.push(self.down(name)?);
+            } else if is_down && !is_wanted {
+                events.push(self.up(name)?);
+            }
+        }
+        Ok(events)
+    }
+
     /// The events of pressing keys together, such as `Enter` or `Control+A`.
     pub(super) fn press(&mut self, keys: &str) -> Result<Vec<Value>, Error> {
         let names = names(keys);
@@ -523,14 +540,33 @@ fn names(keys: &str) -> Vec<&str> {
     names
 }
 
-/// The events of holding keys down, and those of releasing them, besides the ones that are down already.
-pub(super) fn hold(held: &Held, keys: &[&str]) -> Result<(Vec<Value>, Vec<Value>), Error> {
-    if keys.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+/// What a click with keys of its own sends before and after it, and the modifiers it has.
+#[derive(Debug, Default)]
+pub(super) struct Hold {
+    pub(super) down: Vec<Value>,
+    pub(super) up: Vec<Value>,
+    pub(super) modifiers: u8,
+}
+
+/// Hold `keys` and no other modifier, and then what was held before, as Playwright does. Without `keys` the
+/// ones that are held stay.
+pub(super) fn hold(held: &Held, keys: &[&str]) -> Result<Hold, Error> {
+    let mut wanted = 0;
+    for name in keys {
+        wanted |= match modifier(&held.find(name)?.name) {
+            0 => return Err(Error::Element(format!("Unknown modifier: \"{name}\""))),
+            known => known,
+        };
     }
-    let mut down = held.clone().press(&keys.join("+"))?;
-    let up = down.split_off(keys.len());
-    Ok((down, up))
+    if keys.is_empty() {
+        wanted = held.modifiers;
+    }
+    let mut now = held.clone();
+    Ok(Hold {
+        down: now.change_to(wanted)?,
+        up: now.change_to(held.modifiers)?,
+        modifiers: wanted,
+    })
 }
 
 /// The commands of typing `text` letter by letter. What no key types is inserted.
