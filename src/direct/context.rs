@@ -21,6 +21,8 @@ pub struct ContextOptions {
     /// Whether a click waits until its element stays in place for two frames, as Playwright does.
     /// Without it a click on a moving element that's still under the pointer goes through.
     pub steady: bool,
+    /// The proxy of every request, local ones too, such as `http://127.0.0.1:8899`.
+    pub proxy: Option<String>,
 }
 
 impl Default for ContextOptions {
@@ -30,6 +32,7 @@ impl Default for ContextOptions {
             timeout: Duration::from_secs(30),
             assertion_timeout: Duration::from_secs(5),
             steady: true,
+            proxy: None,
         }
     }
 }
@@ -68,7 +71,15 @@ impl Context {
     ) -> Result<Self, Error> {
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
-            .call(None, "Target.createBrowserContext", json!({}))
+            .call(
+                None,
+                "Target.createBrowserContext",
+                options.proxy.as_ref().map_or_else(
+                    || json!({}),
+                    // Chrome leaves local hosts out unless told otherwise.
+                    |proxy| json!({ "proxyServer": proxy, "proxyBypassList": "<-loopback>" }),
+                ),
+            )
             .await?;
         let id = text(&created, "browserContextId");
         let target = chrome

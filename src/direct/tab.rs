@@ -26,6 +26,8 @@ pub(super) struct State {
     pub(super) url: String,
     /// How many documents the frame has shown.
     pub(super) commits: u64,
+    /// How many times the document changed its URL and stayed.
+    pub(super) moves: u64,
     /// The lifecycle events of the current document.
     pub(super) lifecycle: HashSet<String>,
     /// The states of a navigation: the page will ask for it in a later task, it asked the browser for
@@ -147,6 +149,7 @@ impl Tab {
                     return;
                 }
                 state.url = params["url"].as_str().unwrap_or_default().to_owned();
+                state.moves += 1;
             }
             "Page.lifecycleEvent" => {
                 if !is_main(&params["frameId"]) {

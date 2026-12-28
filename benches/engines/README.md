@@ -122,7 +122,6 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
   time in a debug build, and can come out of order. Here they come on the same pipe before the answer: 0 of 200.
 - When an element is covered as the pointer reaches it, both fail, but with Playwright the page's own listeners
   can see the stray click. When it is replaced all the time, they saw two clicks in 11 of 100 runs, and one here.
-- A date, a DOM node or a value that refers to itself comes back from a script differently.
 - Frames fail here with an error.
 
 ## Run it

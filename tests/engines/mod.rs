@@ -650,6 +650,98 @@ impl Tab {
         )
     }
 
+    /// The operations that `differences` alone uses, by the name of its step.
+    pub async fn operate(&self, verb: &str, target: &str) -> Step<String> {
+        let (step, to) = (verb.to_owned(), target.to_owned());
+        let none = String::new;
+        step!(
+            self,
+            "operate",
+            |page| {
+                use pw::protocol::{
+                    Animations, Caret, ClickOptions, KeyboardModifier, MouseButton, Scale,
+                    ScreenshotOptions,
+                };
+                let locator = page.locator(to.as_str());
+                let click = ClickOptions::builder();
+                Ok(match step.as_str() {
+                    "hover" => locator.hover(None).await.map(|()| none())?,
+                    "focus" => locator.focus().await.map(|()| none())?,
+                    "double" => locator.dblclick(None).await.map(|()| none())?,
+                    "right" => {
+                        let click = click.button(MouseButton::Right).build();
+                        locator.click(click).await.map(|()| none())?
+                    }
+                    "shift-click" => {
+                        let click = click.modifiers(vec![KeyboardModifier::Shift]).build();
+                        locator.click(click).await.map(|()| none())?
+                    }
+                    "force" => {
+                        let click = click.force(true).build();
+                        locator.click(click).await.map(|()| none())?
+                    }
+                    "back" => page.go_back(None).await.map(|_| none())?,
+                    "forward" => page.go_forward(None).await.map(|_| none())?,
+                    "reload" => page.reload(None).await.map(|_| none())?,
+                    "read-content" => locator.text_content().await?.unwrap_or_default(),
+                    "read-html" => locator.inner_html().await?,
+                    "by-text" => page.get_by_text(&to, false).count().await?.to_string(),
+                    "by-exact-text" => page.get_by_text(&to, true).count().await?.to_string(),
+                    "offline" => {
+                        let context = page.context()?;
+                        context.set_offline(to == "true").await.map(|()| none())?
+                    }
+                    "picture" => fingerprint(
+                        &page
+                            .screenshot(
+                                ScreenshotOptions::builder()
+                                    .full_page(to == "full")
+                                    .scale(Scale::Css)
+                                    .caret(Caret::Hide)
+                                    .animations(Animations::Disabled)
+                                    .build(),
+                            )
+                            .await?,
+                    ),
+                    _ => panic!("no step {step}"),
+                })
+            },
+            |tab| {
+                use direct::{Button, Click};
+                let mut click = Click::default();
+                let by_text = |exact| {
+                    format!(
+                        "by-text={}",
+                        serde_json::json!({ "text": target, "exact": exact })
+                    )
+                };
+                Ok(match verb {
+                    "hover" => tab.hover(target).await.map(|()| none())?,
+                    "focus" => tab.focus(target).await.map(|()| none())?,
+                    "double" | "right" | "shift-click" | "force" => {
+                        match verb {
+                            "double" => click.count = 2,
+                            "right" => click.button = Button::Right,
+                            "shift-click" => click.modifiers.push("Shift"),
+                            _ => click.force = true,
+                        }
+                        tab.click_with(target, &click).await.map(|()| none())?
+                    }
+                    "back" => tab.back().await.map(|()| none())?,
+                    "forward" => tab.forward().await.map(|()| none())?,
+                    "reload" => tab.reload().await.map(|()| none())?,
+                    "read-content" => tab.text_content(target).await?,
+                    "read-html" => tab.inner_html(target).await?,
+                    "by-text" => tab.count(&by_text(false)).await?.to_string(),
+                    "by-exact-text" => tab.count(&by_text(true)).await?.to_string(),
+                    "offline" => tab.set_offline(target == "true").await.map(|()| none())?,
+                    "picture" => fingerprint(&tab.still_screenshot(target == "full").await?),
+                    _ => panic!("no step {verb}"),
+                })
+            }
+        )
+    }
+
     pub async fn screenshot(&self, selector: Option<&str>, full: bool) -> Step<Vec<u8>> {
         let target = selector.map(str::to_owned);
         step!(
@@ -743,6 +835,15 @@ impl Tab {
                 .collect(),
         }
     }
+}
+
+/// The size of a PNG and a hash of all of it.
+fn fingerprint(png: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    let mut hasher = DefaultHasher::new();
+    png.hash(&mut hasher);
+    format!("{}x{} {:x}", side(16), side(20), hasher.finish())
 }
 
 /// The browser of the process, launched as `src/driver.rs` does: once, on first use. The variable
