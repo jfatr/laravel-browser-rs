@@ -68,7 +68,8 @@ Shadow roots, dialogs on top, a shape that opens while the click waits and the r
 
 It is days old and unaudited, so here it ran as a user of its own, with an empty environment, without the home folders,
 the clones or `/tmp` in sight, no way to gain privileges and only the loopback network. `LARAVEL_BROWSER_BLOOD` can
-name a script that does so. Nothing here downloads it and CI doesn't use it.
+name a script that does so. `Page::download` and uploads need it to reach the temporary folder of the tests, as the same
+user. Nothing here downloads it and CI doesn't use it.
 
 ```shell
 export LARAVEL_BROWSER_BLOOD=/path/to/blood-browser
