@@ -550,6 +550,11 @@ impl Context {
         // A state that can't be written leaves the one there is.
         let cookies = self.written(&state.cookies)?;
         self.page.clear_cache().await?;
+        if self.chrome().is_blood {
+            // It has no command for these, and only the tab that registered them knows of them.
+            let forget = "navigator.serviceWorker?.getRegistrations().then(all => Promise.all(all.map(one => one.unregister()))).then(() => 1)";
+            self.page.evaluate(forget, None).await?;
+        }
         self.clear_cookies().await?;
         if !state.cookies.is_empty() {
             self.storage("Storage.setCookies", cookies).await?;

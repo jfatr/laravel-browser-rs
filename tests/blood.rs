@@ -160,3 +160,97 @@ async fn repeat_a_case() {
         println!("{}: {counts:?}", engine.name());
     }
 }
+
+/// What a context is told to show its pages, its proxy too, on both.
+#[tokio::test]
+#[ignore = "needs Blood Browser"]
+async fn a_context_shows_the_same_on_both() {
+    use laravel_browser::direct::{ContextOptions, Device};
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    // Answers with the address it was asked for, which is a whole one when it is asked as a proxy.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut asked);
+            let asked = asked.split(' ').nth(1).unwrap_or_default();
+            let length = asked.len();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+            let _ = write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{asked}");
+        }
+    });
+    let mut shown = Vec::new();
+    for engine in [Engine::Direct, Engine::Blood] {
+        let mut options = ContextOptions::default();
+        options.proxy = Some(address.clone());
+        options.viewport = (375, 812);
+        options.device = Some(Device {
+            scale: 3.0,
+            is_mobile: true,
+            has_touch: true,
+        });
+        options.locale = Some("es-ES".into());
+        options.timezone = Some("America/New_York".into());
+        options.color_scheme = Some("dark".into());
+        options.user_agent = Some("Test/1.0 (Linux; Android 14)".into());
+        options.geolocation = Some((41.4, 2.2));
+        options.permissions = vec!["geolocation".into()];
+        let browser = engines::direct_browser(engine).await;
+        let context = browser.context_with("", options).await.unwrap();
+        let page = context.page();
+        page.goto("http://127.0.0.1:8099/local").await.unwrap();
+        let read = "() => new Promise(done => navigator.geolocation.getCurrentPosition(at => done([at.coords.latitude, \
+             document.body.innerText, screen.width, devicePixelRatio, navigator.maxTouchPoints > 0, navigator.language, \
+             new Date(0).getHours(), matchMedia('(prefers-color-scheme: dark)').matches, navigator.userAgent])))";
+        shown.push(page.evaluate(read, None).await.unwrap());
+    }
+    assert_eq!(shown[0][1], "http://127.0.0.1:8099/local");
+    assert_eq!(shown[0], shown[1]);
+}
+
+/// A session that is put in the place of another one keeps no service worker of it.
+#[tokio::test]
+#[ignore = "needs Blood Browser"]
+async fn another_session_has_no_worker_of_the_one_before() {
+    // A server of its own, whose every page is also the script of a worker.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut asked);
+            let (kind, body) = if asked.contains("/worker.js") {
+                ("text/javascript", "// Nothing.")
+            } else {
+                ("text/html", "<p>A</p>")
+            };
+            let length = body.len();
+            let head = "HTTP/1.1 200 OK\r\nConnection: close";
+            let _ = write!(
+                stream,
+                "{head}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\n\r\n{body}"
+            );
+        }
+    });
+    let count = "navigator.serviceWorker.getRegistrations().then(all => all.length)";
+    for engine in [Engine::Direct, Engine::Blood] {
+        let browser = engines::direct_browser(engine).await;
+        let context = browser.context(&url).await.unwrap();
+        let page = context.visit("/").await.unwrap();
+        let register =
+            format!("navigator.serviceWorker.register('/worker.js').then(() => {count})");
+        let name = engine.name();
+        assert_eq!(page.evaluate(&register, None).await.unwrap(), 1, "{name}");
+        context
+            .set_storage_state(&Default::default())
+            .await
+            .unwrap();
+        context.visit("/").await.unwrap();
+        assert_eq!(page.evaluate(count, None).await.unwrap(), 0, "{name}");
+    }
+}

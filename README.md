@@ -151,6 +151,10 @@ The `direct-chrome` feature adds `laravel_browser::direct`, an engine that start
 pipe, without Node. It is faster and covers less, and nothing uses it unless you call it. See
 [its figures](benches/engines/README.md) and [what it covers](benches/engines/COVERAGE.md).
 
+`Browser::launch_blood` drives Blood Browser instead, for a quick pass while tests are being written. Give it the path
+of its executable: nothing downloads it. A pass there isn't final, so run the tests on Chrome before a merge. See
+[what it gets wrong](benches/engines/BLOOD.md).
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;
