@@ -550,6 +550,8 @@ globalThis.__direct ??= (() => {
     seen: ({ selector }) => find(selector).slice(0, 100).some(isVisible),
     title: () => document.title,
     compiles: ({ source }) => __direct.guards.compiles(source),
+    tree: () => selectors().tree(),
+    selectorOf: ({ reference }) => selectors().selectorOf(reference),
     source: () => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + (document.documentElement?.outerHTML ?? ''),
     // Until the first match is there, visible, or none of these. Two matches of a strict one end the wait.
     await: ({ selector, state, strict, timeout }) =>

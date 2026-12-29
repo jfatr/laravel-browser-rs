@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use engines::differences::{self, Case, run};
 use engines::{
     Engine, Limits, Server, Tab, guards, more, operations, regressions, scenarios, selectors,
-    sessions, steps, uploads,
+    sessions, steps, trees, uploads,
 };
 use futures_util::StreamExt as _;
 
@@ -48,7 +48,7 @@ fn stops(outcome: &str) -> bool {
 
 /// The cases of every other test, and the ones of what the engine does on Blood Browser alone.
 fn cases() -> impl Iterator<Item = Case> {
-    let sets: [&[Case]; 8] = [
+    let sets: [&[Case]; 9] = [
         guards::CASES,
         differences::CASES,
         more::CASES,
@@ -57,6 +57,7 @@ fn cases() -> impl Iterator<Item = Case> {
         steps::CASES,
         sessions::CASES,
         operations::CASES,
+        trees::CASES,
     ];
     let known = regressions::CASES.iter();
     let known = known.map(|(name, page, steps, ..)| (*name, *page, *steps));
@@ -233,6 +234,36 @@ async fn expressions_are_told_from_statements() {
             let is = context.page().is_expression(script).await.unwrap();
             assert_eq!(is, wanted, "{script} on {}", engine.name());
         }
+    }
+}
+
+/// The names and the content of the files that a page gives. Blood Browser has to be able to write where this
+/// process does, which a jail may not let it.
+#[tokio::test]
+#[ignore = "needs Blood Browser"]
+async fn files_are_the_same_on_both() {
+    for engine in [Engine::Direct, Engine::Blood] {
+        let mut options = laravel_browser::direct::ContextOptions::default();
+        options.timeout = std::time::Duration::from_secs(3);
+        let browser = engines::direct_browser(engine).await;
+        let context = browser.context_with("", options).await.unwrap();
+        let page = context.page();
+        let html =
+            "data:text/html,<a href='data:text/plain,report' download=report.txt>A</a><b>None</b>";
+        page.goto(html).await.unwrap();
+        for _ in 0..2 {
+            let file = page.download(page.click("a")).await;
+            let file = file.unwrap_or_else(|error| panic!("{}: {error}", engine.name()));
+            assert_eq!(
+                (file.name.as_str(), &file.content[..]),
+                ("report.txt", &b"report"[..])
+            );
+        }
+        assert!(
+            page.download(page.click("b")).await.is_err(),
+            "{}",
+            engine.name()
+        );
     }
 }
 

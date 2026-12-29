@@ -138,6 +138,10 @@ impl Ready {
 pub struct Page {
     browser: Browser,
     session: String,
+    /// The number of its context.
+    context: String,
+    /// Held while a step waits for a download.
+    downloading: tokio::sync::Mutex<()>,
     /// The number of its window.
     window: Value,
     pub(super) tab: Arc<Tab>,
@@ -180,6 +184,7 @@ impl Page {
     pub(super) const fn new(
         browser: Browser,
         session: String,
+        context: String,
         window: Value,
         tab: Arc<Tab>,
         options: ContextOptions,
@@ -187,6 +192,8 @@ impl Page {
         Self {
             browser,
             session,
+            context,
+            downloading: tokio::sync::Mutex::const_new(()),
             window,
             tab,
             navigation_timeout: Mutex::new(options.timeout),
@@ -203,6 +210,18 @@ impl Page {
 
     pub(super) fn session(&self) -> &str {
         &self.session
+    }
+
+    pub(super) fn chrome(&self) -> &super::chrome::Chrome {
+        &self.browser.chrome
+    }
+
+    pub(super) fn context(&self) -> &str {
+        &self.context
+    }
+
+    pub(super) const fn downloading(&self) -> &tokio::sync::Mutex<()> {
+        &self.downloading
     }
 
     /// The keys that [`hold_key`](Self::hold_key) holds.
@@ -1074,6 +1093,19 @@ impl Page {
         Ok(strings(
             &self.act("texts", json!({ "selector": selector })).await?,
         ))
+    }
+
+    /// The roles, names, states and texts of the page, as the lines that Playwright's `ariaSnapshot` gives in its
+    /// `ai` mode. A frame is one line. `[ref=e5]` names an element for [`selector_of`](Self::selector_of).
+    pub async fn tree(&self) -> Result<String, Error> {
+        Ok(string(&self.act("tree", json!({})).await?))
+    }
+
+    /// A selector that finds the element of a ref of [`tree`](Self::tree) again, also in another run: by its test
+    /// id, or its role and name, and by its place among those like it when nothing else tells it apart.
+    pub async fn selector_of(&self, reference: &str) -> Result<String, Error> {
+        let argument = json!({ "reference": reference });
+        Ok(string(&self.act("selectorOf", argument).await?))
     }
 
     /// Run a script of the test in the page and await its value: an expression, or a function,

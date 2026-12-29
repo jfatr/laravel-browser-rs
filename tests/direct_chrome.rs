@@ -1096,3 +1096,79 @@ async fn no_other_browser_is_taken_for_blood() {
     assert!(failure.contains("Chrome/"), "{failure}");
     assert!(failure.contains("not Blood Browser"), "{failure}");
 }
+
+#[tokio::test]
+async fn a_download_gives_its_name_and_its_content() {
+    let browser = Browser::shared().unwrap();
+    let context = open(&browser).await;
+    let page = context.page();
+    let address = answering(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/csv\r\ncontent-disposition: attachment; filename=\"served.csv\"\r\n\
+         content-length: 5\r\nconnection: close\r\n\r\na,b,c",
+    );
+    let html = format!(
+        "data:text/html,<a id=text href='data:text/plain,report' download=..%252Freport.txt>Text</a>\
+         <a id=served href='{address}'>Served</a><a id=tab target=_blank href='{address}'>Tab</a><b>None</b>"
+    );
+    page.goto(&html).await.unwrap();
+    let text = page.download(page.click("#text")).await.unwrap();
+    assert_eq!(text.content, b"report");
+    assert!(!text.name.contains('/'), "{}", text.name);
+    for link in ["#served", "#tab"] {
+        let served = page.download(page.click(link)).await.unwrap();
+        assert_eq!(
+            (served.name.as_str(), served.content.as_slice()),
+            ("served.csv", &b"a,b,c"[..])
+        );
+    }
+    // The page stays, and a step without a download says so in its time.
+    assert_eq!(page.text("b").await.unwrap(), "None");
+    let none = page.download(page.click("b")).await;
+    assert!(matches!(none, Err(Error::Timeout(_))), "{none:?}");
+    let missing = page.download(page.click("#missing")).await;
+    assert!(matches!(missing, Err(Error::Timeout(_))), "{missing:?}");
+    let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten();
+    let mark = format!("laravel-direct-files-{}-", std::process::id());
+    let left: Vec<_> = left
+        .filter(|one| one.file_name().to_string_lossy().starts_with(&mark))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The address of a server that gives this answer to every request.
+fn answering(answer: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/file", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(&stream).lines();
+            while lines
+                .next()
+                .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
+            {}
+            let _ = (&stream).write_all(answer.as_bytes());
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn downloads_of_several_contexts_at_once_stay_apart() {
+    let browser = Browser::shared().unwrap();
+    let one = async |number: usize| {
+        let mut options = ContextOptions::default();
+        options.timeout = HUNG;
+        let context = browser.context_with("", options).await.unwrap();
+        let page = context.page();
+        let html = format!(
+            "data:text/html,<a href='data:text/plain,{number}' download={number}.txt>A</a>"
+        );
+        page.goto(&html).await.unwrap();
+        for _ in 0..3 {
+            let file = page.download(page.click("a")).await.unwrap();
+            assert_eq!(file.name, format!("{number}.txt"));
+            assert_eq!(file.content, number.to_string().into_bytes());
+        }
+    };
+    futures_util::future::join_all((0..6).map(one)).await;
+}

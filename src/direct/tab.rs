@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::Error;
 use super::page::ConsoleMessage;
+use super::{Error, downloads};
 
 /// The world [`page.js`](page.js) runs in.
 pub(super) const WORLD: &str = "laravel-direct";
@@ -68,6 +68,8 @@ pub(super) struct State {
     pub(super) worlds: HashMap<i64, (String, String)>,
     /// What the main frame's documents sent to each function of [`Page::listen`](super::Page::listen).
     pub(super) heard: Vec<(String, String)>,
+    /// The downloads since a step first asked for one.
+    pub(super) downloads: downloads::Downloads,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
     /// What the test set in the tab, for its workers and its frames in another process.
@@ -538,6 +540,17 @@ impl Tab {
     pub(super) fn close(&self, reason: &str) {
         self.state().closed.get_or_insert_with(|| reason.to_owned());
         self.changed.send_replace(());
+    }
+
+    /// What the browser says of its tabs and its downloads, whosever they are.
+    pub(super) fn follow_downloads(&self, event: &str, params: &Value) {
+        let is_own = {
+            let state = &mut *self.state();
+            (state.downloads).follow(event, params, |frame| state.frames.contains_key(frame))
+        };
+        if is_own {
+            self.changed.send_replace(());
+        }
     }
 
     /// A child session is gone.
