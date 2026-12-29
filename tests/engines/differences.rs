@@ -774,6 +774,7 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
+                "tree" => seen.push(tab.tree().await?),
                 // The elements that match, in order.
                 "ids" => {
                     let mut ids = Vec::new();

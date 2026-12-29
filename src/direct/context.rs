@@ -433,7 +433,7 @@ impl Context {
             chrome.ask("Browser.grantPermissions", granted).await?;
         }
         Ok(Self {
-            page: Page::new(browser, session, window, tab, options),
+            page: Page::new(browser, session, isolated.id.clone(), window, tab, options),
             isolated,
             base_url: base_url.trim_end_matches('/').to_owned(),
         })
