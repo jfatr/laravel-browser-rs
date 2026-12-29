@@ -781,6 +781,7 @@ pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> Stri
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
                 "page-errors" => seen.push(format!("{:?}", tab.page_errors())),
+                "tree" => seen.push(tab.tree().await?),
                 // The elements that match, in order.
                 "ids" => {
                     let mut ids = Vec::new();

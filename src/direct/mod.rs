@@ -25,6 +25,7 @@
 
 mod chrome;
 mod context;
+mod downloads;
 mod files;
 mod keyboard;
 mod page;
@@ -34,6 +35,7 @@ mod transport;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
 pub use self::context::{Context, ContextOptions, Cookie, Device, StorageState};
+pub use self::downloads::Download;
 pub use self::page::{Button, Click, ConsoleMessage, Page, Ready, Rect, State};
 pub use self::steps::Presence;
 

@@ -514,6 +514,13 @@ impl Chrome {
             {
                 self.end_session(session, "it was closed");
             }
+            // What only the steps that wait for a download ask for: see `downloads.rs`.
+            if event == "Target.targetCreated" || event.starts_with("Browser.download") {
+                let tabs: Vec<_> = self.routes().tabs.values().cloned().collect();
+                for tab in tabs {
+                    tab.follow_downloads(event, &message["params"]);
+                }
+            }
             return;
         };
         let (tab, source) = {

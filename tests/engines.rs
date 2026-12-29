@@ -211,6 +211,69 @@ async fn the_direct_engine_finds_fields_and_mixed_checkboxes() {
     assert!(!page.is_indeterminate("#m").await.unwrap());
 }
 
+/// The same for the lines of the page's tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_give_the_same_tree() {
+    use engines::trees::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
+/// Each ref of a tree has a selector that finds one element, and it is the one of the ref.
+#[tokio::test]
+async fn the_selector_of_a_ref_finds_its_element() -> Result<(), laravel_browser::direct::Error> {
+    let server = Server::start(1);
+    let browser = laravel_browser::direct::Browser::shared()?;
+    let refs = laravel_browser::Regex::new(r"\[ref=(e\d+)\]").unwrap();
+    for (name, html, _) in engines::trees::CASES {
+        let context = browser.context(&server.url).await?;
+        let page = context.visit("/").await?;
+        let argument = serde_json::Value::from(*html);
+        let write = "html => { document.body.innerHTML = html }";
+        page.evaluate(write, Some(&argument)).await?;
+        let tree = page.tree().await?;
+        for found in refs.captures_iter(&tree) {
+            let selector = page.selector_of(&found[1]).await?;
+            assert_eq!(page.count(&selector).await?, 1, "{name}: {selector}");
+            // A ref is of an element, so the same one gives the same selector.
+            assert_eq!(page.selector_of(&found[1]).await?, selector, "{name}");
+        }
+        assert_eq!(page.tree().await?, tree, "{name}");
+        page.evaluate("document.body.replaceChildren()", None)
+            .await?;
+        // The first one can be the body itself.
+        if let Some(found) = refs.captures_iter(&tree).last() {
+            assert!(page.selector_of(&found[1]).await.is_err(), "{name}");
+        }
+        context.close_and_wait().await?;
+    }
+    let context = browser.context(&server.url).await?;
+    let page = context.visit("/").await?;
+    let html = "<label>Customer <select><option>None<option>Acme</select></label>\
+        <button>Save</button><button>Save</button><button data-testid=pay>Pay</button>\
+        <input id=amount><input id=row-7><input placeholder='Say \"hi\"'>";
+    let write = "html => { document.body.innerHTML = html }";
+    page.evaluate(write, Some(&html.into())).await?;
+    let tree = page.tree().await?;
+    let mut selectors = Vec::new();
+    for found in refs.captures_iter(&tree) {
+        selectors.push(page.selector_of(&found[1]).await?);
+    }
+    for selector in [
+        r#"internal:role=combobox[name="Customer"s]"#,
+        r#"internal:role=button[name="Save"s] >> nth=1"#,
+        r#"internal:testid=[data-testid="pay"s]"#,
+        "#amount",
+        "internal:role=textbox >> nth=1",
+        r#"internal:role=textbox[name="Say \"hi\""s]"#,
+    ] {
+        assert!(
+            selectors.iter().any(|one| one == selector),
+            "{selector}: {selectors:#?}"
+        );
+    }
+    context.close_and_wait().await
+}
+
 async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
     use engines::differences::{RACES, run};
     use futures_util::StreamExt as _;
