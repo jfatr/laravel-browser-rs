@@ -171,7 +171,7 @@ impl<S> Browse<S> {
         })
     }
 
-    /// Open `path` of the frontend in a new page, such as `/dashboard`.
+    /// Open `path` of the frontend in a new page, such as `/dashboard`, or a whole URL.
     ///
     /// # Panics
     ///

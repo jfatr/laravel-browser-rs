@@ -23,14 +23,17 @@ impl Page {
         Self { page, base_url }
     }
 
-    /// Go to `path` on this test's lane of the frontend.
+    /// Go to `path` on this test's lane of the frontend, or to a whole `http://` or `https://` URL. After one of
+    /// another host, a path is of the frontend again.
     ///
     /// # Panics
     ///
     /// Panics when the page doesn't load.
     pub async fn visit(&self, path: &str) -> &Self {
         let page = self.page.clone();
-        let url = format!("{}{path}", self.base_url);
+        let is_whole = path.starts_with("http://") || path.starts_with("https://");
+        let base = if is_whole { "" } else { &self.base_url };
+        let url = format!("{base}{path}");
         let target = url.clone();
         self.check(
             "visit",
