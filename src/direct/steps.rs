@@ -25,6 +25,7 @@ impl Page {
 
     /// Hold a key down, for every later step until [`release_key`](Self::release_key).
     pub async fn hold_key(&self, key: &str) -> Result<(), Error> {
+        self.check_keys(key)?;
         let event = self.held().down(key)?;
         self.input(key_commands(vec![event]), self.deadline()).await
     }
@@ -217,7 +218,7 @@ impl Page {
         let limit = self.timeout();
         let source = format!("({})({})", include_str!("wire.js"), Value::from(script));
         let evaluated = async {
-            let world = self.tab.wait(|state| state.page_world.clone()).await?;
+            let world = self.tab.world(|state| &state.page_world).await?;
             self.in_page(&world, &source).await
         };
         tokio::time::timeout(limit, evaluated)
@@ -253,7 +254,7 @@ impl Page {
         let deadline = Deadline::after(limit);
         let held = async {
             loop {
-                let world = self.tab.wait(|state| state.page_world.clone()).await?;
+                let world = self.tab.world(|state| &state.page_world).await?;
                 match self.look(&world, script, deadline).await {
                     Err(error) if is_replaced(&error) => {
                         let mut state = self.tab.state();

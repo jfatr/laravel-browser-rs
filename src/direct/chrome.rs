@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use super::Error;
 use super::context::{Context, ContextOptions};
-use super::tab::{Setting, Source, Tab};
+use super::tab::{ON_BLOOD, SCRIPT, Setting, Source, Tab};
 
 /// The switches Playwright 1.65 starts Chromium with, so both engines run the same browser.
 const SWITCHES: &[&str] = &[
@@ -82,6 +82,9 @@ kill -KILL "$guard"
 rm -rf -- "$profile"
 "#;
 
+/// How Blood Browser begins its own version.
+const BLOOD: &str = "blood-browser ";
+
 /// How long Chrome may take to answer what is no step of a page, such as opening a context.
 const ANSWER: Duration = Duration::from_secs(30);
 
@@ -111,10 +114,39 @@ impl Browser {
             Some(executable) => executable.clone(),
             None => find_chrome()?,
         };
-        let pipes = Chrome::start(&executable, &options.args).map_err(|error| {
+        Self::start(&executable, &options.args, false)
+    }
+
+    /// Start [Blood Browser](https://github.com/context-dot-dev/blood-browser) instead, for a quick pass
+    /// while tests are being written. It isn't Chrome: a test that passes on it has to pass on Chrome too.
+    ///
+    /// Nothing looks for it or downloads it: `options` has the path of its executable. The browser says
+    /// what it is, and any other one is an error.
+    pub async fn launch_blood(options: &LaunchOptions) -> Result<Self, Error> {
+        let Some(executable) = &options.executable else {
+            return Err(Error::Chrome(
+                "Blood Browser needs the path of its executable".into(),
+            ));
+        };
+        let browser = Self::start(executable, &options.args, true)?;
+        let version = browser.version().await.map_err(|error| {
+            let path = executable.display();
+            Error::Chrome(format!("couldn't start Blood Browser at {path}: {error}"))
+        })?;
+        if version.starts_with(BLOOD) {
+            return Ok(browser);
+        }
+        let path = executable.display();
+        Err(Error::Chrome(format!(
+            "{path} says that it is {version}, not Blood Browser"
+        )))
+    }
+
+    fn start(executable: &Path, args: &[String], is_blood: bool) -> Result<Self, Error> {
+        let chrome = Chrome::start(executable, args, is_blood).map_err(|error| {
             Error::Chrome(format!("couldn't start {}: {error}", executable.display()))
         })?;
-        Ok(Self { chrome: pipes })
+        Ok(Self { chrome })
     }
 
     /// The process's Chrome, started on first use and again if it stopped.
@@ -134,10 +166,14 @@ impl Browser {
         !self.chrome.has_quit()
     }
 
-    /// The browser's name and version, such as `HeadlessChrome/159.0.8154.112`.
+    /// The browser's name and version, such as `HeadlessChrome/159.0.8154.112` or `blood-browser 0.1.12`.
     pub async fn version(&self) -> Result<String, Error> {
         let version = self.chrome.ask("Browser.getVersion", json!({})).await?;
-        Ok(version["product"].as_str().unwrap_or_default().to_owned())
+        // Blood gives a version of Chrome as its product, for the clients that look at it.
+        let own = version["revision"].as_str();
+        let name = own.filter(|own| own.starts_with(BLOOD));
+        let name = name.or_else(|| version["product"].as_str());
+        Ok(name.unwrap_or_default().to_owned())
     }
 
     /// Open a context of its own, with one tab: no cookies or storage from any other.
@@ -296,10 +332,12 @@ pub(super) struct Chrome {
     _alive: PipeWriter,
     last_id: AtomicU64,
     has_quit: Arc<AtomicBool>,
+    /// Whether it is Blood Browser instead.
+    pub(super) is_blood: bool,
 }
 
 impl Chrome {
-    fn start(executable: &Path, args: &[String]) -> std::io::Result<Arc<Self>> {
+    fn start(executable: &Path, args: &[String], is_blood: bool) -> std::io::Result<Arc<Self>> {
         let (input, commands) = std::io::pipe()?;
         let (events, output) = std::io::pipe()?;
         let (watched, alive) = std::io::pipe()?;
@@ -319,6 +357,7 @@ impl Chrome {
             _alive: alive,
             last_id: AtomicU64::new(0),
             has_quit: Arc::default(),
+            is_blood,
         });
         // The reader holds no strong handle: Chrome quits when the last user of it goes.
         let reader = Arc::downgrade(&chrome);
@@ -334,6 +373,11 @@ impl Chrome {
 
     fn routes(&self) -> MutexGuard<'_, Routes> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What runs in each document.
+    pub(super) const fn script(&self) -> &'static str {
+        if self.is_blood { ON_BLOOD } else { SCRIPT }
     }
 
     pub(super) fn has_quit(&self) -> bool {
@@ -477,6 +521,12 @@ impl Chrome {
             }) = pending
             {
                 let answer = match message["error"]["message"].as_str() {
+                    Some(error) if self.is_blood => Err(Error::Protocol {
+                        method,
+                        message: format!(
+                            "{error} (this is Blood Browser: run this test on Chrome)"
+                        ),
+                    }),
                     Some(error) => Err(Error::Protocol {
                         method,
                         message: error.to_owned(),

@@ -245,13 +245,19 @@ globalThis.__direct ??= (() => {
   };
   // The aims that are looking. One whose step ended meanwhile is out, and leaves no guard.
   const aiming = new Set();
-  const hit = ([x, y], target) => {
+  const topmost = ([x, y]) => {
     let element = document.elementFromPoint(x, y);
     while (element?.shadowRoot) {
       const inner = element.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === element) break;
       element = inner;
     }
+    return element;
+  };
+  const hit = (point, target) => {
+    const element = topmost(point);
+    const cut = __direct.guards?.cut(point, element);
+    if (cut) return cut;
     for (let around = element; around; around = around.assignedSlot ?? outOf(around)) if (around === target) return null;
     return element ? `${describe(element)} intercepts pointer events` : 'element is outside of the viewport';
   };
@@ -360,6 +366,8 @@ globalThis.__direct ??= (() => {
               if (isTaken()) return TAKEN;
               element.scrollIntoViewIfNeeded(true);
               const point = pointOf(element) ?? fail('element', isVisible(element) ? 'Element is outside of the viewport' : 'Element is not visible');
+              const cut = __direct.guards?.cut(point, topmost(point));
+              if (cut) fail('element', cut);
               // Its input lands wherever it lands.
               take(element, null);
               return { point };
@@ -418,16 +426,17 @@ globalThis.__direct ??= (() => {
           control.focus();
           if (control.isContentEditable) getSelection().selectAllChildren(control);
           else control.select();
-          return { typed: true };
+          return { typed: true, value: __direct.guards?.fits(control, value) };
         }),
       ),
     // A field that takes the focus here has its caret at the start, and one that had it keeps its caret.
-    focus: ({ selector, timeout, keep }) =>
+    focus: ({ selector, timeout, keep, text }) =>
       waiting(
         `focus ${selector}`,
         timeout,
         strictly(selector, [], (element) => {
           const control = controlOf(element);
+          __direct.guards?.types(control, text ?? '');
           const had = control.getRootNode().activeElement === control;
           control.focus();
           if (!had && !keep && control instanceof HTMLInputElement && typed.includes(control.type)) {
@@ -706,9 +715,10 @@ globalThis.__direct ??= (() => {
   };
 
   return {
-    // What `selectors.js` takes from here, and where it goes.
-    base: { fail, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively },
+    // What `selectors.js` and `blood.js` take from here, and where they go. Chrome needs no guards.
+    base: { fail, describe, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively },
     selectors: null,
+    guards: null,
     carrier: () => upload.carrier,
     run: async (operation, argument) => {
       try {

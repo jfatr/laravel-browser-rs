@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::Error;
 use super::chrome::{Browser, Chrome, children, limited, received};
 use super::page::{self, Page};
-use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
+use super::tab::{Setting, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -382,7 +382,7 @@ impl Context {
         };
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
-        let tab = Arc::new(Tab::new(&target));
+        let tab = Arc::new(Tab::new(&target, chrome.is_blood));
         chrome.add_tab(&session, Arc::clone(&tab));
         let families = json!({ "fontFamilies": fonts() });
         tab.state().keep(Setting {
@@ -405,7 +405,7 @@ impl Context {
             (
                 "Page.addScriptToEvaluateOnNewDocument",
                 // Not in the empty document, which few tests use: see `Page::world`.
-                json!({ "source": SCRIPT, "worldName": WORLD }),
+                json!({ "source": chrome.script(), "worldName": WORLD }),
             ),
             ("Page.setFontFamilies", families),
             (
@@ -419,7 +419,12 @@ impl Context {
         for done in set_up {
             done.await?;
         }
-        for (method, params) in options.commands() {
+        let mut commands = options.commands();
+        // Blood Browser says only there that a page didn't load.
+        if chrome.is_blood && !options.follows_network {
+            commands.push(("Network.enable", json!({})));
+        }
+        for (method, params) in commands {
             let kept = params.clone();
             tab.state().keep(Setting {
                 method,
@@ -508,7 +513,7 @@ impl Context {
 
     /// Add cookies, in the place of those with the same name, domain and path. One that ended is deleted.
     pub async fn add_cookies(&self, cookies: &[Cookie]) -> Result<(), Error> {
-        self.storage("Storage.setCookies", written(cookies)?)
+        self.storage("Storage.setCookies", self.written(cookies)?)
             .await
             .map(drop)
     }
@@ -543,7 +548,7 @@ impl Context {
     /// origins that it showed goes, whether `state` has them or not. The current page stays as it is.
     pub async fn set_storage_state(&self, state: &StorageState) -> Result<(), Error> {
         // A state that can't be written leaves the one there is.
-        let cookies = written(&state.cookies)?;
+        let cookies = self.written(&state.cookies)?;
         self.page.clear_cache().await?;
         self.clear_cookies().await?;
         if !state.cookies.is_empty() {
@@ -568,9 +573,14 @@ impl Context {
                     ),
                 )
                 .await?;
+                let types = if self.chrome().is_blood {
+                    "indexeddb,cache_storage"
+                } else {
+                    "indexeddb,service_workers,cache_storage,file_systems"
+                };
                 page.call(
                     "Storage.clearDataForOrigin",
-                    json!({ "origin": origin, "storageTypes": "indexeddb,service_workers,cache_storage,file_systems" }),
+                    json!({ "origin": origin, "storageTypes": types }),
                 )
                 .await?;
             }
@@ -588,6 +598,20 @@ impl Context {
             .ask("Browser.getVersion", json!({}))
             .await?;
         Ok(text(&version, "userAgent"))
+    }
+
+    fn written(&self, cookies: &[Cookie]) -> Result<Value, Error> {
+        // Chrome refuses these by itself, and Blood Browser says nothing.
+        let is_wrong =
+            |text: &str| text.contains(|letter: char| letter == ';' || letter.is_control());
+        let mut all = cookies.iter().filter(|_| self.chrome().is_blood);
+        if let Some(wrong) = all.find(|cookie| is_wrong(&cookie.name) || is_wrong(&cookie.value)) {
+            return Err(Error::Script(format!(
+                "the cookie {:?} has letters that no cookie can have",
+                wrong.name
+            )));
+        }
+        written(cookies)
     }
 
     const fn chrome(&self) -> &Arc<Chrome> {
@@ -624,7 +648,7 @@ impl<'a> Blank<'a> {
         // From here on dropping it closes the tab.
         let mut blank = Self {
             context,
-            tab: Arc::new(Tab::new(&target)),
+            tab: Arc::new(Tab::new(&target, chrome.is_blood)),
             target,
             session: String::new(),
         };
