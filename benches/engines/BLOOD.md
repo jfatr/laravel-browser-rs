@@ -50,10 +50,12 @@ engine makes up for:
 A step that fails for one of these says `run this test on Chrome`. With all that no case is a wrong pass. That is what these
 cases show, and not that there are no others.
 
-These differences stay. None lets a wrong test pass in the cases:
+These differences stay. None lets a wrong test pass in the cases, but one that looks at exactly these can end otherwise:
 
 - Pictures, whose fonts differ. Don't keep one from Blood as the reference.
 - The text of a `TypeError` names the callee in another way.
+- A field that was filled sends a `change` event more when it loses the focus, and a native drag some more moves.
+- To open the same fragment twice in a row leaves one entry of the history, and not two, so going back goes further.
 - `autofocus` comes some milliseconds after `load`.
 - A `mousemove` that the engine stopped, because something covered the element, isn't sent again when the pointer
   stays where it is.
