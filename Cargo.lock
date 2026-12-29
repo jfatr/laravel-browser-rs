@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-browser-rs"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "axum",
  "base64",

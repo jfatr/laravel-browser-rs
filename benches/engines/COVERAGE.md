@@ -64,7 +64,7 @@ what `migration/browser-ops.php` generates.
 | `add_style_tag`, `set_content` | Easy | |
 | Dialogs | Dismissed as Playwright does; answering them is easy | |
 | Uploads (`attach`, `setInputFiles`) | Covered | `Page::set_input_files`: one, several or none, to hidden and disabled inputs and by a label. The events and the types of the usual extensions are Playwright's. A text field is an error, where Playwright does nothing and goes on. Folders (`webkitdirectory`) are missing, as in playwright-rs |
-| Downloads | Hard | `Browser.setDownloadBehavior` for each context, following the events by identifier, keeping the file and deleting it: a folder and a lifetime to manage |
+| Downloads | Checked | `Page::download`: the name and the content of the file that a step downloads, also from a tab that the step opens |
 | Frames (`withinFrame`) | Hard | Everything here follows one frame. Each frame needs its own world and lifecycle, points added up through its parents, and a frame of another site is another session (`Target.setAutoAttach`) |
 | Tabs that the page opens | Hard | The same work as frames of another site, plus which one is the current page |
 | Accessibility (axe) | Covered | `Page::evaluate_everywhere` puts the script in the page and its frames. A frame of another process is an error |

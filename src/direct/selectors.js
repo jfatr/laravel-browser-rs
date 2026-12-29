@@ -330,6 +330,12 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
     // `reference`, a `label` or a `description`. A hidden element that one of these names is read, with
     // what is hidden in it: `open`.
     const alternative = (element, how) => {
+      const text = told(element, how);
+      // Another element says the name of a drawing, and of what `aria-labelledby` names.
+      if (text.trim() && tagOf(element) !== 'SVG' && !element.hasAttribute('aria-labelledby')) how.from?.add(element);
+      return text;
+    };
+    const told = (element, how) => {
       const { as, open, seen, all } = how;
       if (seen.has(element)) return '';
       if (!all && (isIgnored(element) || (!open && isHidden(element)))) {
@@ -457,12 +463,19 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
       remember(all ? 'fullname' : 'name', element, () =>
         NAMELESS.has(roleOf(element)) ? '' : normalize(alternative(element, { as: 'self', open: false, seen: new Set(), all })),
       );
+    // A name with the elements whose text is in it.
+    const sourcedName = (element) => {
+      const from = new Set();
+      const name = NAMELESS.has(roleOf(element)) ? '' : normalize(alternative(element, { as: 'self', open: false, seen: new Set(), from }));
+      from.delete(element);
+      return { name, from };
+    };
     const descriptionOf = (element, all) => {
       if (!element.hasAttribute('aria-describedby')) return normalize(element.getAttribute('aria-description') ?? element.getAttribute('title'));
       const parts = refsOf(element, 'aria-describedby');
       return normalize(parts.map((part) => alternative(part, { as: 'description', open: isHidden(part), seen: new Set(), all })).join(' '));
     };
-    return { ROLES, TAKES, roleOf, stateOf, nameOf, descriptionOf, isHidden, isDisabled, checkedState, isReadonly };
+    return { ROLES, TAKES, roleOf, stateOf, nameOf, sourcedName, descriptionOf, generated, isHidden, isDisabled, checkedState, isReadonly };
   }
 
   // --- `name[attribute="value"i]` -----------------------------------------------------------------
@@ -895,12 +908,227 @@ __direct.selectors ??= (({ fail, normalize, during, remember, tagOf, isElement, 
     return found;
   };
 
-  return {
-    roles,
-    find: (selector) => {
-      const steps = parse(selector);
-      if (steps[0].each.isFilter) refuse('there is nothing yet for the first part to filter', selector);
-      return during(() => run(steps, document));
-    },
+  const find = (selector) => {
+    const steps = parse(selector);
+    if (steps[0].each.isFilter) refuse('there is nothing yet for the first part to filter', selector);
+    return during(() => run(steps, document));
   };
+
+  // --- The page as a tree of roles ----------------------------------------------------------------
+  // The lines that Playwright's `ariaSnapshot` gives in its `ai` mode, but for what is inside frames.
+  const INVALID = words('application checkbox columnheader combobox gridcell listbox radiogroup rowheader searchbox slider spinbutton switch textbox tree');
+  // Their names say which one they are, even when the lines inside say the same.
+  const IDENTIFIED = words(
+    'alertdialog dialog banner complementary contentinfo form main navigation region search application document figure group grid ' +
+      'listbox menu menubar radiogroup tablist tabpanel toolbar tree treegrid table columnheader rowheader',
+  );
+  const refs = new WeakMap();
+  const referred = new Map();
+  const refOf = (element) => {
+    if (!refs.has(element)) {
+      const ref = `e${referred.size + 1}`;
+      refs.set(element, ref);
+      referred.set(ref, new WeakRef(element));
+    }
+    return refs.get(element);
+  };
+  const boxOf = (element) => {
+    const { display } = styleOf(element);
+    if (display === 'contents') {
+      const child = [...element.childNodes].find((node) => (isElement(node) ? isVisible(node) : isText(node) && isTextShown(node)));
+      return { isSeen: !!child, isInline: !!child && isText(child) };
+    }
+    return { isSeen: isVisible(element), isInline: display === 'inline' && isStyledVisible(element) };
+  };
+  const isLine = (child) => typeof child === 'string';
+  const nodeOf = (element) => {
+    const { TAKES, roleOf, stateOf, checkedState, sourcedName } = roles();
+    const isFrame = ['IFRAME', 'FRAME'].includes(element.nodeName);
+    const role = isFrame ? 'iframe' : (roleOf(element) ?? 'generic');
+    if (role === 'none' || role === 'presentation') return null;
+    const { isSeen, isInline } = boxOf(element);
+    if (role === 'generic' && isInline && element.childNodes.length === 1 && isText(element.firstChild)) return null;
+    const { name, from } = isFrame ? { name: '', from: new Set() } : sourcedName(element);
+    const { cursor, pointerEvents } = styleOf(element);
+    const node = { role, name, from, element, children: [], props: [], marks: [] };
+    node.ref = isFrame || (isSeen && pointerEvents !== 'none') ? refOf(element) : null;
+    node.isPointed = cursor === 'pointer';
+    node.isActive = document.activeElement === element && document.hasFocus();
+    if (isFrame) return node;
+    const mark = (what, value) => value && node.marks.push(value === true ? `[${what}]` : `[${what}=${value}]`);
+    if (TAKES.checked.has(role)) mark('checked', checkedState(element, true));
+    if (TAKES.disabled.has(role)) mark('disabled', stateOf.disabled(element));
+    if (TAKES.expanded.has(role)) mark('expanded', stateOf.expanded(element));
+    if (node.isActive) mark('active', true);
+    if (INVALID.has(role)) {
+      const invalid = element.getAttribute('aria-invalid')?.trim().toLowerCase();
+      mark('invalid', !!invalid && invalid !== 'false' && (['grammar', 'spelling'].includes(invalid) ? invalid : true));
+    }
+    if (TAKES.level.has(role)) mark('level', stateOf.level(element) && String(stateOf.level(element)));
+    if (TAKES.pressed.has(role)) mark('pressed', stateOf.pressed(element));
+    if (TAKES.selected.has(role)) mark('selected', stateOf.selected(element));
+    if (element.getAttribute('aria-hidden')?.toLowerCase() === 'true') {
+      mark('aria-hidden', true);
+      node.hasProps = true;
+    }
+    const isField = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+    if (isField && !['checkbox', 'radio', 'file'].includes(element.type)) node.children.push(element.value);
+    return node;
+  };
+  const grow = (root) => {
+    const { isHidden, generated } = roles();
+    const seen = new Set();
+    const visit = (parent, item, isShown) => {
+      if (seen.has(item)) return;
+      seen.add(item);
+      if (isText(item)) {
+        const around = item.parentElement;
+        const isShut = around && ((around.shadowRoot && !item.assignedSlot) || (tagOf(around) === 'DETAILS' && !around.open));
+        if (isShown && !isShut && parent.role !== 'textbox') parent.children.push(item.nodeValue);
+        return;
+      }
+      if (!isElement(item)) return;
+      const isHere = !isHidden(item) || isVisible(item);
+      const own = isHere ? nodeOf(item) : null;
+      if (own) parent.children.push(own);
+      const node = own ?? parent;
+      const space = (styleOf(item).display || 'inline') !== 'inline' || item.nodeName === 'BR' ? ' ' : '';
+      node.children.push(space, generated(item, '::before') ?? '');
+      const slotted = item.nodeName === 'SLOT' ? item.assignedNodes() : [];
+      if (slotted.length > 0) for (const child of slotted) visit(node, child, isHere);
+      else {
+        for (const child of item.childNodes) if (!child.assignedSlot) visit(node, child, isHere);
+        for (const child of item.shadowRoot?.childNodes ?? []) visit(node, child, isHere);
+      }
+      for (const child of refsOf(item, 'aria-owns')) visit(node, child, isHere);
+      node.children.push(generated(item, '::after') ?? '', space);
+      if (node.role === 'link' && item.hasAttribute('href')) {
+        node.props.push(['url', item.getAttribute('href').replace(/^(data:[^,]*,)[\s\S]*/, '$1\u2026')]);
+      }
+      const placeholder = item.getAttribute('placeholder');
+      if (node.role === 'textbox' && placeholder !== null && placeholder !== node.name) node.props.push(['placeholder', placeholder]);
+    };
+    const top = { role: 'fragment', name: '', children: [], props: [], marks: [], from: new Set() };
+    visit(top, root, true);
+    return top;
+  };
+  // Takes out what says nothing: empty boxes, and names that the lines inside repeat.
+  const trim = (top) => {
+    const around = [];
+    // Refs that are in a name, and whose own lines did not come yet.
+    const pending = new Set();
+    const isTarget = (node) => node.ref && node.isPointed && !around.some((other) => other.ref && other.isPointed);
+    const isPlain = (node) => node.role === 'generic' && !node.isActive && !node.hasProps && node.props.length === 0;
+    // What stays of a node, once what is inside it was trimmed.
+    const left = (node) => {
+      const kids = [];
+      let text = '';
+      const flush = () => {
+        const line = normalize(text);
+        if (line) kids.push(line);
+        text = '';
+      };
+      for (const child of node.children) {
+        if (isLine(child)) text += child;
+        else {
+          flush();
+          kids.push(child);
+        }
+      }
+      flush();
+      node.children = kids.length === 1 && kids[0] === node.name ? [] : kids;
+      if (node.role === 'img' && !node.name && node.children.length === 0 && !isTarget(node)) return [];
+      if (node.ref && node.inside.length > 0) {
+        if (!IDENTIFIED.has(node.role) && node.inside.every((ref) => !pending.has(ref))) node.name = '';
+        else for (const ref of node.inside) pending.delete(ref);
+      }
+      const [child] = node.children;
+      if (node.role === 'generic' && !node.hasProps && node.props.length === 0 && node.children.length === 1 && !isLine(child)) {
+        if (isPlain(child) && !child.name && child.children.length === 1 && isLine(child.children[0])) node.children = child.children;
+      }
+      const parent = around.at(-1);
+      if (parent?.name && isPlain(node)) {
+        const [only] = node.children;
+        const said = node.name ? (only === undefined ? node.name : null) : node.children.length === 1 && isLine(only) ? only : null;
+        if (said === parent.name) {
+          if (node.ref) pending.add(node.ref);
+          return [];
+        }
+      }
+      const isBox = node.role === 'generic' && !node.name && node.children.length < 2 && node.children.every((kid) => !isLine(kid) && kid.ref);
+      return isBox && (node.children.length > 0 || !isTarget(node)) ? node.children : [node];
+    };
+    const walk = (node) => {
+      around.push(node);
+      node.children = node.children.flatMap((child) => {
+        if (isLine(child)) return [child];
+        child.inside = [...child.from].map((element) => shown.get(element)).filter((ref) => ref && ref !== child.ref);
+        if (child.ref) {
+          for (const ref of child.inside) pending.add(ref);
+          if (child.role !== 'generic' || !child.children.every(isLine)) pending.delete(child.ref);
+        }
+        walk(child);
+        return left(child);
+      });
+      around.pop();
+    };
+    const shown = new Map();
+    const index = (node) => {
+      if (node.ref) shown.set(node.element, node.ref);
+      for (const child of node.children) if (!isLine(child)) index(child);
+    };
+    index(top);
+    walk(top);
+    left(top);
+    return top.children;
+  };
+  const needsQuotes = (text) =>
+    text === '' ||
+    /^\s|\s$|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|^-|[\n:](\s|$)|\s#|[\n\r]|^[&*\],?!>|@"'#%]|[{}`]|^\[/.test(text) ||
+    !Number.isNaN(Number(text)) ||
+    /^([yn~]|yes|no|true|false|on|off|null|[-+]?\.(inf|nan))$/i.test(text);
+  const keyed = (text) => (needsQuotes(text) ? `'${text.replaceAll("'", "''")}'` : text);
+  const valued = (text) =>
+    needsQuotes(text) ? JSON.stringify(text).replace(/\\u00([0-9a-f]{2})|[\x7f-\x9f]/g, (found, code) => `\\x${code ?? found.charCodeAt(0).toString(16)}`) : text;
+  const write = (nodes, depth, isInPointer) =>
+    nodes.flatMap((node) => {
+      const start = `${'  '.repeat(depth)}- `;
+      if (isLine(node)) return [`${start}text: ${valued(node)}`];
+      const isPointer = node.ref && node.isPointed && !isInPointer;
+      const name = node.name && node.name.length <= 900 ? [JSON.stringify(node.name)] : [];
+      const marks = [...node.marks, ...(node.ref ? [`[ref=${node.ref}]`] : []), ...(isPointer ? ['[cursor=pointer]'] : [])];
+      const key = start + keyed([node.role, ...name, ...marks].join(' '));
+      const { props, children } = node;
+      if (props.length === 0 && children.length === 0) return [key];
+      if (props.length === 0 && children.length === 1 && isLine(children[0])) return [`${key}: ${valued(children[0])}`];
+      return [`${key}:`, ...props.map(([what, value]) => `  ${start}/${what}: ${valued(value)}`), ...write(children, depth + 1, isInPointer || isPointer)];
+    });
+  const tree = () => (document.body ? during(() => write(trim(grow(document.body)), 0, false).join('\n')) : '');
+
+  // A selector that finds an element of the tree again in another run: what a person sees of it first.
+  const selectorOf = (ref) => {
+    const element = referred.get(ref)?.deref();
+    if (!element?.isConnected) return fail('element', `no element has the ref ${ref} now`);
+    const quote = (text) => `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+    const { ROLES, roleOf, nameOf } = roles();
+    const [role, name] = during(() => [roleOf(element), nameOf(element)]);
+    const written = (attribute) => element.getAttribute(attribute)?.trim() && element.getAttribute(attribute);
+    const options = [];
+    if (written('data-testid')) options.push(`internal:testid=[data-testid=${quote(written('data-testid'))}s]`);
+    if (ROLES.has(role) && name) options.push(`internal:role=${role}[name=${quote(name)}s]`);
+    // One with a number is often of a row, or made for each page.
+    if (written('id') && !/\d/.test(element.id)) options.push(`#${CSS.escape(element.id)}`);
+    if (written('placeholder')) options.push(`internal:attr=[placeholder=${quote(written('placeholder'))}s]`);
+    const unique = options.find((option) => {
+      const found = find(option);
+      return found.length === 1 && found[0] === element;
+    });
+    if (unique) return unique;
+    if (ROLES.has(role)) options.push(`internal:role=${role}`);
+    options.push(element.localName);
+    const [first, place] = options.map((option) => [option, find(option).indexOf(element)]).find(([, at]) => at >= 0);
+    return `${first} >> nth=${place}`;
+  };
+
+  return { roles, find, tree, selectorOf };
 })(__direct.base);

@@ -8,6 +8,7 @@ pub mod scenarios;
 pub mod selectors;
 pub mod sessions;
 pub mod steps;
+pub mod trees;
 pub mod uploads;
 
 use std::cell::{OnceCell, RefCell};
@@ -574,6 +575,22 @@ impl Tab {
             |page| Ok(page.locator(target).is_visible().await?),
             |tab| Ok(tab.is_visible(selector).await?)
         )
+    }
+
+    /// The tree of roles, with `[ref]` where each engine has a number of its own.
+    pub async fn tree(&self) -> Step<String> {
+        let tree: Step<String> = step!(
+            self,
+            "read",
+            |page| {
+                let options = pw::protocol::AriaSnapshotOptions::default()
+                    .mode(pw::protocol::AriaSnapshotMode::Ai);
+                Ok(page.locator("body").aria_snapshot(options).await?)
+            },
+            |tab| Ok(tab.tree().await?)
+        );
+        let refs = laravel_browser::Regex::new(r"\[ref=e\d+\]").unwrap();
+        Ok(refs.replace_all(&tree?, "[ref]").into_owned())
     }
 
     pub async fn count(&self, selector: &str) -> Step<usize> {
