@@ -25,6 +25,24 @@ async fn case_context_is_local_to_one_browser() {
     a.visit("/").await.assert_see("case-first").await;
     server.abort();
 }
+#[tokio::test]
+async fn a_whole_url_leaves_the_paths_to_the_frontend() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new().fallback(|headers: HeaderMap, uri: axum::http::Uri| async move {
+        format!("{} {uri}", headers["host"].to_str().unwrap())
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browse::connect(&format!("http://127.0.0.1:{port}")).await;
+    let page = browser
+        .visit(&format!("http://shop.localhost:{port}/a?b=1"))
+        .await;
+    page.assert_see(&format!("shop.localhost:{port} /a?b=1"))
+        .await;
+    page.visit("/c").await;
+    page.assert_see(&format!("127.0.0.1:{port} /c")).await;
+    server.abort();
+}
 #[test]
 fn normalization_needs_no_browser() {
     assert_eq!(
