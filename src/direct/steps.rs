@@ -206,6 +206,11 @@ impl Page {
 
     /// Whether `source` can be read as an expression, a function included. Nothing of it runs.
     pub async fn is_expression(&self, source: &str) -> Result<bool, Error> {
+        if self.is_on_blood() {
+            // It compiles nothing for the command below, and says that all is well.
+            let source = Value::from(format!("({source}\n)"));
+            return Ok(self.act("compiles", json!({ "source": source })).await? == true);
+        }
         let compiled = json!({ "expression": format!("({source}\n)"), "sourceURL": "", "persistScript": false });
         let compiled = self.ask("Runtime.compileScript", compiled).await?;
         Ok(compiled["exceptionDetails"].is_null())

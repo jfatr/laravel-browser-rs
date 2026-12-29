@@ -211,6 +211,31 @@ async fn a_context_shows_the_same_on_both() {
     assert_eq!(shown[0], shown[1]);
 }
 
+/// Blood Browser says that it can compile any script.
+#[tokio::test]
+#[ignore = "needs Blood Browser"]
+async fn expressions_are_told_from_statements() {
+    for engine in [Engine::Direct, Engine::Blood] {
+        let context = engines::direct_browser(engine).await.context("").await;
+        let context = context.unwrap();
+        // The policy of a page is about its own scripts.
+        let page = "data:text/html,<meta http-equiv=content-security-policy content=\"script-src 'none'\">";
+        context.page().goto(page).await.unwrap();
+        for (script, wanted) in [
+            ("() => 1", true),
+            ("{ a: 1 }", true),
+            ("1 // A note.", true),
+            ("return 1", false),
+            ("1; 2", false),
+            ("let x = 1; x", false),
+            ("missing()", true),
+        ] {
+            let is = context.page().is_expression(script).await.unwrap();
+            assert_eq!(is, wanted, "{script} on {}", engine.name());
+        }
+    }
+}
+
 /// A session that is put in the place of another one keeps no service worker of it.
 #[tokio::test]
 #[ignore = "needs Blood Browser"]

@@ -43,6 +43,7 @@ engine makes up for:
 | A page that doesn't load leaves the one before, where a test could go on | The URL is the one of Chrome's error page, and every step fails until the tab goes elsewhere |
 | A text longer than `maxlength` leaves the field empty | Fills what fits, and fails with letters beyond ASCII |
 | A sign or a point typed into a number field deletes what it had | Fails. `fill` works |
+| Says that it can compile any script, so statements are taken for an expression | Tries by itself |
 | Meta edits as Control does, on Linux too | Fails, but on macOS |
 | Has no command to clear the service workers of an origin, so no session could be restored | Unregisters those of the current page with a script. Those of other origins that the tab showed may stay |
 

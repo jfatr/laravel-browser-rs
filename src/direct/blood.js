@@ -121,6 +121,16 @@ __direct.guards ??= (() => {
       if (!/^[\0-\x7f]*$/.test(value)) fail('element', `the text is longer than the maxlength of ${describe(control)}: ${ON_CHROME}`);
       return value.slice(0, control.maxLength);
     },
+    // Whether a script can be read, without running it.
+    compiles: (source) => {
+      try {
+        new Function(source);
+        return true;
+      } catch (error) {
+        if (error instanceof SyntaxError) return false;
+        throw error;
+      }
+    },
     // A number field loses what it has when a key makes it no number for a moment, as `1.` does.
     types: (control, text) => {
       if (control.type === 'number' && /[^\d\r\n\t]/.test(text)) fail('element', `Blood Browser types only digits into ${describe(control)}: ${ON_CHROME}`);

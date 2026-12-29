@@ -197,6 +197,10 @@ impl Page {
         }
     }
 
+    pub(super) fn is_on_blood(&self) -> bool {
+        self.browser.chrome.is_blood
+    }
+
     pub(super) fn session(&self) -> &str {
         &self.session
     }
@@ -810,7 +814,7 @@ impl Page {
         let (held, key) = keys.rsplit_once('+').unwrap_or((keys, ""));
         let edits = ["", "a", "c", "v", "x", "y", "z"].contains(&key.to_lowercase().as_str());
         let is_meta = edits && held.split('+').any(|key| key == "Meta");
-        if !self.browser.chrome.is_blood || !is_meta || cfg!(target_os = "macos") {
+        if !self.is_on_blood() || !is_meta || cfg!(target_os = "macos") {
             return Ok(());
         }
         Err(Error::Element(format!(
@@ -825,7 +829,7 @@ impl Page {
         deadline: Deadline,
     ) -> Result<(), Error> {
         let mut wanted = json!({ "selector": selector });
-        if self.browser.chrome.is_blood {
+        if self.is_on_blood() {
             wanted["text"] = json!(text);
         }
         self.act_by("focus", wanted, deadline).await.map(drop)
