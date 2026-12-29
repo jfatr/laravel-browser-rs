@@ -13,6 +13,14 @@ use super::Error;
 use super::context::{Context, ContextOptions};
 use super::tab::{Setting, Source, Tab};
 
+/// Playwright's, and on Linux the network service in the process of the browser, which saves one. Elsewhere that
+/// service has a sandbox of its own.
+const ENABLED: &str = if cfg!(target_os = "linux") {
+    "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2"
+} else {
+    "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies"
+};
+
 /// The switches Playwright 1.65 starts Chromium with, so both engines run the same browser.
 const SWITCHES: &[&str] = &[
     "--disable-field-trial-config",
@@ -28,7 +36,7 @@ const SWITCHES: &[&str] = &[
     "--disable-dev-shm-usage",
     "--disable-extensions",
     "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch",
-    "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
+    ENABLED,
     "--allow-pre-commit-input",
     "--disable-hang-monitor",
     "--disable-ipc-flooding-protection",

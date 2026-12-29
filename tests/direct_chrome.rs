@@ -1077,3 +1077,21 @@ async fn two_clicks_at_once_click_both_buttons() {
         assert_eq!(clicked.unwrap(), "a,b", "round {round}");
     }
 }
+
+/// On Linux the network service is in the process of the browser, which saves the memory of another one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_network_has_no_process_of_its_own() {
+    let (browser, mark) = launch("network", &[]);
+    let context = open(&browser).await;
+    context
+        .page()
+        .goto("data:text/html,<p>A</p>")
+        .await
+        .unwrap();
+    let main = browser_process(&mark);
+    let children = processes().into_iter();
+    let mut children = children.filter(|(_, parent, _)| *parent == main);
+    let network = children.find(|(.., command)| command.contains("network.mojom.NetworkService"));
+    assert_eq!(network, None);
+}
