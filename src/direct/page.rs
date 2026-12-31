@@ -394,13 +394,17 @@ impl Page {
                 }
             }
         };
-        let reply = tokio::time::timeout(answer, attempt)
+        let mut reply = tokio::time::timeout(answer, attempt)
             .await
             .map_err(|_| late(&format!("{operation}, the page didn't answer"), answer))??;
         if !reply["exceptionDetails"].is_null() {
             return Err(Error::Script(thrown(&reply["exceptionDetails"])));
         }
-        let mut answer = reply["result"]["value"].clone();
+        let mut answer = reply
+            .get_mut("result")
+            .and_then(|result| result.get_mut("value"))
+            .map(Value::take)
+            .unwrap_or_default();
         let Some(kind) = answer["kind"].as_str() else {
             return Ok(answer["ok"].take());
         };
