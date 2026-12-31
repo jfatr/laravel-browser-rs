@@ -71,6 +71,6 @@ jobs:
             ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.key }}
       - run: php -v && cargo run --locked --features direct-chrome --example install-browsers
-      - run: cargo test --locked --features direct-chrome --lib direct::
+      - run: 'cargo test --locked --features direct-chrome --lib direct::'
       # The pattern also takes the comparisons that go in a binary of their own, `engines_*`.
       - run: cargo test --locked --no-fail-fast --features direct-chrome --test 'engines*' --test direct_chrome
