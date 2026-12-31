@@ -7,7 +7,9 @@
       document.removeEventListener('securitypolicyviolation', onViolation);
       settle(value);
     };
-    const onViolation = ({ target, violatedDirective, blockedURI }) => {
+    const onViolation = ({ target, violatedDirective, blockedURI, disposition }) => {
+      // A policy that only reports refuses nothing.
+      if (disposition === 'report') return;
       if (target !== element && blockedURI !== element.href) return;
       end(reject, new Error(`the page's Content Security Policy refuses the style: ${violatedDirective}`));
     };

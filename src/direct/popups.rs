@@ -227,28 +227,30 @@ impl Page {
         // Before the one of the step goes.
         let (holder, _) = Holder::new(&chrome);
         let session = held.session;
-        let tab = Arc::new(Tab::new(&held.target));
+        let tab = Arc::new(self.tab.beside(&held.target));
         let settings = {
-            let mut own = self.tab.state();
+            let own = self.tab.state();
             let mut state = tab.state();
             state.credentials.clone_from(&own.credentials);
             state.settings.clone_from(&own.settings);
-            own.opened.push((session.clone(), Arc::clone(&tab)));
+            // While its opener is locked: see `Context::add_init_script`.
+            self.tab.family.add(&session, &tab);
             own.settings.clone()
         };
         chrome.add_tab(&session, Arc::clone(&tab));
-        let mut options = self.options.clone();
+        // The size is of this tab, and not of those that it opens.
+        let mut sized = self.options.clone();
         if let Some(size) = held.size {
-            options.viewport = size;
+            sized.viewport = size;
         }
         let window = json!({ "targetId": held.target });
         let window = chrome.ask("Browser.getWindowForTarget", window).await?;
         let window = window["windowId"].clone();
-        let commands = set_up_commands(&window, &options);
+        let commands = set_up_commands(&window, &sized);
         // Chrome takes the fonts once.
         let settings = (settings.into_iter())
             .filter(|one| one.method != "Page.setFontFamilies")
-            .map(|one| (one.method, one.params));
+            .map(|one| (one.method, one.params.clone()));
         let sent: Vec<_> = (commands.into_iter().chain(settings))
             .chain([("Runtime.runIfWaitingForDebugger", json!({}))])
             .map(|(method, params)| chrome.send(Some(&session), method, params))
@@ -258,7 +260,7 @@ impl Page {
             tab.answered(done.await)?;
         }
         tab.wait(|state| state.has_document().then_some(())).await?;
-        Ok(self.beside(browser, session, window, tab, options, holder))
+        Ok(self.beside(browser, session, window, tab, self.options.clone(), holder))
     }
 
     /// Close the tab without asking the page, and wait until it is gone. Every later step in it is an
@@ -284,13 +286,10 @@ impl Page {
         self.tab.check().is_err()
     }
 
-    /// Close this side of the tab and of all that it opened, whose context goes.
+    /// Close this side of every tab of the context, which goes.
     pub(super) fn closed(&self) {
-        self.chrome().remove_tab(self.session());
-        self.tab.close(DROPPED);
-        for (session, tab) in self.tab.descendants() {
-            self.chrome().remove_tab(&session);
-            tab.close(DROPPED);
+        for (session, _) in self.tab.family.tabs() {
+            self.chrome().end_session(&session, DROPPED);
         }
     }
 }
@@ -307,15 +306,5 @@ impl Tab {
     /// The name of its target, which its main frame has too.
     fn target(&self) -> String {
         self.state().frame.clone()
-    }
-
-    /// The tabs that [`Page::popup`] gave of this one, and those of them.
-    pub(super) fn descendants(&self) -> Vec<(String, Arc<Self>)> {
-        let opened = self.state().opened.clone();
-        let inside: Vec<_> = opened
-            .iter()
-            .flat_map(|(_, tab)| tab.descendants())
-            .collect();
-        opened.into_iter().chain(inside).collect()
     }
 }

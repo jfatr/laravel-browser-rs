@@ -114,13 +114,16 @@ fn split(selector: &str) -> Vec<&str> {
     parts
 }
 
-/// What a step gives when its frame isn't there, if that says enough, as with Playwright.
-fn when_absent(operation: &str, argument: &Value) -> Option<Value> {
+/// What a step gives when its frame isn't there, if that says enough, as with Playwright. The frame may have gone since
+/// the step `has_begun` in it.
+fn when_absent(operation: &str, argument: &Value, has_begun: bool) -> Option<Value> {
     match operation {
         "count" => Some(json!(0)),
         "texts" | "contents" => Some(json!([])),
         "visible" | "seen" | "focused" => Some(json!(false)),
         "rect" => Some(Value::Null),
+        // Its element went with the frame.
+        "state" if has_begun && argument["state"] == "hidden" => Some(json!({})),
         "expectVisible" if argument["visible"] == false => Some(json!({})),
         "expectCount" if argument["count"] == 0 => Some(json!({})),
         "await"
@@ -250,6 +253,11 @@ impl Page {
         answer: Duration,
     ) -> Result<Value, Error> {
         let deadline = Instant::now() + limit;
+        // These hold on to the element that they found first.
+        if ["state", "scroll"].contains(&operation) {
+            argument["step"] = json!(self.next_step());
+        }
+        let mut has_begun = false;
         let attempt = async {
             loop {
                 // The last look begins when the time is over, as in `page.js`: the frame may have changed since.
@@ -261,12 +269,18 @@ impl Page {
                         argument["timeout"] = json!(look.as_secs_f64() * 1000.0);
                         argument["isFrameSeen"] = json!(inside.is_seen);
                         match self.run_in(&inside.place, operation, &argument).await {
-                            Err(error) if is_gone(&error) => None,
-                            Err(error @ (Error::Timeout(_) | Error::Assertion(_))) => Some(error),
+                            Err(error) if is_gone(&error) => {
+                                has_begun = true;
+                                None
+                            }
+                            Err(error @ (Error::Timeout(_) | Error::Assertion(_))) => {
+                                has_begun = true;
+                                Some(error)
+                            }
                             done => return done,
                         }
                     }
-                    None => match when_absent(operation, &argument) {
+                    None => match when_absent(operation, &argument, has_begun) {
                         Some(done) => return Ok(done),
                         None => None,
                     },
@@ -310,6 +324,23 @@ impl Page {
         aim["events"] = events.clone();
         aim["selector"] = json!(path.inside);
         aim["steady"] = json!(self.options.steady);
+        // Any part of it may meet a frame that doesn't answer.
+        let attempt = self.point_until(step, path, aim, events, deadline, commands);
+        tokio::time::timeout(deadline.with_margin().left(), attempt)
+            .await
+            .map_err(|_| deadline.late(&format!("{step}, the frame didn't answer")))?
+    }
+
+    async fn point_until(
+        &self,
+        step: &str,
+        path: &Path,
+        mut aim: Value,
+        events: Value,
+        deadline: Deadline,
+        commands: impl Fn(&Value, usize) -> Vec<(&'static str, Value)> + Send + Sync,
+    ) -> Result<Value, Error> {
+        let is_checked = aim["force"] != true;
         let mut sent = 0;
         loop {
             let inside = self.enter_by(&path.frames, deadline).await?;
@@ -318,14 +349,7 @@ impl Page {
             aim["isFrameSeen"] = json!(guard.inside.is_seen);
             let look = guard.inside.look(deadline.left());
             aim["timeout"] = json!(look.as_secs_f64() * 1000.0);
-            let aimed = tokio::time::timeout(
-                deadline.with_margin().left(),
-                self.run_in(&guard.inside.place, "aim", &aim),
-            );
-            let aimed = aimed
-                .await
-                .map_err(|_| deadline.late(&format!("{step}, the frame didn't answer")))?;
-            let reason = match aimed {
+            let reason = match self.run_in(&guard.inside.place, "aim", &aim).await {
                 Err(error) if is_gone(&error) => "the frame left".to_owned(),
                 Err(error @ Error::Timeout(_)) if deadline.left().is_zero() => {
                     return Err(with_limit(error, look, deadline.limit()));
@@ -333,14 +357,14 @@ impl Page {
                 Err(Error::Timeout(_)) => continue,
                 Err(error) => return Err(error),
                 Ok(mut aimed) => match self
-                    .outside(&guard.inside, aimed["point"].take(), &events, guard.step)
+                    .outside(&guard, aimed["point"].take(), &events, is_checked)
                     .await?
                 {
                     Err(reason) => reason,
                     Ok(point) => {
                         self.input(commands(&point, sent), deadline).await?;
                         sent += 1;
-                        let landed = guard.landed(deadline).await?;
+                        let landed = guard.landed().await?;
                         if step != "drag" {
                             self.arrive(deadline).await?;
                         }
@@ -358,18 +382,19 @@ impl Page {
         }
     }
 
-    /// Where a point of a frame is in the window, or why the frame doesn't get what lands there.
+    /// Where a point of a frame is in the window, or why the frame doesn't get what lands there. A step that is
+    /// forced doesn't ask.
     async fn outside(
         &self,
-        inside: &Inside,
+        guard: &Guards<'_>,
         mut point: Value,
         events: &Value,
-        step: u64,
+        is_checked: bool,
     ) -> Result<Result<Value, String>, Error> {
-        for (place, number) in inside.around.iter().rev() {
+        for (place, number) in guard.inside.around.iter().rev() {
             let asked = json!({
-                "number": number, "point": point, "steady": self.options.steady && !events.is_null(),
-                "events": events, "step": step,
+                "number": number, "point": point, "steady": self.options.steady && is_checked,
+                "isChecked": is_checked, "events": events, "step": guard.step,
             });
             let mut there = match self.run_in(place, "outside", &asked).await {
                 Err(error) if is_gone(&error) => return Ok(Err("the frame left".into())),
@@ -385,6 +410,15 @@ impl Page {
 
     /// The box of an element of a frame, in the window.
     pub(super) async fn box_outside(&self, path: &Path) -> Result<Value, Error> {
+        loop {
+            match self.box_now(path).await {
+                Err(error) if is_gone(&error) => tokio::time::sleep(ABSENT).await,
+                found => return found,
+            }
+        }
+    }
+
+    async fn box_now(&self, path: &Path) -> Result<Value, Error> {
         let Some(inside) = self.enter(&path.frames).await? else {
             return Ok(Value::Null);
         };
@@ -490,16 +524,12 @@ impl<'a> Guards<'a> {
 
     /// What got the input instead of the element. A document that is gone handled it, and when the element's own
     /// heard of it, what came to the others after that is of no concern: it may have taken its frame away.
-    async fn landed(&mut self, deadline: Deadline) -> Result<Option<String>, Error> {
+    async fn landed(&mut self) -> Result<Option<String>, Error> {
         let last = self.inside.around.len();
         let mut heard = Vec::new();
         for (at, place) in self.places().enumerate() {
             let own = json!({ "step": self.step, "isInside": at == last });
-            let landed = self.page.run_in(place, "landed", &own);
-            let landed = tokio::time::timeout(deadline.with_margin().left(), landed)
-                .await
-                .map_err(|_| deadline.late("landed, the frame didn't answer"))?;
-            heard.push(match landed {
+            heard.push(match self.page.run_in(place, "landed", &own).await {
                 Err(error) if is_gone(&error) => "done".to_owned(),
                 landed => string(&landed?),
             });

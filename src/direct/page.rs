@@ -10,11 +10,11 @@ use super::chrome::{Browser, GONE, Undo, parse};
 use super::context::{ContextOptions, Device, metrics};
 use super::frames::{Path as Frames, within};
 use super::popups::Holder;
-use super::tab::{End, Home, SCRIPT, SELECTORS, Tab, WORLD, thrown};
+use super::tab::{End, Home, SCRIPT, SELECTORS, Setting, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
-const MARGIN: Duration = Duration::from_millis(500);
+pub(super) const MARGIN: Duration = Duration::from_millis(500);
 
 /// How long the browser may take to begin a navigation that the page asked for.
 const ASKED: Duration = Duration::from_millis(500);
@@ -180,6 +180,9 @@ pub(super) fn is_replaced(error: &Error) -> bool {
     .any(|known| message.contains(known)))
 }
 
+/// What an operation throws in a world without `page.js`.
+const NO_SCRIPT: &str = "ReferenceError: __direct is not defined";
+
 pub(super) fn late(what: &str, limit: Duration) -> Error {
     Error::Timeout(format!("{what}: {} ms exceeded", limit.as_millis()))
 }
@@ -238,10 +241,6 @@ impl Page {
         &self.browser
     }
 
-    pub(super) fn session(&self) -> &str {
-        &self.session
-    }
-
     pub(super) fn chrome(&self) -> &super::chrome::Chrome {
         &self.browser.chrome
     }
@@ -269,24 +268,8 @@ impl Page {
         *self.timeout.lock().unwrap_or_else(PoisonError::into_inner) = limit;
     }
 
-    /// The origins of the documents that the tab showed, and those that it opened.
-    pub(super) fn origins(&self) -> Vec<String> {
-        let mut origins = self.tab.state().origins.clone();
-        for (_, tab) in self.tab.descendants() {
-            for origin in &tab.state().origins {
-                if !origins.contains(origin) {
-                    origins.push(origin.clone());
-                }
-            }
-        }
-        origins
-    }
-
-    pub(super) fn set_origins(&self, origins: Vec<String>) {
-        self.tab.state().origins = origins;
-        for (_, tab) in self.tab.descendants() {
-            tab.state().origins.clear();
-        }
+    pub(super) const fn tab(&self) -> &Arc<Tab> {
+        &self.tab
     }
 
     pub(super) async fn clear_cache(&self) -> Result<(), Error> {
@@ -371,7 +354,8 @@ impl Page {
     async fn set(&self, method: &'static str, params: Value) -> Result<(), Error> {
         self.tab.check()?;
         let limit = self.timeout();
-        let set = (self.browser.chrome).set(&self.session, &self.tab, method, params);
+        let setting = Arc::new(Setting { method, params });
+        let set = (self.browser.chrome).set(&self.session, &self.tab, &setting);
         let set = tokio::time::timeout(limit + MARGIN, set)
             .await
             .map_err(|_| late(method, limit))?;
@@ -430,31 +414,16 @@ impl Page {
                 let world = self.world().await?;
                 let left = deadline.saturating_duration_since(Instant::now());
                 argument["timeout"] = json!(left.as_secs_f64() * 1000.0);
-                let reply = self
-                    .send(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("__direct.run({}, {argument})", Value::from(operation)),
-                            "uniqueContextId": world,
-                            "awaitPromise": true,
-                            "returnByValue": true,
-                        }),
-                    )
-                    .await;
-                match reply {
+                let place = Place {
+                    session: None,
+                    world,
+                };
+                match self.ask_world(&place, operation, &argument).await {
                     Err(error) if is_replaced(&error) => {
                         if Instant::now() >= deadline {
                             return Err(late(&format!("{operation}, the page left"), limit));
                         }
-                        self.forget(&world);
-                    }
-                    // The step did nothing yet.
-                    Ok(reply) if reply["result"]["value"]["kind"] == "load" => {
-                        let script = json!({ "expression": SELECTORS, "uniqueContextId": world });
-                        match self.send("Runtime.evaluate", script).await {
-                            Err(error) if !is_replaced(&error) => return Err(error),
-                            _ => {}
-                        }
+                        self.forget(&place.world);
                     }
                     reply => return reply,
                 }
@@ -473,20 +442,39 @@ impl Page {
         operation: &str,
         argument: &Value,
     ) -> Result<Value, Error> {
+        done(&self.ask_world(place, operation, argument).await?)
+    }
+
+    /// Chrome's reply to an operation. A world that has less than it needs gets that first: `selectors.js`, or all
+    /// of it, when whoever made the world left before it loaded `page.js`. The operation did nothing until then.
+    pub(super) async fn ask_world(
+        &self,
+        place: &Place,
+        operation: &str,
+        argument: &Value,
+    ) -> Result<Value, Error> {
+        let run = format!("__direct.run({}, {argument})", Value::from(operation));
         loop {
             let run = json!({
-                "expression": format!("__direct.run({}, {argument})", Value::from(operation)),
-                "uniqueContextId": place.world, "awaitPromise": true, "returnByValue": true,
+                "expression": run, "uniqueContextId": place.world, "awaitPromise": true, "returnByValue": true,
             });
             let reply = self
                 .send_to(&place.session, "Runtime.evaluate", run)
                 .await?;
-            if reply["result"]["value"]["kind"] != "load" {
-                return done(&reply);
+            let thrown = reply["exceptionDetails"]["exception"]["description"].as_str();
+            let missing = if reply["result"]["value"]["kind"] == "load" {
+                SELECTORS
+            } else if thrown.is_some_and(|thrown| thrown.starts_with(NO_SCRIPT)) {
+                SCRIPT
+            } else {
+                return Ok(reply);
+            };
+            let script = json!({ "expression": missing, "uniqueContextId": place.world });
+            let loaded = self.send_to(&place.session, "Runtime.evaluate", script);
+            let loaded = loaded.await?;
+            if !loaded["exceptionDetails"].is_null() {
+                return Ok(loaded);
             }
-            let script = json!({ "expression": SELECTORS, "uniqueContextId": place.world });
-            self.send_to(&place.session, "Runtime.evaluate", script)
-                .await?;
         }
     }
 

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use laravel_browser::direct::{
     Answer, Browser, Context, ContextOptions, Device, Error, HttpCredentials, LaunchOptions, Ready,
+    State, StyleTag,
 };
 
 /// The limit of each step, and the time after which one counts as hung.
@@ -1313,6 +1314,11 @@ async fn credentials_for_no_origin_are_refused() {
         "",
         "ftp://example.org",
         "http://",
+        "http://:80",
+        "https://:443",
+        "http://:8080",
+        "http://example.org:port",
+        "http://ada@example.org",
     ] {
         let mut credentials = HttpCredentials::new("ada", "secret");
         credentials.origin = Some(origin.into());
@@ -1751,5 +1757,281 @@ async fn two_tabs_of_a_step_and_of_a_closed_context() {
             tab.is_closed() && matches!(read, Err(Error::Closed(_))),
             "{read:?}"
         );
+    }
+}
+
+/// A drag inside of a frame looks at what covers its end, too: whoever is over the frame would get the drop.
+#[tokio::test]
+async fn a_drag_to_a_covered_place_of_a_frame_fails() {
+    let (browser, _) = launch("covered-drag", &[]);
+    for draggable in ["true", "false"] {
+        let context = open(&browser).await;
+        let page = context.page();
+        let inside = format!(
+            "<body style='margin:0'><div id=d draggable={draggable} style='width:40px;height:40px;background:red'></div>\
+            <div id=t style='width:80px;height:60px;background:blue'></div>"
+        );
+        page.set_content(&format!(
+            "<body style='margin:0'><iframe id=f style='border:0;width:300px;height:200px' srcdoc=\"{inside}\"></iframe>\
+            <div id=cover style='position:fixed;top:40px;left:0;width:300px;height:160px'></div>"
+        ))
+        .await
+        .unwrap();
+        let dragged = page.frame("#f").drag("#d", "#t").await;
+        assert!(
+            matches!(&dragged, Err(Error::Timeout(why)) if why.contains("cover")),
+            "draggable={draggable}: {dragged:?}"
+        );
+    }
+}
+
+/// A step that ends while it goes into a frame of another process leaves nothing half done for the next one.
+#[tokio::test]
+async fn a_step_that_was_dropped_on_its_way_into_a_frame_leaves_it_usable() {
+    let (browser, _) = launch("dropped-entry", &["--site-per-process"]);
+    let port = sites();
+    // It goes on once for each answer of Chrome, so this drops it between any two of them.
+    for turns in 1..16 {
+        let context = open_sites(&browser, port).await;
+        let frame = context.page().frame("#f");
+        {
+            let mut step = std::pin::pin!(frame.text("#p"));
+            let mut left = turns;
+            std::future::poll_fn(|context| {
+                left -= 1;
+                let is_over = step.as_mut().poll(context).is_ready() || left == 0;
+                if is_over {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        // What it had sent is answered by then.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let read = frame.text("#p").await;
+        assert_eq!(read.unwrap(), "Fill it", "dropped after {turns} turns");
+    }
+}
+
+/// A step that waits in a frame of another process ends with its context, and not with its own limit.
+#[tokio::test]
+async fn a_step_in_a_frame_of_another_process_ends_with_its_context() {
+    let (browser, _) = launch("closed-far-step", &["--site-per-process"]);
+    let port = sites();
+    for _ in 0..3 {
+        let context = open_sites(&browser, port).await;
+        let frame = context.page().frame("#f");
+        assert_eq!(frame.text("#p").await.unwrap(), "Fill it");
+        let close = async {
+            tokio::time::sleep(LIMIT / 3).await;
+            context.close();
+        };
+        let (waited, ()) = tokio::join!(frame.click("#absent"), close);
+        assert!(matches!(waited, Err(Error::Closed(_))), "{waited:?}");
+    }
+}
+
+/// A context stays without the tab that it began with, and takes a state then too.
+#[tokio::test]
+async fn a_context_without_its_first_tab_takes_a_storage_state() {
+    let (browser, _) = launch("state-without-tab", &[]);
+    let context = open(&browser).await;
+    let state = context.storage_state().await.unwrap();
+    context.page().close().await.unwrap();
+    context.storage_state().await.unwrap();
+    context.set_storage_state(&state).await.unwrap();
+}
+
+/// The size that a page asks for is of that tab, and not of those that it opens.
+#[tokio::test]
+async fn a_tab_of_a_sized_tab_has_the_size_of_the_context() {
+    let port = opens();
+    let (browser, _) = launch("nested-size", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&format!("http://127.0.0.1:{port}/?{port}"))
+        .await
+        .unwrap();
+    let sized = "window.open('/tab', '', 'width=400,height=300') && 1";
+    let sized = page.popup(page.evaluate(sized, None)).await.unwrap();
+    assert_eq!(sized.evaluate("innerWidth", None).await.unwrap(), 400);
+    let nested = sized.popup(sized.evaluate("window.open('/tab') && 1", None));
+    let nested = nested.await.unwrap();
+    assert_eq!(nested.evaluate("innerWidth", None).await.unwrap(), 1280);
+}
+
+/// A policy that only reports refuses nothing.
+#[tokio::test]
+async fn a_style_goes_into_a_page_whose_policy_only_reports() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\
+                    Content-Security-Policy-Report-Only: style-src 'none'\r\nContent-Length: 8\r\n\r\n<p>A</p>"
+                );
+            });
+        }
+    });
+    let (browser, _) = launch("report-only", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let style = StyleTag::Content("p { display: none }".into());
+    let added = page.add_style_tag(&style).await;
+    assert!(!page.is_visible("p").await.unwrap());
+    added.unwrap();
+}
+
+/// A frame that never answers again, once a step went into it, holds no step of the pointer beyond its limit.
+#[tokio::test]
+async fn a_frozen_page_does_not_hang_the_pointer_in_a_frame() {
+    let (browser, _) = launch("frozen-frame", &[]);
+    let one = async |step: &str| {
+        let context = open(&browser).await;
+        let page = context.page();
+        page.set_content(
+            "<iframe id=f srcdoc=\"<button id=b>B</button><p id=p>P</p>\"></iframe>\
+            <script>onmessage = () => { for (;;); }</script>",
+        )
+        .await
+        .unwrap();
+        let frame = page.frame("#f");
+        assert_eq!(frame.text("#p").await.unwrap(), "P");
+        page.evaluate("setTimeout(() => { for (;;); }, 50) && 1", None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let step = async {
+            match step {
+                "click" => frame.click("#b").await,
+                "hover" => frame.hover("#b").await,
+                _ => frame.drag("#b", "#p").await,
+            }
+        };
+        tokio::time::timeout(HUNG, step).await
+    };
+    for (step, ended) in [
+        ("click", one("click").await),
+        ("hover", one("hover").await),
+        ("drag", one("drag").await),
+    ] {
+        assert!(
+            matches!(ended, Ok(Err(Error::Timeout(_)))),
+            "{step}: {ended:?}"
+        );
+    }
+}
+
+/// Looking where something of a frame is, while the frame goes to other documents, gives a box or none.
+#[tokio::test]
+async fn the_box_in_a_frame_that_goes_elsewhere_is_no_error() {
+    let (browser, _) = launch("box-leaving", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.set_content(
+        "<iframe id=f srcdoc='<p id=p>P</p>'></iframe>\
+        <script>setInterval(() => { f.srcdoc = '<p id=p>' + Math.random() + '</p>' }, 7)</script>",
+    )
+    .await
+    .unwrap();
+    for _ in 0..200 {
+        page.frame("#f").bounding_box("#p").await.unwrap();
+    }
+}
+
+/// A script of the context is for each of its tabs, once, whoever opened them and also when that one is closed.
+#[tokio::test]
+async fn a_script_of_the_context_reaches_every_tab_once() {
+    let port = opens();
+    let (browser, _) = launch("context-script", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&format!("http://127.0.0.1:{port}/?{port}"))
+        .await
+        .unwrap();
+    let count = "window.times = (window.times ?? 0) + 1";
+    let open = "window.open('/tab') && 1";
+    let first = page.popup(page.evaluate(open, None)).await.unwrap();
+    let nested = first.popup(first.evaluate(open, None)).await.unwrap();
+    context.add_init_script(count).await.unwrap();
+    let later = nested.popup(nested.evaluate(open, None)).await.unwrap();
+    for tab in [page, &first, &nested, &later] {
+        tab.reload().await.unwrap();
+        assert_eq!(tab.evaluate("times", None).await.unwrap(), 1);
+    }
+    page.close().await.unwrap();
+    first.close().await.unwrap();
+    context.add_init_script(count).await.unwrap();
+    let last = later.popup(later.evaluate(open, None)).await.unwrap();
+    for tab in [&nested, &later, &last] {
+        tab.reload().await.unwrap();
+        assert_eq!(tab.evaluate("times", None).await.unwrap(), 2);
+    }
+    for tab in [&nested, &later, &last] {
+        tab.close().await.unwrap();
+    }
+    let added = context.add_init_script(count).await;
+    assert!(matches!(added, Err(Error::Closed(_))), "{added:?}");
+}
+
+/// What a tab that closed showed is still of its context, and so are the tabs that it opened.
+#[tokio::test]
+async fn a_closed_tab_leaves_its_origins_and_its_tabs_to_the_context() {
+    let port = opens();
+    let (browser, _) = launch("closed-opener", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&format!("http://127.0.0.1:{port}/?{port}"))
+        .await
+        .unwrap();
+    let first = page.popup(page.click("#x")).await.unwrap();
+    let keep = "localStorage.setItem('a', '1')";
+    first.evaluate(keep, None).await.unwrap();
+    let open = "window.open('/tab') && 1";
+    let nested = first.popup(first.evaluate(open, None)).await.unwrap();
+    first.close().await.unwrap();
+    drop(first);
+    let other = page.popup(page.evaluate(open, None)).await.unwrap();
+    drop(other);
+    let state = context.storage_state().await.unwrap();
+    let origins: Vec<_> = state.local_storage.iter().map(|(one, _)| one).collect();
+    assert_eq!(origins, [&format!("http://localhost:{port}")]);
+    assert_eq!(nested.title().await.unwrap(), "Tab");
+    context.close();
+    assert!(nested.is_closed());
+}
+
+/// A wait in a frame is for the element that it found, also when another one matches by the time that it goes, and
+/// when the whole frame goes, however soon.
+#[tokio::test]
+async fn an_element_that_leaves_a_frame_is_hidden() {
+    let (browser, _) = launch("leaves-frame", &[]);
+    for after in [100, 600] {
+        for leave in [
+            "f.contentDocument.body.innerHTML = '<p>New</p>'",
+            "f.remove()",
+        ] {
+            let context = open(&browser).await;
+            let page = context.page();
+            page.set_content("<iframe id=f srcdoc='<p>Old</p>'></iframe>")
+                .await
+                .unwrap();
+            let frame = page.frame("#f");
+            assert_eq!(frame.text("p").await.unwrap(), "Old");
+            let leaving = format!("setTimeout(() => {{ {leave} }}, {after}) && 1");
+            page.evaluate(&leaving, None).await.unwrap();
+            let hidden = frame.wait_for_state("p", State::Hidden).await;
+            assert!(hidden.is_ok(), "{leave} after {after}: {hidden:?}");
+        }
     }
 }

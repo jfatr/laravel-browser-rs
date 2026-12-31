@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::page::{Ready, is_replaced, late, or_forever};
+use super::page::{Place, Ready, is_replaced, late, or_forever};
 use super::steps::REPLACED;
 use super::{Error, Page};
 
@@ -34,13 +34,14 @@ impl Page {
     async fn write(&self, html: &str) -> Result<(), Error> {
         let world = self.world().await?;
         let writing = Writing::new(self);
-        let html = json!({ "html": html });
-        let written = json!({
-            "expression": format!("__direct.run(\"write\", {html})"),
-            "uniqueContextId": world, "awaitPromise": true, "returnByValue": true,
-        });
+        let place = Place {
+            session: None,
+            world,
+        };
         // Never again in the next document: this one may have run its scripts.
-        let written = self.send("Runtime.evaluate", written).await;
+        let written = self
+            .ask_world(&place, "write", &json!({ "html": html }))
+            .await;
         let written = written.map_err(|error| {
             if is_replaced(&error) {
                 return Error::Script(REPLACED.into());

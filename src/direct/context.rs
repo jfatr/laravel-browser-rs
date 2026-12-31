@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::Error;
 use super::chrome::{Browser, Chrome, children, limited, received};
 use super::page::{self, Page};
-use super::tab::{SCRIPT, Setting, Tab, WORLD, origin, thrown};
+use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -75,20 +75,18 @@ impl HttpCredentials {
         let Some(given) = &self.origin else {
             return Ok(self.clone());
         };
-        let written = given.trim_end_matches('/').to_ascii_lowercase();
-        let port = if written.starts_with("https:") {
-            ":443"
-        } else {
-            ":80"
-        };
-        let written = written.strip_suffix(port).unwrap_or(&written).to_owned();
-        if origin(&written).as_ref() != Some(&written) {
-            return Err(Error::Navigation(format!(
+        let url = reqwest::Url::parse(given).ok().filter(|url| {
+            ["http", "https"].contains(&url.scheme())
+                && (url.username(), url.password()) == ("", None)
+                && (url.path(), url.query(), url.fragment()) == ("/", None, None)
+        });
+        let url = url.ok_or_else(|| {
+            Error::Navigation(format!(
                 "the credentials are for `{given}`, which isn't an origin such as https://example.org"
-            )));
-        }
+            ))
+        })?;
         Ok(Self {
-            origin: Some(written),
+            origin: Some(url.origin().ascii_serialization()),
             ..self.clone()
         })
     }
@@ -452,11 +450,12 @@ impl Context {
         let session = attach(&chrome, &target).await?;
         let tab = Arc::new(Tab::new(&target));
         tab.state().credentials = credentials;
+        tab.family.add(&session, &tab);
         chrome.add_tab(&session, Arc::clone(&tab));
-        tab.state().keep(Setting {
+        tab.state().keep(Arc::new(Setting {
             method: "Page.setFontFamilies",
             params: json!({ "fontFamilies": fonts() }),
-        });
+        }));
 
         let window = chrome
             .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
@@ -469,10 +468,10 @@ impl Context {
         }
         for (method, params) in options.commands() {
             let kept = params.clone();
-            tab.state().keep(Setting {
+            tab.state().keep(Arc::new(Setting {
                 method,
                 params: kept,
-            });
+            }));
             chrome.send(Some(&session), method, params).await?;
         }
         if !options.permissions.is_empty() {
@@ -521,7 +520,42 @@ impl Context {
     /// Run `script` in each later document of the context, before its own scripts. It runs after the ones
     /// that [`Page::add_init_script`] added earlier, where Playwright runs the context's first.
     pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
-        self.page.add_init_script(script).await
+        let setting = Arc::new(Setting {
+            method: "Page.addScriptToEvaluateOnNewDocument",
+            params: json!({ "source": script }),
+        });
+        let limit = self.page.timeout();
+        tokio::time::timeout(limit + page::MARGIN, self.set_everywhere(&setting))
+            .await
+            .map_err(|_| page::late(setting.method, limit))?
+    }
+
+    /// Set something once in each tab. One that opens meanwhile has the settings that its opener kept by then, and
+    /// is there to be found if those were without this one.
+    async fn set_everywhere(&self, setting: &Arc<Setting>) -> Result<(), Error> {
+        let own = self.page.tab();
+        let lacks = |tab: &Tab| {
+            let state = tab.state();
+            !(state.settings.iter()).any(|kept| Arc::ptr_eq(kept, setting))
+        };
+        let mut is_set = false;
+        loop {
+            let tabs = own.family.tabs().into_iter();
+            let Some((session, tab)) = tabs.into_iter().find(|(_, tab)| lacks(tab)) else {
+                break;
+            };
+            let set = match tab.check() {
+                Ok(()) => tab.answered(self.chrome().set(&session, &tab, setting).await),
+                closed => closed,
+            };
+            match set {
+                Ok(()) => is_set = true,
+                // For a tab that it opened and that isn't in the list yet.
+                Err(Error::Closed(_)) => tab.state().keep(Arc::clone(setting)),
+                failed => return failed,
+            }
+        }
+        if is_set { Ok(()) } else { own.check() }
     }
 
     /// The cookies of every site.
@@ -569,7 +603,7 @@ impl Context {
     /// The cookies, and the local storage of every origin the context showed.
     pub async fn storage_state(&self) -> Result<StorageState, Error> {
         let mut state = StorageState::new(self.cookies().await?, Vec::new());
-        let origins = self.page.origins();
+        let origins = self.page.tab().family.origins();
         if origins.is_empty() {
             return Ok(state);
         }
@@ -590,13 +624,20 @@ impl Context {
     pub async fn set_storage_state(&self, state: &StorageState) -> Result<(), Error> {
         // A state that can't be written leaves the one there is.
         let cookies = written(&state.cookies)?;
-        self.page.clear_cache().await?;
+        match self.page.clear_cache().await {
+            // The context may go on in other tabs.
+            Err(Error::Closed(_)) => {
+                let page = Blank::open(self).await?;
+                page.call("Network.clearBrowserCache", json!({})).await?;
+            }
+            cleared => cleared?,
+        }
         self.clear_cookies().await?;
         if !state.cookies.is_empty() {
             self.storage("Storage.setCookies", cookies).await?;
         }
         let given = state.local_storage.iter().map(|(origin, _)| origin.clone());
-        let mut origins = self.page.origins();
+        let mut origins = self.page.tab().family.origins();
         origins.retain(|origin| state.local_storage.iter().all(|(given, _)| given != origin));
         origins.extend(given.clone());
         if !origins.is_empty() {
@@ -621,7 +662,7 @@ impl Context {
                 .await?;
             }
         }
-        self.page.set_origins(given.collect());
+        self.page.tab().family.set_origins(given.collect());
         Ok(())
     }
 

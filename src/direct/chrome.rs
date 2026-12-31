@@ -259,11 +259,14 @@ struct Inner {
 }
 
 impl Routes {
-    fn remove_tab(&mut self, session: &str) -> Option<Arc<Tab>> {
+    /// Take away a tab and the sessions of its children, which it gives too.
+    fn remove_tab(&mut self, session: &str) -> Option<(Arc<Tab>, Vec<String>)> {
         let tab = self.tabs.remove(session)?;
-        self.children
-            .retain(|_, child| !Arc::ptr_eq(&child.tab, &tab));
-        Some(tab)
+        let children = (self.children)
+            .extract_if(|_, child| Arc::ptr_eq(&child.tab, &tab))
+            .map(|(session, _)| session)
+            .collect();
+        Some((tab, children))
     }
 
     /// Take away a child session and those that came with it.
@@ -423,15 +426,15 @@ impl Chrome {
         &self,
         session: &str,
         tab: &Arc<Tab>,
-        method: &'static str,
-        params: Value,
+        setting: &Arc<Setting>,
     ) -> Result<(), Error> {
         let one_at_a_time = tab.setting.lock().await;
-        self.send(Some(session), method, params.clone()).await?;
-        let setting = Setting { method, params };
+        let method = setting.method;
+        self.send(Some(session), method, setting.params.clone())
+            .await?;
         let sent: Vec<_> = {
             let mut state = tab.state();
-            state.keep(setting.clone());
+            state.keep(Arc::clone(setting));
             let children: Vec<String> = (self.routes().children.iter())
                 .filter(|(_, child)| Arc::ptr_eq(&child.tab, tab))
                 .filter(|(_, child)| child.is_frame || setting.is_for_workers())
@@ -649,10 +652,16 @@ impl Chrome {
         drop(self.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({})));
     }
 
-    fn end_session(&self, session: &str, reason: &str) {
+    /// A tab is gone, or nobody wants it any more: every step in it and in its frames ends now.
+    pub(super) fn end_session(&self, session: &str, reason: &str) {
         let (tab, replies) = {
             let mut routes = self.routes();
-            (routes.remove_tab(session), routes.owed(session))
+            let (tab, children) = routes.remove_tab(session).unzip();
+            let mut replies = routes.owed(session);
+            for child in children.into_iter().flatten() {
+                replies.extend(routes.owed(&child));
+            }
+            (tab, replies)
         };
         if let Some(tab) = tab {
             tab.close(reason);

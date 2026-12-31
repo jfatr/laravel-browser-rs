@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,6 +25,51 @@ pub(super) struct Tab {
     is_blank: bool,
     /// Held while a setting goes to the tab and to its children, so that two at once don't mix.
     pub(super) setting: tokio::sync::Mutex<()>,
+    /// What it shares with the other tabs of its context.
+    pub(super) family: Arc<Family>,
+}
+
+/// What the tabs of a context have together. A tab's state is locked before this, and never after.
+#[derive(Debug, Default)]
+pub(super) struct Family {
+    /// The origins of the documents that any frame showed, also in the tabs that closed.
+    origins: Mutex<Vec<String>>,
+    /// The context's own tab and those that [`Page::popup`](super::Page::popup) gave, with their sessions. The
+    /// browser has the open ones, and nobody the others.
+    tabs: Mutex<Vec<(String, Weak<Tab>)>>,
+}
+
+impl Family {
+    fn lock<T>(list: &Mutex<T>) -> MutexGuard<'_, T> {
+        list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn origins(&self) -> Vec<String> {
+        Self::lock(&self.origins).clone()
+    }
+
+    pub(super) fn set_origins(&self, origins: Vec<String>) {
+        *Self::lock(&self.origins) = origins;
+    }
+
+    fn show(&self, origin: String) {
+        let mut origins = Self::lock(&self.origins);
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+
+    pub(super) fn add(&self, session: &str, tab: &Arc<Tab>) {
+        let mut tabs = Self::lock(&self.tabs);
+        tabs.retain(|(_, tab)| tab.strong_count() > 0);
+        tabs.push((session.to_owned(), Arc::downgrade(tab)));
+    }
+
+    pub(super) fn tabs(&self) -> Vec<(String, Arc<Tab>)> {
+        (Self::lock(&self.tabs).iter())
+            .filter_map(|(session, tab)| Some((session.clone(), tab.upgrade()?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -52,8 +97,6 @@ pub(super) struct State {
     pub(super) console: Vec<ConsoleMessage>,
     pub(super) errors: Vec<String>,
     pub(super) closed: Option<String>,
-    /// The origins of the documents that any frame showed.
-    pub(super) origins: Vec<String>,
     /// The frames of the page, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
     /// Whether the network of the page and of all its frames was quiet at once, in the documents there are.
@@ -75,15 +118,13 @@ pub(super) struct State {
     pub(super) dialogs: dialogs::Dialogs,
     /// The steps that wait for the page to open a tab, and what opened for them.
     pub(super) popups: popups::Popups,
-    /// Each tab that a step got so, with its session.
-    pub(super) opened: Vec<(String, Arc<Tab>)>,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
     /// The credentials of the context, and the requests that got some.
     pub(super) credentials: Vec<HttpCredentials>,
     authenticated: HashSet<String>,
     /// What the test set in the tab, for its workers and its frames in another process.
-    pub(super) settings: Vec<Setting>,
+    pub(super) settings: Vec<Arc<Setting>>,
 }
 
 /// How long a frame asks for nothing before Playwright says that its network is idle.
@@ -344,7 +385,7 @@ impl State {
     }
 
     /// Keep a setting, in the place of the one before it. Scripts add up.
-    pub(super) fn keep(&mut self, setting: Setting) {
+    pub(super) fn keep(&mut self, setting: Arc<Setting>) {
         if setting.method != "Page.addScriptToEvaluateOnNewDocument" {
             self.settings.retain(|kept| kept.method != setting.method);
         }
@@ -509,6 +550,15 @@ impl Tab {
             changed: watch::channel(()).0,
             is_blank: false,
             setting: tokio::sync::Mutex::default(),
+            family: Arc::default(),
+        }
+    }
+
+    /// Another one of the same context.
+    pub(super) fn beside(&self, frame: &str) -> Self {
+        Self {
+            family: Arc::clone(&self.family),
+            ..Self::new(frame)
         }
     }
 
@@ -661,10 +711,8 @@ impl Tab {
             "Page.frameNavigated" => {
                 let frame = &params["frame"];
                 let is_main = is_main(&frame["id"]);
-                if let Some(origin) = origin(frame["url"].as_str().unwrap_or_default())
-                    && !state.origins.contains(&origin)
-                {
-                    state.origins.push(origin);
+                if let Some(origin) = origin(frame["url"].as_str().unwrap_or_default()) {
+                    self.family.show(origin);
                 }
                 if !is_main {
                     return;
@@ -836,7 +884,7 @@ pub(super) fn thrown(details: &Value) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{End, Error, Source, Tab};
+    use super::{Arc, End, Error, Family, Source, Tab};
 
     /// Whoever waits may look only after the page went on, and hears how the first navigation ended.
     #[test]
@@ -938,5 +986,17 @@ mod tests {
             tab.state().reloaded(before),
             Some(End::Nothing { .. })
         ));
+    }
+
+    /// Tabs that closed don't pile up in a context that opens many.
+    #[test]
+    fn a_family_forgets_the_tabs_that_nobody_has() {
+        let own = Arc::new(Tab::new("main"));
+        own.family.add("main", &own);
+        for _ in 0..5 {
+            own.family.add("popup", &Arc::new(own.beside("popup")));
+        }
+        assert_eq!(own.family.tabs().len(), 1);
+        assert_eq!(Family::lock(&own.family.tabs).len(), 2);
     }
 }

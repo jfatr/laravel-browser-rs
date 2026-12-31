@@ -367,6 +367,22 @@ globalThis.__direct ??= (() => {
   };
 
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
+  // The first element that matches, for as long as `wait` takes. Inside of a frame that is many looks of one `step`,
+  // which holds on to what the first one found. An element that nothing refers to any more is as good as removed.
+  const held = new Map();
+  const holding = async (selector, step, wait) => {
+    if (!step) return wait(present(selector));
+    if (!held.has(step)) held.set(step, new WeakRef(present(selector)));
+    let isOver = true;
+    try {
+      return await wait(held.get(step).deref() ?? document.createElement('i'));
+    } catch (error) {
+      isOver = error.kind !== 'timeout';
+      throw error;
+    } finally {
+      if (isOver) held.delete(step);
+    }
+  };
   let moving = null;
   let upload = null;
   let dragging = null;
@@ -430,8 +446,9 @@ globalThis.__direct ??= (() => {
       return { number: numbers.get(element), isSeen: isSeen(element) };
     },
     // Where a point, or a box, inside of a frame is in this document. A step of the pointer also wants the frame to
-    // be still and to get what lands there, and then stops what lands on something else, as in `aim`.
-    outside: async ({ number, point, box, steady, events, step }) => {
+    // be still and to get what lands there, unless it is forced. One with `events` then stops what lands on
+    // something else, as in `aim`.
+    outside: async ({ number, point, box, steady, isChecked, events, step }) => {
       const element = frameOf(number);
       if (!element?.isConnected) return { reason: 'the frame was detached from the DOM' };
       // The step may end meanwhile, and then leaves no guard.
@@ -447,10 +464,10 @@ globalThis.__direct ??= (() => {
         return { box: { x, y, width: box.width * inside.across, height: box.height * inside.down } };
       }
       const there = outer(point);
+      if (events && guard !== null && guard.step !== step) return { reason: TAKEN };
+      const obstacle = isChecked ? hit(there, element) : null;
+      if (obstacle) return { reason: obstacle };
       if (events) {
-        if (guard !== null && guard.step !== step) return { reason: TAKEN };
-        const obstacle = hit(there, element);
-        if (obstacle) return { reason: obstacle };
         guard = { target: element, step, kind: events, result: null };
       }
       return { point: there };
@@ -753,19 +770,16 @@ globalThis.__direct ??= (() => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return { x, y, width, height };
     },
-    scroll: ({ selector, timeout }) => {
-      const element = present(selector);
-      return waiting(`scroll to ${selector}`, timeout, async () => {
+    scroll: ({ selector, timeout, step }) =>
+      holding(selector, step, (element) => waiting(`scroll to ${selector}`, timeout, async () => {
         if (!(await isSteady(element))) return 'element is not stable';
         if (!element.isConnected) return fail('element', 'Element is not attached to the DOM');
         if (!element.checkVisibility()) return 'element is not visible';
         element.scrollIntoViewIfNeeded(true);
         return {};
-      });
-    },
-    state: ({ selector, state, timeout }) => {
-      const element = present(selector);
-      return waiting(`wait until ${selector} is ${state}`, timeout, async () => {
+      })),
+    state: ({ selector, state, timeout, step }) =>
+      holding(selector, step, (element) => waiting(`wait until ${selector} is ${state}`, timeout, async () => {
         if (state === 'stable') return (await isSteady(element)) ? {} : 'element is not stable';
         if (!element.isConnected) return state === 'hidden' ? {} : fail('element', 'Element is not attached to the DOM');
         const control = controlOf(element);
@@ -778,8 +792,7 @@ globalThis.__direct ??= (() => {
           editable: () => !isDisabled(control) && !isReadonly(control),
         }[state]();
         return holds ? {} : `element is not ${state}`;
-      });
-    },
+      })),
   };
 
   return {
