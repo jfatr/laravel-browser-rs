@@ -50,3 +50,27 @@ jobs:
           npm run build --prefix tests/fixtures/next
           cargo build --locked --example shared-chromium
           "${CARGO_TARGET_DIR:-target}/debug/examples/shared-chromium" --tests
+  # On a machine of its own: some of these cases measure time, and other suites would slow them.
+  direct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Read the playwright-rs version
+        id: playwright
+        run: |
+          version=$(sed -n '/^name = "playwright-rs"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
+          test -n "$version"
+          echo "key=$ImageOS-$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/playwright-rust
+            ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.key }}
+      - run: php -v && cargo run --locked --features direct-chrome --example install-browsers
+      - run: cargo test --locked --features direct-chrome --lib direct::
+      # The pattern also takes the comparisons that go in a binary of their own, `engines_*`.
+      - run: cargo test --locked --no-fail-fast --features direct-chrome --test 'engines*' --test direct_chrome
