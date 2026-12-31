@@ -62,7 +62,7 @@ what `migration/browser-ops.php` generates.
 | `scroll_into_view_if_needed`, `bounding_box`, `wait_for_element_state` | Covered | `Page::scroll_into_view`, `bounding_box` and `wait_for_state`, on the first element that matches at that moment, as playwright-rs does |
 | Picture of an element | Covered | `Page::screenshot_element`, the same bytes as Playwright's |
 | `add_style_tag`, `set_content` | Easy | |
-| Dialogs | Dismissed as Playwright does; answering them is easy | |
+| Dialogs | Covered | `Page::answer_dialog` accepts, dismisses or writes in the one that a step opens, and gives its message; `Page::dialogs` lists all. One that no step expects is dismissed, as in Playwright. A text for an `alert` or a `confirm` is an error, where Playwright drops it and accepts |
 | Uploads (`attach`, `setInputFiles`) | Covered | `Page::set_input_files`: one, several or none, to hidden and disabled inputs and by a label. The events and the types of the usual extensions are Playwright's. A text field is an error, where Playwright does nothing and goes on. Folders (`webkitdirectory`) are missing, as in playwright-rs |
 | Downloads | Checked | `Page::download`: the name and the content of the file that a step downloads, also from a tab that the step opens |
 | Frames (`withinFrame`) | Hard | Everything here follows one frame. Each frame needs its own world and lifecycle, points added up through its parents, and a frame of another site is another session (`Target.setAutoAttach`) |

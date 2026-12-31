@@ -563,14 +563,10 @@ impl Chrome {
                     tab.receive(&source, event, &message["params"]);
                 }
             }
-            // Playwright dismisses the dialogs that nobody listens to.
+            // The page waits for it, and so does each command to it.
             "Page.javascriptDialogOpening" => {
-                let accept = message["params"]["type"] == "beforeunload";
-                drop(self.send(
-                    Some(session),
-                    "Page.handleJavaScriptDialog",
-                    json!({ "accept": accept }),
-                ));
+                let answer = tab.state().dialogs.open(&message["params"]);
+                drop(self.send(Some(session), "Page.handleJavaScriptDialog", answer));
             }
             // Only the tabs that read and write the storage of an origin ask for this.
             "Fetch.requestPaused" => drop(self.send(

@@ -46,6 +46,13 @@ async fn both_engines_upload_alike() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for dialogs that a step answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_answer_dialogs_alike() {
+    use engines::dialogs::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
 /// The same for keys that stay down, drags and whole documents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_engines_take_the_same_steps() {
@@ -412,7 +419,9 @@ async fn an_assertion_lets_the_page_render() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, operations, selectors, sessions, steps, uploads};
+    use engines::{
+        dialogs, differences, differences::run, operations, selectors, sessions, steps, uploads,
+    };
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -423,7 +432,8 @@ async fn repeat_a_case() {
         .chain(uploads::CASES)
         .chain(operations::CASES)
         .chain(sessions::CASES)
-        .chain(steps::CASES);
+        .chain(steps::CASES)
+        .chain(dialogs::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {

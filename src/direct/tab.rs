@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::page::ConsoleMessage;
-use super::{Error, downloads};
+use super::{Error, dialogs, downloads};
 
 /// The world [`page.js`](page.js) runs in.
 pub(super) const WORLD: &str = "laravel-direct";
@@ -63,6 +63,8 @@ pub(super) struct State {
     pub(super) heard: Vec<(String, String)>,
     /// The downloads since a step first asked for one.
     pub(super) downloads: downloads::Downloads,
+    /// The dialogs of the page and of its frames.
+    pub(super) dialogs: dialogs::Dialogs,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
     /// What the test set in the tab, for its workers and its frames in another process.
@@ -666,6 +668,7 @@ impl Tab {
             | "Network.requestWillBeSent"
             | "Network.loadingFinished"
             | "Network.loadingFailed" => {}
+            "Page.javascriptDialogClosed" => state.dialogs.close(params),
             "Input.dragIntercepted" => state.dragged = Some(params["data"].clone()),
             _ => return,
         }

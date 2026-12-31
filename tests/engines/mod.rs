@@ -1,6 +1,7 @@
 //! One set of steps over both engines, so that a scenario runs the same on each.
 #![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
+pub mod dialogs;
 pub mod differences;
 pub mod operations;
 pub mod regressions;
@@ -235,6 +236,8 @@ pub struct Tab {
     limits: Limits,
     /// The files that it uploads, which go with it.
     files: OnceCell<tempfile::TempDir>,
+    /// The dialogs that Playwright told of.
+    dialogs: dialogs::Heard,
     /// How long the steps of each name took.
     pub steps: RefCell<Vec<(&'static str, Duration)>>,
 }
@@ -350,6 +353,7 @@ impl Tab {
             base: base.to_owned(),
             limits,
             files: OnceCell::new(),
+            dialogs: dialogs::Heard::default(),
             steps: RefCell::default(),
         }
     }
@@ -764,6 +768,7 @@ impl Tab {
             (String::new(), Vec::new())
         };
         let (into, given) = (field.clone(), files.clone());
+        let heard = self.dialogs.clone();
         step!(
             self,
             "operate",
@@ -921,6 +926,8 @@ impl Tab {
                             .await
                             .map(|()| none())?
                     }
+                    "answer" => heard.click(&page, &to, action).await?,
+                    "dialogs" => format!("{:?}", heard.all()),
                     "hold" => page.keyboard().down(&to).await.map(|()| none())?,
                     "release" => page.keyboard().up(&to).await.map(|()| none())?,
                     "drag" => {
@@ -1068,6 +1075,11 @@ impl Tab {
                     "wait-function" => tab.wait_for_function(target).await.map(|()| none())?,
                     "wait-url" => {
                         (tab.wait_for_url(|url| url.ends_with(target)).await).map(|()| none())?
+                    }
+                    "answer" => dialogs::direct(tab, target).await?,
+                    "dialogs" => {
+                        let all: Vec<_> = tab.dialogs().iter().map(dialogs::shown).collect();
+                        format!("{all:?}")
                     }
                     "hold" => tab.hold_key(target).await.map(|()| none())?,
                     "release" => tab.release_key(target).await.map(|()| none())?,

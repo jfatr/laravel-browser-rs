@@ -151,6 +151,15 @@ The `direct-chrome` feature adds `laravel_browser::direct`, an engine that start
 pipe, without Node. It is faster and covers less, and nothing uses it unless you call it. See
 [its figures](benches/engines/README.md) and [what it covers](benches/engines/COVERAGE.md).
 
+A step that opens a dialog can answer it and read its message. Without an answer, dialogs are dismissed:
+
+```rust
+use laravel_browser::direct::Answer;
+
+let dialog = page.answer_dialog(Answer::Accept, page.click("#delete")).await?;
+assert_eq!(dialog.message, "Delete the report?");
+```
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;

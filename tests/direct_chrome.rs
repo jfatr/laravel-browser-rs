@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use laravel_browser::direct::{
-    Browser, Context, ContextOptions, Device, Error, LaunchOptions, Ready,
+    Answer, Browser, Context, ContextOptions, Device, Error, LaunchOptions, Ready,
 };
 
 /// The limit of each step, and the time after which one counts as hung.
@@ -1152,4 +1152,77 @@ async fn downloads_of_several_contexts_at_once_stay_apart() {
         }
     };
     futures_util::future::join_all((0..6).map(one)).await;
+}
+
+const ASKS: &str = "data:text/html,<button id=b>A</button><p id=p></p><script>b.onclick = () => { \
+    p.textContent = confirm('One?') + ' ' + prompt('Two?', 'x') }</script>";
+
+/// A step that opens two dialogs has an answer for each, in their order.
+#[tokio::test]
+async fn a_step_answers_two_dialogs() {
+    let (browser, _) = launch("dialogs", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(ASKS).await.unwrap();
+    let mut second = None;
+    let text = Answer::Text("Ada".into());
+    let first = page
+        .answer_dialog(Answer::Accept, async {
+            second = Some(page.answer_dialog(text, page.click("#b")).await?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let second = second.unwrap();
+    assert_eq!((&*first.kind, &*first.message), ("confirm", "One?"));
+    assert_eq!((&*second.kind, &*second.message), ("prompt", "Two?"));
+    assert_eq!(second.default_value, "x");
+    assert_eq!(page.text("#p").await.unwrap(), "true Ada");
+    assert_eq!(page.dialogs(), [first, second]);
+}
+
+/// An answer is for the dialog of its own step. When none comes, or nobody waits any more, the next dialog is
+/// dismissed as if the answer had never been given.
+#[tokio::test]
+async fn an_answer_without_its_dialog_goes_with_its_step() {
+    let (browser, _) = launch("answers", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(ASKS).await.unwrap();
+    let none = page.answer_dialog(Answer::Accept, page.count("p")).await;
+    assert!(matches!(none, Err(Error::Timeout(_))), "{none:?}");
+    let failed = page
+        .answer_dialog(Answer::Accept, page.click("button >> nth=3"))
+        .await;
+    assert!(matches!(failed, Err(Error::Timeout(_))), "{failed:?}");
+    let waiting = page.answer_dialog(Answer::Accept, page.click("#absent"));
+    let dropped = tokio::time::timeout(LIMIT / 10, waiting).await;
+    assert!(dropped.is_err());
+    page.click("#b").await.unwrap();
+    assert_eq!(page.text("#p").await.unwrap(), "false null");
+    // One before the step isn't the one it waits for.
+    let late = page.answer_dialog(Answer::Accept, page.count("p")).await;
+    assert!(matches!(late, Err(Error::Timeout(_))), "{late:?}");
+}
+
+/// The dialog of a frame in another process stops the page as its own does.
+#[tokio::test]
+async fn a_dialog_of_a_frame_of_another_site_gets_its_answer() {
+    let port = serve(|path| match path.split_once('?') {
+        Some((_, port)) => format!("<iframe src='http://localhost:{port}/frame'></iframe>"),
+        None => "<script>console.log(`said ${prompt('Frame?')}`)</script>".into(),
+    });
+    let (browser, _) = launch("far-dialog", &["--site-per-process"]);
+    let context = open(&browser).await;
+    let page = context.page();
+    let url = format!("http://127.0.0.1:{port}/?{port}");
+    let answer = Answer::Text("yes".into());
+    let dialog = page.answer_dialog(answer, page.goto(&url)).await.unwrap();
+    assert_eq!(dialog.message, "Frame?");
+    // Nobody answers this one.
+    page.goto(&url).await.unwrap();
+    let said: Vec<_> = (page.console_messages().into_iter())
+        .map(|entry| entry.text)
+        .collect();
+    assert_eq!(said, ["said yes", "said null"]);
 }
