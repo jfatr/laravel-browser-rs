@@ -723,6 +723,7 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
 /// direct engine stops it.
 /// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
+/// On a slow machine Playwright may also reach its limit there, waiting for the button to stay for two frames.
 pub const RACES: &[&str] = &[
     "replaced all the time",
     "navigation during a script",
@@ -743,8 +744,12 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
 /// Takes the steps in a tab whose first page is open, or failed to.
 pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> String {
     let mut seen = Vec::new();
+    // No step ran then, so it isn't how one ended.
+    if let Err(failure) = opened {
+        tab.close().await;
+        return format!("no page: {:?}", failure.kind);
+    }
     let result: Step = async {
-        opened?;
         for line in steps.lines() {
             let line = line.replace("@NL@", "\n");
             let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
