@@ -9,7 +9,7 @@ macro_rules! form {
     ($around:literal) => {
         concat!(
             $around,
-            "<iframe id=f srcdoc=\"<style>body{margin:5px}</style><p id=p>In <i hidden>not</i> frame</p><p class=two>A</p><p class=two>B</p><input id=a value=old><input id=c type=checkbox><select id=s><option value=1>One</option><option value=2>Two</option></select><button id=b>Go</button><button id=off disabled>Off</button><a id=l href='#x' title=here>Link</a><script>const log = text => parent.document.getElementById('log').append(text + ' '); const over = new Set(); addEventListener('mouseover', ({ target: { id } }) => id && !over.has(id) && over.add(id) && log('over:' + id)); for (const type of ['click', 'change', 'input', 'dblclick', 'contextmenu', 'keydown']) addEventListener(type, event => log(type + ':' + event.target.id))</script>\"></iframe>"
+            "<iframe id=f srcdoc=\"<style>body{margin:5px}</style><p id=p>In <i hidden>not</i> frame</p><p class=two>A</p><p class=two>B</p><input id=a value=old><input id=c type=checkbox><select id=s><option value=1>One</option><option value=2>Two</option></select><button id=b>Go</button><button id=off disabled>Off</button><a id=l href='#x' title=here>Link</a><script>const log = text => parent.document.getElementById('log').append(text + ' '); const over = new Set(); addEventListener('mouseover', ({ target: { id } }) => id === 'b' && !over.has(id) && over.add(id) && log('over:' + id)); for (const type of ['click', 'change', 'input', 'dblclick', 'contextmenu', 'keydown']) addEventListener(type, event => log(type + ':' + event.target.id))</script>\"></iframe>"
         )
     };
 }

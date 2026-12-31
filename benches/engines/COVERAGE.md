@@ -4,7 +4,7 @@ Every operation that `laravel-testing-rs` asks of the browser, from `migration/b
 `src/browser.rs`, `src/browser_probe.rs`, `src/download.rs`, `migration/browser-accessibility.rs` and
 what `migration/browser-ops.php` generates.
 
-- **Covered**: the prototype does it and `tests/engines.rs` compares it with Playwright.
+- **Covered**: the prototype does it and `tests/engines.rs` or `tests/engines_apart.rs` compares it with Playwright.
 - **Checked**: the prototype does it, and a test of its own checks it: Playwright has nothing to compare it with.
 - **Easy**: a protocol command or a few lines in the page, on what is already here.
 - **Hard**: needs a part this engine doesn't have, and the reason.

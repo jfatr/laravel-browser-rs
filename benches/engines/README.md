@@ -132,7 +132,7 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
 ## Run it
 
 ```shell
-cargo test --features direct-chrome --test engines --test direct_chrome
+cargo test --features direct-chrome --test engines --test engines_apart --test direct_chrome
 node benches/engines/selectors.cjs <folder of playwright-core>
 cargo build --release --features direct-chrome --example engine-bench
 python3 benches/engines/measure.py --output figures.json   # Linux, as root for its cgroup

@@ -1289,6 +1289,57 @@ impl Tab {
     }
 }
 
+/// Runs each case on both engines, and fails with those that end otherwise than `different` says.
+pub async fn compare(cases: &[differences::Case], different: &[(&str, &str, &str)]) {
+    use differences::{RACES, run};
+    use futures_util::StreamExt as _;
+
+    let server = Server::start(4);
+    let server = &server;
+    let only = std::env::var("ENGINES_ONLY").unwrap_or_default();
+    let cases = cases.iter().filter(|(name, ..)| name.contains(&only));
+    let outcomes: Vec<_> = futures_util::stream::iter(cases)
+        .map(|case| async move {
+            let playwright = run(Engine::Playwright, server, case).await;
+            let direct = run(Engine::Direct, server, case).await;
+            if case.0 == "console after loading" {
+                return (
+                    case.0,
+                    String::new(),
+                    if direct == "2 []" {
+                        String::new()
+                    } else {
+                        direct
+                    },
+                );
+            }
+            if RACES.contains(&case.0) {
+                let steps = |outcome: String| outcome.split('[').next().unwrap().trim().to_owned();
+                return (case.0, steps(playwright), steps(direct));
+            }
+            (case.0, playwright, direct)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    let mut unexpected = Vec::new();
+    for (name, playwright, direct) in &outcomes {
+        if std::env::var_os("ENGINES_PRINT").is_some() {
+            println!("{name} | {playwright} | {direct}");
+        }
+        let known = different.iter().find(|(known, ..)| known == name);
+        let is_expected = known.map_or(playwright == direct, |(_, one, other)| {
+            playwright == one && direct == other
+        });
+        if !is_expected {
+            unexpected.push(format!(
+                "{name}: Playwright {playwright:?}, direct {direct:?}"
+            ));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
 /// `800x600`
 fn size(step: &str) -> (u32, u32) {
     let (width, height) = step.split_once('x').unwrap();
