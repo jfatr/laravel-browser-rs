@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use laravel::Application;
-use playwright_rs::protocol::BrowserContext;
+use playwright_rs::protocol::{BrowserContext, TracingStartOptions, TracingStopOptions};
 
 use crate::{Frontend, Page, TestServer, coverage, driver, lane};
 
@@ -169,6 +169,40 @@ impl<S> Browse<S> {
             }
             context.close().await
         })
+    }
+
+    /// Record Playwright actions, DOM snapshots and screenshots in this browser context.
+    /// Call before the first visit to include navigation and initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Playwright error if tracing cannot start.
+    pub async fn start_trace(&self) -> Result<(), playwright_rs::Error> {
+        let context = self.context.as_ref().expect("the context is open").clone();
+        driver::run(async move {
+            context
+                .tracing()
+                .await?
+                .start(
+                    TracingStartOptions::default()
+                        .screenshots(true)
+                        .snapshots(true),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// End the trace before closing this browser. Save a ZIP at `path`, or pass
+    /// `None` to discard the recording.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Playwright error if tracing cannot stop or save the recording.
+    pub async fn stop_trace(&self, path: Option<&str>) -> Result<(), playwright_rs::Error> {
+        let context = self.context.as_ref().expect("the context is open").clone();
+        let options = path.map(|path| TracingStopOptions::default().path(path));
+        driver::run(async move { context.tracing().await?.stop(options).await }).await
     }
 
     /// Open `path` of the frontend in a new page, such as `/dashboard`, or a whole URL.

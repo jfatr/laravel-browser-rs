@@ -93,3 +93,29 @@ async fn redirects_lead_back_to_the_browsers_origin(app: Application) {
     page.assert_see("landed").await;
     assert_eq!(page.url(), format!("{}/landing", browser.url()));
 }
+
+#[laravel::test(app = trusting)]
+async fn a_context_can_save_and_discard_a_trace(app: Application) {
+    let artifacts = tempfile::tempdir().unwrap();
+    let trace = artifacts.path().join("navigation.zip");
+    let browser = app.browse(&PAGES).await;
+    browser.start_trace().await.unwrap();
+
+    let page = browser.visit("/moved").await;
+    page.assert_path("/landing").await;
+    browser.stop_trace(trace.to_str()).await.unwrap();
+
+    let archive = std::fs::read(trace).unwrap();
+    assert!(archive.starts_with(b"PK\x03\x04"));
+    assert!(
+        archive
+            .windows(b"trace.trace".len())
+            .any(|name| name == b"trace.trace")
+    );
+
+    browser.start_trace().await.unwrap();
+    page.assert_see("landed").await;
+    browser.stop_trace(None).await.unwrap();
+    browser.close().await;
+    assert_eq!(std::fs::read_dir(artifacts.path()).unwrap().count(), 1);
+}

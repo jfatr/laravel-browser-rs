@@ -145,6 +145,15 @@ For development, `cargo test --locked --test next` keeps using `next dev`
 on port 3192. With a custom frontend, use `.command(...)` for other servers
 or output layouts.
 
+## Record a Playwright trace
+
+Call `browser.start_trace().await?` before the first `visit` to capture
+navigation, screenshots and DOM snapshots for all pages in that context.
+Call `browser.stop_trace(Some("trace.zip")).await?` before closing the
+browser to save it, or use `browser.stop_trace(None).await?` to discard it.
+Use a path unique to the case when tests run in parallel. Open the saved file
+with `npx playwright show-trace trace.zip`.
+
 ## Without Playwright, as an experiment
 
 The `direct-chrome` feature adds `laravel_browser::direct`, an engine that starts Chrome and drives it over a
