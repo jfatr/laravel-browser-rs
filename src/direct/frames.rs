@@ -736,6 +736,9 @@ mod tests {
             ),
         ] {
             let path = of(selector).unwrap();
+            let frames: Vec<_> = (frames.iter())
+                .map(|frame| frame.replace("ENTER", enter))
+                .collect();
             assert_eq!(path.frames, frames, "{selector}");
             assert_eq!(path.inside, inside, "{selector}");
         }
