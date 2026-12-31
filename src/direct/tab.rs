@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::context::HttpCredentials;
-use super::page::ConsoleMessage;
+use super::page::{ConsoleMessage, Place};
 use super::{Error, dialogs, downloads};
 
 /// The world [`page.js`](page.js) runs in.
@@ -62,6 +62,8 @@ pub(super) struct State {
     pub(super) has_far_frames: bool,
     /// The page's own world in every frame, by its number: the frame, and the name that Chrome takes.
     pub(super) worlds: HashMap<i64, (String, String)>,
+    /// The page's own world and this driver's in every frame, also of another process, by the name that Chrome takes.
+    inner: HashMap<String, World>,
     /// What the main frame's documents sent to each function of [`Page::listen`](super::Page::listen).
     pub(super) heard: Vec<(String, String)>,
     /// The downloads since a step first asked for one.
@@ -94,11 +96,11 @@ pub(super) struct Requests {
     /// The frame it is in. The main one is in none.
     parent: Option<String>,
     /// Where it runs. What another session says of it is old.
-    home: Home,
+    pub(super) home: Home,
 }
 
 /// A session: of a child, or the tab's own.
-type Home = Option<String>;
+pub(super) type Home = Option<String>;
 
 impl Requests {
     fn new(parent: Option<String>, home: Home) -> Self {
@@ -148,6 +150,14 @@ impl Requests {
         }
         self.home.clone_from(home);
     }
+}
+
+/// A world of a frame, of the page or of this driver.
+#[derive(Debug)]
+struct World {
+    frame: String,
+    is_page: bool,
+    home: Home,
 }
 
 /// Who says an event: a child session of the tab, or none for the tab's own, and the frame that it is of.
@@ -258,9 +268,26 @@ impl State {
             self.frames.remove(&id);
             self.empty(&id);
         }
+        self.inner.retain(|_, world| world.home != *session);
         for frame in self.frames.values_mut() {
             frame.keep(|_, one| one != session);
         }
+    }
+
+    /// A world in the document of a frame, where the frame runs now: the page's own, or this driver's.
+    pub(super) fn world_in(&self, frame: &str, is_page: bool) -> Option<Place> {
+        let home = &self.frames.get(frame)?.home;
+        let is_it = |one: &World| one.frame == frame && one.is_page == is_page && one.home == *home;
+        let (world, _) = self.inner.iter().find(|(_, one)| is_it(one))?;
+        Some(Place {
+            session: home.clone(),
+            world: world.clone(),
+        })
+    }
+
+    /// The frame that a world is of.
+    pub(super) fn frame_of(&self, world: &str) -> Option<String> {
+        self.inner.get(world).map(|world| world.frame.clone())
     }
 
     /// Whether the frame is known and runs in another session than the one that speaks of it.
@@ -353,7 +380,20 @@ impl State {
         match event {
             "Runtime.executionContextCreated" => {
                 let context = &params["context"];
-                if context["auxData"]["isDefault"] == true
+                let is_page = context["auxData"]["isDefault"] == true;
+                if let Some(frame) = context["auxData"]["frameId"].as_str()
+                    && (is_page || context["name"] == WORLD)
+                {
+                    let world = World {
+                        frame: frame.to_owned(),
+                        is_page,
+                        home: source.session.clone(),
+                    };
+                    self.inner.insert(text(&context["uniqueId"]), world);
+                }
+                // A child has numbers of its own.
+                if source.session.is_none()
+                    && is_page
                     && let Some(number) = context["id"].as_i64()
                 {
                     let world = (
@@ -364,10 +404,20 @@ impl State {
                 }
             }
             "Runtime.executionContextDestroyed" => {
-                let number = params["executionContextId"].as_i64();
-                self.worlds.retain(|known, _| Some(*known) != number);
+                if let Some(world) = params["executionContextUniqueId"].as_str() {
+                    self.inner.remove(world);
+                }
+                if source.session.is_none() {
+                    let number = params["executionContextId"].as_i64();
+                    self.worlds.retain(|known, _| Some(*known) != number);
+                }
             }
-            "Runtime.executionContextsCleared" => self.worlds.clear(),
+            "Runtime.executionContextsCleared" => {
+                self.inner.retain(|_, world| world.home != source.session);
+                if source.session.is_none() {
+                    self.worlds.clear();
+                }
+            }
             "Page.frameAttached" => {
                 let parent = params["parentFrameId"].as_str().map(str::to_owned);
                 self.settle(&text(&params["frameId"]), parent, &source.session);
@@ -595,7 +645,7 @@ impl Tab {
                     state.driver_world = None;
                 }
             }
-            "Runtime.executionContextsCleared" => {
+            "Runtime.executionContextsCleared" if source.session.is_none() => {
                 state.page_world = None;
                 state.driver_world = None;
             }

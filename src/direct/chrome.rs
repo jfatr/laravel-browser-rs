@@ -85,6 +85,9 @@ rm -rf -- "$profile"
 /// How long Chrome may take to answer what is no step of a page, such as opening a context.
 const ANSWER: Duration = Duration::from_secs(30);
 
+/// What Chrome says when a page goes before it answers, and what this says for a frame of another process.
+pub(super) const GONE: &str = "Inspected target navigated or closed";
+
 /// How long a setting waits for the workers and the frames in another process that a tab has.
 const BUSY: Duration = Duration::from_millis(500);
 
@@ -537,7 +540,13 @@ impl Chrome {
                         .collect();
                     (is_frame, Gone(gone), owed)
                 };
-                drop(owed);
+                // A step inside of the frame goes there again.
+                for pending in owed {
+                    let _ = pending.sender.send(Err(Error::Protocol {
+                        method: pending.method,
+                        message: GONE.into(),
+                    }));
+                }
                 // One that came back to the process of the page says so after this. As Playwright, wait for
                 // what the page says until it answers.
                 if is_frame {
@@ -559,6 +568,9 @@ impl Chrome {
                 if [
                     "Runtime.consoleAPICalled",
                     "Runtime.exceptionThrown",
+                    "Runtime.executionContextCreated",
+                    "Runtime.executionContextDestroyed",
+                    "Runtime.executionContextsCleared",
                     "Log.entryAdded",
                     "Page.frameNavigated",
                     "Page.frameAttached",

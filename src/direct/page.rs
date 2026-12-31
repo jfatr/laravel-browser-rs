@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::chrome::{Browser, Undo, parse};
+use super::chrome::{Browser, GONE, Undo, parse};
 use super::context::{ContextOptions, DROPPED, Device, metrics};
-use super::tab::{End, SCRIPT, SELECTORS, Tab, WORLD, thrown};
+use super::frames::{Path as Frames, within};
+use super::tab::{End, Home, SCRIPT, SELECTORS, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
@@ -130,8 +131,10 @@ impl Ready {
 /// - what Playwright's `getBy...` and `filter` write: `internal:role=`, `text=`, `label=`, `attr=`,
 ///   `testid=`, `has-text=`, `has-not-text=`, `has=`, `has-not=`, `and=`, `or=` and `chain=`.
 ///
-/// Frames, `:near()` and the other pseudo-classes about places, `:light()` and `*` to capture a part
-/// are missing. They, a role that doesn't exist and anything else unknown are an [`Error::Selector`].
+/// `internal:control=enter-frame` goes into a frame, as [`Page::frame`] does.
+///
+/// `:near()` and the other pseudo-classes about places, `:light()` and `*` to capture a part are
+/// missing. They, a role that doesn't exist and anything else unknown are an [`Error::Selector`].
 ///
 /// Every step waits for its element and fails with an [`Error`] when two match.
 #[derive(Debug)]
@@ -154,13 +157,20 @@ pub struct Page {
     navigation_timeout: Mutex<Duration>,
 }
 
+/// A world to run a script in: its name, and the session of the process that has it, or none for the tab's own.
+#[derive(Debug, Clone)]
+pub(super) struct Place {
+    pub(super) session: Home,
+    pub(super) world: String,
+}
+
 /// Whether the document that ran a command was replaced before it answered.
 pub(super) fn is_replaced(error: &Error) -> bool {
     matches!(error, Error::Protocol { message, .. } if [
         "Execution context was destroyed",
         "Cannot find context",
         "uniqueContextId not found",
-        "Inspected target navigated or closed",
+        GONE,
         "Promise was collected",
     ]
     .iter()
@@ -266,6 +276,19 @@ impl Page {
         async move { tab.answered(sent?.await) }
     }
 
+    /// The same, to a frame that may have a session of its own.
+    pub(super) fn send_to(
+        &self,
+        session: &Home,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, Error>> + Send + use<> {
+        let tab = Arc::clone(&self.tab);
+        let session = session.as_deref().unwrap_or(&self.session);
+        let sent = (tab.check()).map(|()| self.browser.chrome.send(Some(session), method, params));
+        async move { tab.answered(sent?.await) }
+    }
+
     /// Send a command that begins something in the page, which `undo` ends when nobody takes the answer.
     pub(super) async fn make(
         &self,
@@ -301,6 +324,11 @@ impl Page {
         tokio::time::timeout(deadline.left(), self.send(method, params))
             .await
             .map_err(|_| deadline.late(method))?
+    }
+
+    /// A number for a step of the pointer.
+    pub(super) fn next_step(&self) -> u64 {
+        self.aims.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// When a step that begins now has to be done, with all its parts.
@@ -358,6 +386,13 @@ impl Page {
         limit: Duration,
         answer: Duration,
     ) -> Result<Value, Error> {
+        let frames = argument["selector"].as_str().map(Frames::of).transpose()?;
+        if let Some(Some(path)) = frames {
+            argument["selector"] = json!(path.inside);
+            return self
+                .run_inside(&path.frames, operation, argument, limit, answer)
+                .await;
+        }
         let deadline = Instant::now() + limit;
         let attempt = async {
             loop {
@@ -397,22 +432,31 @@ impl Page {
         let reply = tokio::time::timeout(answer, attempt)
             .await
             .map_err(|_| late(&format!("{operation}, the page didn't answer"), answer))??;
-        if !reply["exceptionDetails"].is_null() {
-            return Err(Error::Script(thrown(&reply["exceptionDetails"])));
+        done(&reply)
+    }
+
+    /// Run an operation once, in the document of a place. One that is gone is an error.
+    pub(super) async fn run_in(
+        &self,
+        place: &Place,
+        operation: &str,
+        argument: &Value,
+    ) -> Result<Value, Error> {
+        loop {
+            let run = json!({
+                "expression": format!("__direct.run({}, {argument})", Value::from(operation)),
+                "uniqueContextId": place.world, "awaitPromise": true, "returnByValue": true,
+            });
+            let reply = self
+                .send_to(&place.session, "Runtime.evaluate", run)
+                .await?;
+            if reply["result"]["value"]["kind"] != "load" {
+                return done(&reply);
+            }
+            let script = json!({ "expression": SELECTORS, "uniqueContextId": place.world });
+            self.send_to(&place.session, "Runtime.evaluate", script)
+                .await?;
         }
-        let mut answer = reply["result"]["value"].clone();
-        let Some(kind) = answer["kind"].as_str() else {
-            return Ok(answer["ok"].take());
-        };
-        let message = answer["message"].as_str().unwrap_or_default().to_owned();
-        Err(match kind {
-            "timeout" => Error::Timeout(message),
-            "assertion" => Error::Assertion(message),
-            "strict" => Error::Strict(message),
-            "selector" => Error::Selector(message),
-            "element" => Error::Element(message),
-            _ => Error::Script(message),
-        })
     }
 
     /// The event that a world is gone may come after the error that says so.
@@ -744,6 +788,11 @@ impl Page {
         deadline: Deadline,
         commands: impl Fn(&Value, usize) -> Vec<(&'static str, Value)> + Send + Sync,
     ) -> Result<Value, Error> {
+        if let Some(path) = Frames::of(selector)? {
+            return self
+                .point_inside(step, &path, aim, deadline, commands)
+                .await;
+        }
         aim["selector"] = json!(selector);
         aim["steady"] = json!(self.options.steady);
         for number in 0.. {
@@ -895,13 +944,17 @@ impl Page {
         let given: Vec<_> = (files.iter())
             .map(|file| json!({ "name": file.name, "type": files::type_of(&file.name), "content": file.content }))
             .collect();
-        let given = json!({ "files": given });
+        // The other half needs no selector, but the frame of this one.
+        let frames = Frames::frames(selector)?;
+        let given = json!({ "files": given, "selector": within(selector)? });
         let deadline = self.deadline();
         loop {
             let wanted = json!({ "selector": selector, "count": files.len() });
             self.act_by("takesFiles", wanted, deadline).await?;
             // An input of our own, outside the page, takes them from Chrome. The page never sees it.
-            match tokio::time::timeout(deadline.left() + MARGIN, self.load_files(&read)).await {
+            match tokio::time::timeout(deadline.left() + MARGIN, self.load_files(&read, &frames))
+                .await
+            {
                 Ok(Err(error)) if is_replaced(&error) => {}
                 Ok(loaded) => loaded?,
                 Err(_) => {
@@ -922,21 +975,29 @@ impl Page {
         }
     }
 
-    async fn load_files(&self, paths: &[&Path]) -> Result<(), Error> {
+    async fn load_files(&self, paths: &[&Path], frames: &[String]) -> Result<(), Error> {
         if paths.is_empty() {
             return Ok(());
         }
-        let world = self.world().await?;
+        let place = self.place_in(frames).await?;
+        let place = place.ok_or_else(|| Error::Protocol {
+            method: "Runtime.evaluate",
+            message: GONE.into(),
+        })?;
         let carrier = self
-            .send(
+            .send_to(
+                &place.session,
                 "Runtime.evaluate",
-                json!({ "expression": "__direct.carrier()", "uniqueContextId": world }),
+                json!({ "expression": "__direct.carrier()", "uniqueContextId": place.world }),
             )
             .await?;
         let id = json!({ "objectId": carrier["result"]["objectId"] });
         let files = json!({ "files": paths, "objectId": id["objectId"] });
-        self.send("DOM.setFileInputFiles", files).await?;
-        self.send("Runtime.releaseObject", id).await.map(drop)
+        self.send_to(&place.session, "DOM.setFileInputFiles", files)
+            .await?;
+        self.send_to(&place.session, "Runtime.releaseObject", id)
+            .await
+            .map(drop)
     }
 
     /// Check a checkbox or radio button.
@@ -1033,7 +1094,14 @@ impl Page {
 
     /// Where the first element that matches now is, if it is there and has a place.
     pub async fn bounding_box(&self, selector: &str) -> Result<Option<Rect>, Error> {
-        let rect = self.act("rect", json!({ "selector": selector })).await?;
+        let rect = match Frames::of(selector)? {
+            Some(path) => {
+                let limit = self.timeout();
+                let found = tokio::time::timeout(limit + MARGIN, self.box_outside(&path));
+                (found.await).map_err(|_| late("rect, the frame didn't answer", limit))??
+            }
+            None => self.act("rect", json!({ "selector": selector })).await?,
+        };
         let side = |name: &str| rect[name].as_f64().unwrap_or_default();
         Ok(rect.is_object().then(|| Rect {
             x: side("x"),
@@ -1075,31 +1143,43 @@ impl Page {
     /// Run a script of the test in the page and await its value: an expression, or a function,
     /// which is called with `argument`. The value is the one playwright-rs gives.
     pub async fn evaluate(&self, script: &str, argument: Option<&Value>) -> Result<Value, Error> {
-        let limit = self.timeout();
+        let deadline = self.deadline();
+        let world = self.tab.wait(|state| state.page_world.clone());
+        let world = (tokio::time::timeout(deadline.left(), world).await)
+            .map_err(|_| deadline.late("evaluating a script"))??;
+        let session = None;
+        self.evaluate_in(&Place { session, world }, script, argument, deadline)
+            .await
+    }
+
+    pub(super) async fn evaluate_in(
+        &self,
+        place: &Place,
+        script: &str,
+        argument: Option<&Value>,
+        deadline: Deadline,
+    ) -> Result<Value, Error> {
         let source = format!(
             "({})({}, {})",
             include_str!("evaluate.js"),
             Value::from(script),
             argument.unwrap_or(&Value::Null)
         );
-        let evaluated = async {
-            let world = self.tab.wait(|state| state.page_world.clone()).await?;
-            self.send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": source,
-                    "uniqueContextId": world,
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                    "userGesture": true,
-                }),
-            )
-            .await
-        };
+        let evaluated = self.send_to(
+            &place.session,
+            "Runtime.evaluate",
+            json!({
+                "expression": source,
+                "uniqueContextId": place.world,
+                "awaitPromise": true,
+                "returnByValue": true,
+                "userGesture": true,
+            }),
+        );
         // Never run it again: a script may have acted before its document went away.
-        let reply = tokio::time::timeout(limit, evaluated)
+        let reply = tokio::time::timeout(deadline.left(), evaluated)
             .await
-            .map_err(|_| late("evaluating a script", limit))?
+            .map_err(|_| deadline.late("evaluating a script"))?
             .map_err(|error| {
                 if is_replaced(&error) {
                     return Error::Script(
@@ -1235,6 +1315,11 @@ impl Page {
         selector: &str,
         format: Value,
     ) -> Result<Vec<u8>, Error> {
+        if Frames::of(selector)?.is_some() {
+            let why =
+                format!("this engine takes no picture of an element inside of a frame: {selector}");
+            return Err(Error::Selector(why));
+        }
         let deadline = self.deadline();
         let shot = async {
             self.act_by("still", json!({ "stops": false }), deadline)
@@ -1298,9 +1383,13 @@ impl Page {
 
     /// Wait until the page no longer shows `text`.
     pub async fn assert_dont_see(&self, text: &str) -> Result<(), Error> {
+        self.assert_no_text("css=body", text).await
+    }
+
+    pub(super) async fn assert_no_text(&self, selector: &str, text: &str) -> Result<(), Error> {
         self.expect(
             "expectText",
-            json!({ "selector": "css=body", "text": text, "not": true }),
+            json!({ "selector": selector, "text": text, "not": true }),
         )
         .await
     }
@@ -1360,6 +1449,26 @@ impl Page {
     }
 }
 
+/// What `page.js` gave, or why it failed.
+fn done(reply: &Value) -> Result<Value, Error> {
+    if !reply["exceptionDetails"].is_null() {
+        return Err(Error::Script(thrown(&reply["exceptionDetails"])));
+    }
+    let mut answer = reply["result"]["value"].clone();
+    let Some(kind) = answer["kind"].as_str() else {
+        return Ok(answer["ok"].take());
+    };
+    let message = answer["message"].as_str().unwrap_or_default().to_owned();
+    Err(match kind {
+        "timeout" => Error::Timeout(message),
+        "assertion" => Error::Assertion(message),
+        "strict" => Error::Strict(message),
+        "selector" => Error::Selector(message),
+        "element" => Error::Element(message),
+        _ => Error::Script(message),
+    })
+}
+
 /// The limit that a step began with. What [`Page::set_timeout`] says meanwhile is for the next ones.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Deadline {
@@ -1391,6 +1500,10 @@ impl Deadline {
         !self.limit.is_zero() && Instant::now() > self.at
     }
 
+    pub(super) const fn limit(self) -> Duration {
+        self.limit
+    }
+
     pub(super) fn late(self, what: &str) -> Error {
         late(what, self.limit)
     }
@@ -1416,7 +1529,7 @@ impl<'a> Guard<'a> {
     fn new(page: &'a Page) -> Self {
         Self {
             page,
-            step: page.aims.fetch_add(1, Ordering::Relaxed) + 1,
+            step: page.next_step(),
             is_landed: false,
         }
     }
@@ -1466,7 +1579,7 @@ pub(super) fn key_commands(events: Vec<Value>) -> Vec<(&'static str, Value)> {
 
 /// The buttons and links whose accessible name contains `text`, as Playwright's
 /// `getByRole('button', { name }).or(getByRole('link', { name }))` writes them.
-fn named(text: &str) -> String {
+pub(super) fn named(text: &str) -> String {
     let name = text.replace('\\', "\\\\").replace('"', "\\\"");
     let link = format!("internal:role=link[name=\"{name}\"i]");
     format!(

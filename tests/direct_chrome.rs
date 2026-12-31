@@ -1354,3 +1354,228 @@ async fn a_document_that_never_loads_has_a_limit() {
     let written = written.expect("the writing never ends");
     assert!(matches!(written, Err(Error::Timeout(_))), "{written:?}");
 }
+
+/// Pages of two sites, which have processes of their own with `--site-per-process`: `/?PORT` has a frame of the other
+/// site, with one of the first site in it.
+fn sites() -> u16 {
+    let form = "<title>Form</title><style>body{margin:5px}</style><p id=p>Fill it</p><input id=a><select id=s><option>One<option>Two</select>\
+        <input id=c type=checkbox><input id=u type=file><button id=b>Save</button><p id=out></p>\
+        <div id=d draggable=true style='width:40px;height:30px;background:red'></div><div id=t style='width:80px;height:40px;background:blue'></div>\
+        <script>const out = document.getElementById('out'); const log = text => out.append(text + ' '); \
+        for (const type of ['keydown', 'change', 'mouseover']) addEventListener(type, event => log(type + ':' + event.target.id + event.isTrusted)); \
+        b.onclick = event => log(`saved ${a.value} ${s.value} ${c.checked} ${event.isTrusted}`); \
+        d.ondragstart = event => event.dataTransfer.setData('text/plain', 'x'); t.ondragover = event => event.preventDefault(); \
+        t.ondrop = event => { event.preventDefault(); log('dropped ' + event.dataTransfer.getData('text/plain')) }</script>";
+    serve(move |path| match path.split_once('?') {
+        Some(("/", port)) => format!(
+            "<p>Page</p><button id=b>Outside</button><p id=out></p>\
+            <iframe id=f style='width:500px;height:400px;border:3px solid;margin:20px' src='http://localhost:{port}/form?{port}'></iframe>\
+            <script>b.onclick = () => out.append('outside')</script>"
+        ),
+        Some(("/form", port)) => {
+            format!("{form}<iframe id=g src='http://127.0.0.1:{port}/deep'></iframe>")
+        }
+        _ if path == "/deep" => {
+            "<title>Deep</title><button id=b onclick=\"this.textContent = 'Clicked'\">Deep</button>"
+                .into()
+        }
+        _ => form.into(),
+    })
+}
+
+async fn open_sites(browser: &Browser, port: u16) -> Context {
+    let context = open(browser).await;
+    let url = format!("http://127.0.0.1:{port}/?{port}");
+    context.page().goto(&url).await.unwrap();
+    assert!(context.page().has_far_frames());
+    context
+}
+
+/// A frame in another process has a session of its own, where everything that a step does has to go.
+#[tokio::test]
+async fn steps_work_in_a_frame_of_another_process() {
+    let port = sites();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    std::fs::write(&file, "first").unwrap();
+    let (browser, _) = launch("far-steps", &["--site-per-process"]);
+    let context = open_sites(&browser, port).await;
+    let page = context.page();
+    let frame = page.frame("#f");
+    assert_eq!(frame.text("#p").await.unwrap(), "Fill it");
+    frame.fill("#a", "Ad").await.unwrap();
+    frame.press_key("#a", "End").await.unwrap();
+    frame.type_text("#a", "x").await.unwrap();
+    assert_eq!(frame.value("#a").await.unwrap(), "Adx");
+    assert!(frame.is_focused("#a").await.unwrap());
+    assert_eq!(
+        frame.evaluate("document.hasFocus()", None).await.unwrap(),
+        true
+    );
+    assert_eq!(frame.select("#s", &["Two"]).await.unwrap(), ["Two"]);
+    frame.check("#c").await.unwrap();
+    frame.assert_checked("#c", true).await.unwrap();
+    frame.press("Save").await.unwrap();
+    frame.assert_see("saved Adx Two true true").await.unwrap();
+    frame.set_input_files("#u", &[file]).await.unwrap();
+    let read = "document.getElementById('u').files[0].text()";
+    assert_eq!(frame.evaluate(read, None).await.unwrap(), "first");
+    frame.hover("#t").await.unwrap();
+    frame.assert_text("#out", "mouseover:ttrue").await.unwrap();
+    frame.drag("#d", "#t").await.unwrap();
+    frame.assert_text("#out", "dropped x").await.unwrap();
+    assert_eq!(frame.title().await.unwrap(), "Form");
+    assert!(frame.url().await.unwrap().starts_with("http://localhost:"));
+    assert!(frame.content().await.unwrap().contains("Fill it"));
+    assert_eq!(frame.field("a").await.unwrap(), "[id=\"a\"]");
+
+    let (own, whole) = (
+        page.bounding_box("#f").await.unwrap().unwrap(),
+        frame.bounding_box("#p").await.unwrap().unwrap(),
+    );
+    assert_eq!((whole.x, whole.width), (own.x + 3.0 + 5.0, 490.0));
+
+    // Back in a process of the first site, two frames down.
+    let deep = frame.frame("#g");
+    deep.click("#b").await.unwrap();
+    deep.assert_text("#b", "Clicked").await.unwrap();
+    assert_eq!(deep.title().await.unwrap(), "Deep");
+    // None of it was for the page.
+    assert_eq!(page.text("#out").await.unwrap(), "");
+    page.click("#b").await.unwrap();
+    assert_eq!(page.text("#out").await.unwrap(), "outside");
+}
+
+/// What must fail in such a frame fails, and says why.
+#[tokio::test]
+async fn steps_fail_in_a_frame_of_another_process() {
+    let (browser, _) = launch("far-failures", &["--site-per-process"]);
+    let context = open_sites(&browser, sites()).await;
+    let page = context.page();
+    let frame = page.frame("#f");
+    let started = Instant::now();
+    let seen = frame.assert_see("Outside").await;
+    assert!(
+        matches!(&seen, Err(Error::Assertion(why)) if why.contains("1000 ms")),
+        "{seen:?}"
+    );
+    let seen = frame.assert_dont_see("Fill it").await;
+    assert!(matches!(seen, Err(Error::Assertion(_))), "{seen:?}");
+    let seen = page.frame("#absent").assert_dont_see("Fill it").await;
+    assert!(
+        matches!(&seen, Err(Error::Assertion(why)) if why.contains("#absent")),
+        "{seen:?}"
+    );
+    let clicked = frame.click("#absent").await;
+    assert!(matches!(clicked, Err(Error::Timeout(_))), "{clicked:?}");
+    let clicked = frame.click("button, input").await;
+    assert!(matches!(clicked, Err(Error::Strict(_))), "{clicked:?}");
+    let picture = page
+        .screenshot_element("#f >> internal:control=enter-frame >> #b")
+        .await;
+    assert!(matches!(picture, Err(Error::Selector(_))), "{picture:?}");
+    let script = frame.evaluate("absent()", None).await;
+    assert!(matches!(script, Err(Error::Script(_))), "{script:?}");
+    let script = page.frame("#absent").evaluate("1", None).await;
+    assert!(matches!(script, Err(Error::Timeout(_))), "{script:?}");
+
+    let cover = "document.body.insertAdjacentHTML('beforeend', '<div id=cover style=\"position:fixed;inset:0\" onclick=\"out.append(1)\"></div>')";
+    page.evaluate(cover, None).await.unwrap();
+    let clicked = frame.click("#b").await;
+    assert!(
+        matches!(&clicked, Err(Error::Timeout(why)) if why.contains("cover")),
+        "{clicked:?}"
+    );
+    // The cover comes with the pointer. Whether the frame still gets the click is up to Chrome: the step says so.
+    let comes =
+        "cover.style.display = 'none'; f.onmouseenter = () => cover.style.display = 'block'; 1";
+    page.evaluate(comes, None).await.unwrap();
+    let clicked = frame.click("#b").await;
+    let has_saved = async || frame.text("#out").await.unwrap().contains("saved");
+    assert_eq!(clicked.is_ok(), has_saved().await, "{clicked:?}");
+    frame.evaluate("out.textContent = ''", None).await.unwrap();
+    let turned = "cover.remove(); f.onmouseenter = null; f.style.transform = 'rotate(20deg)'; 1";
+    page.evaluate(turned, None).await.unwrap();
+    let clicked = frame.click("#b").await;
+    assert!(
+        matches!(&clicked, Err(Error::Element(why)) if why.contains("turned")),
+        "{clicked:?}"
+    );
+    page.evaluate("f.style.transform = ''", None).await.unwrap();
+    assert!(!has_saved().await);
+    assert_eq!(page.text("#out").await.unwrap(), "");
+    // Nothing of those steps is left to stop this one.
+    frame.click("#b").await.unwrap();
+    frame.assert_see("saved").await.unwrap();
+    assert!(started.elapsed() < HUNG);
+}
+
+/// The frame changes its process while a step waits inside of it, and goes away during another.
+#[tokio::test]
+async fn a_step_follows_a_frame_to_another_process() {
+    let port = sites();
+    let (browser, _) = launch("far-moves", &["--site-per-process"]);
+    let context = open_sites(&browser, port).await;
+    let page = context.page();
+    let frame = page.frame("#f");
+    for turn in 0..10 {
+        let to = if turn % 2 == 0 {
+            "127.0.0.1"
+        } else {
+            "localhost"
+        };
+        let go = format!(
+            "setTimeout(() => f.src = 'http://{to}:{port}/other{turn}', {}); 1",
+            turn * 7
+        );
+        page.evaluate(&go, None).await.unwrap();
+        let url = format!(
+            "({{ value }}) => new Promise(done => done(location.href.endsWith('/other{turn}')))"
+        );
+        let arrived = async {
+            // The document before it may go at any moment of this.
+            while !matches!(frame.evaluate(&url, Some(&serde_json::json!({}))).await, Ok(seen) if seen == true)
+            {
+                frame.count("p").await.unwrap();
+            }
+        };
+        tokio::time::timeout(HUNG, arrived).await.unwrap();
+        frame.fill("#a", "x").await.unwrap();
+        frame.click("#b").await.unwrap();
+        frame.assert_text("#out", "saved x").await.unwrap();
+    }
+    let gone = "setTimeout(() => f.remove(), 200); 1";
+    page.evaluate(gone, None).await.unwrap();
+    frame.assert_visibility("#p", false).await.unwrap();
+    let read = frame.text("#p").await;
+    assert!(matches!(read, Err(Error::Timeout(_))), "{read:?}");
+    assert!(!frame.is_visible("#p").await.unwrap());
+    page.click("#b").await.unwrap();
+}
+
+/// One pointer is for the page and all its frames: clicks at once wait for each other, and one that nobody waits
+/// for any more lets the next one go on.
+#[tokio::test]
+async fn clicks_at_once_inside_and_outside_of_a_frame() {
+    let (browser, _) = launch("far-clicks", &["--site-per-process"]);
+    let context = open_sites(&browser, sites()).await;
+    let page = context.page();
+    let frame = page.frame("#f");
+    for turn in 0..8 {
+        let deep = frame.frame("#g");
+        let clicks = tokio::join!(frame.click("#b"), page.click("#b"), deep.click("#b"));
+        assert!(
+            matches!(clicks, (Ok(()), Ok(()), Ok(()))),
+            "{turn}: {clicks:?}"
+        );
+        let saved = frame.text("#out").await.unwrap().matches("saved").count();
+        let outside = page.text("#out").await.unwrap().matches("outside").count();
+        assert_eq!((saved, outside), (turn + 1, turn + 1));
+    }
+    for turn in 0..20 {
+        let click = frame.click("#c");
+        let _ = tokio::time::timeout(Duration::from_millis(turn * 4), click).await;
+    }
+    page.click("#b").await.unwrap();
+    frame.click("#b").await.unwrap();
+}

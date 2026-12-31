@@ -4,6 +4,7 @@
 pub mod contents;
 pub mod dialogs;
 pub mod differences;
+pub mod frames;
 pub mod operations;
 pub mod regressions;
 pub mod scenarios;
@@ -143,6 +144,9 @@ impl From<pw::Error> for Failure {
             "attribute is only supported for roles",
             "Unknown attribute",
             "selector cannot be first",
+            "Selector cannot start with",
+            "Selector cannot end with",
+            "not allowed inside composite locators",
             "must be one of",
         ]
         .iter()
@@ -164,6 +168,7 @@ impl From<pw::Error> for Failure {
             || has("requires passing a path to a directory")
             || has("not attached to the DOM")
             || has("Failed to read CSS file")
+            || has("<iframe> was expected")
         {
             Kind::Element
         } else {

@@ -29,6 +29,7 @@ mod context;
 mod dialogs;
 mod downloads;
 mod files;
+mod frames;
 mod keyboard;
 mod page;
 mod steps;
@@ -39,6 +40,7 @@ pub use self::contents::StyleTag;
 pub use self::context::{Context, ContextOptions, Cookie, Device, HttpCredentials, StorageState};
 pub use self::dialogs::{Answer, Dialog};
 pub use self::downloads::Download;
+pub use self::frames::Frame;
 pub use self::page::{Button, Click, ConsoleMessage, Page, Ready, Rect, State};
 pub use self::steps::Presence;
 
