@@ -723,6 +723,7 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
 /// direct engine stops it.
 /// The other cases' events depend on when a step meets the page, on either engine. Under load both can
 /// click the first case's button twice as its listeners see it, when it is replaced under the pointer.
+/// On a slow machine Playwright may also reach its limit there, waiting for the button to stay for two frames.
 pub const RACES: &[&str] = &[
     "replaced all the time",
     "navigation during a script",

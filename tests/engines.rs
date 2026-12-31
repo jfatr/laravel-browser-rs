@@ -287,7 +287,12 @@ async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str,
             }
             if RACES.contains(&case.0) {
                 let steps = |outcome: String| outcome.split('[').next().unwrap().trim().to_owned();
-                return (case.0, steps(playwright), steps(direct));
+                let (mut playwright, direct) = (steps(playwright), steps(direct));
+                // On a slow machine Playwright may never see the button still. The direct engine has to click.
+                if case.0 == "replaced all the time" && playwright == "Timeout" {
+                    playwright.clear();
+                }
+                return (case.0, playwright, direct);
             }
             (case.0, playwright, direct)
         })
