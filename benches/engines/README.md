@@ -64,6 +64,33 @@ together. With Playwright, Node is 122 MiB of it.
 The browser matters more than the driver: the whole Chromium costs 38 % more time than the headless shell
 with 1 worker under Playwright, and more than twice as much with 4.
 
+## Less memory for Chrome
+
+[Bloodwright](https://github.com/raihankhan-rk/bloodwright) starts Chrome with options for less memory. The direct engine
+lacked two, measured one at a time on 29 December 2026: 4 virtual cores, 16 GB, headless shell and Chromium
+159.0.8154, another one first in each round. Medians, with the quartiles in parentheses. Time and CPU of the headless
+shell are of 12 rounds, its memory of 8, and Chromium's figures all come from 6 rounds with the memory sampled.
+Memory is the peak of the browser and the tests.
+
+| browser | workers | options | process, ms | CPU, ms | PSS, MiB | RSS, MiB |
+|---|---|---|---|---|---|---|
+| headless shell | 1 | before | 4928 (4788-5053) | 5437 | 201 (200-202) | 449 |
+| headless shell | 1 | network in process | 4834 (4772-4937) | 5227 | 192 (190-193) | 378 |
+| headless shell | 4 | before | 3503 (3427-3592) | 8842 | 250 (249-252) | 761 |
+| headless shell | 4 | network in process | 3467 (3367-3521) | 8687 | 239 (237-241) | 688 |
+| Chromium | 1 | before | 6825 (6710-6928) | 9609 | 315 (315-316) | 794 |
+| Chromium | 1 | network in process | 6766 (6680-6873) | 9543 | 299 (298-300) | 688 |
+| Chromium | 1 | no omnibox popup | 6772 (6694-6994) | 9583 | 315 (314-316) | 794 |
+| Chromium | 4 | before | 7918 (7715-8116) | 19404 | 388 (388-390) | 1196 |
+| Chromium | 4 | network in process | 8014 (7811-8361) | 19183 | 379 (373-385) | 1098 |
+| Chromium | 4 | no omnibox popup | 8102 (7743-8401) | 19582 | 393 (389-396) | 1206 |
+
+- **The network service in the process of the browser** (`NetworkServiceInProcess2`) stays, on Linux: 9 to 16 MiB less, and
+  no change in time beyond the noise. Cookies, their isolation between contexts, a proxy for one context and downloads
+  work as before. If that service crashes it now takes Chrome with it, and the tests that were running fail. Before,
+  Chrome started another one and went on without the session cookies, so a test was signed out without knowing why.
+- **The omnibox popup** stays as it is: turning it off changes nothing here, and the headless shell doesn't have it.
+
 ## Where the time goes
 
 Milliseconds per test with 1 worker, from the median time of each kind of step:
