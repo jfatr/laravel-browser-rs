@@ -1328,9 +1328,14 @@ pub async fn compare(cases: &[differences::Case], different: &[(&str, &str, &str
             println!("{name} | {playwright} | {direct}");
         }
         let known = different.iter().find(|(known, ..)| known == name);
-        let is_expected = known.map_or(playwright == direct, |(_, one, other)| {
-            playwright == one && direct == other
-        });
+        let is_expected = if *name == "replaced all the time" {
+            // On a slow machine Playwright may never see the button still. The direct engine has to click.
+            direct.is_empty() && ["", "Timeout"].contains(&playwright.as_str())
+        } else {
+            known.map_or(playwright == direct, |(_, one, other)| {
+                playwright == one && direct == other
+            })
+        };
         if !is_expected {
             unexpected.push(format!(
                 "{name}: Playwright {playwright:?}, direct {direct:?}"

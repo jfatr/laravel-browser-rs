@@ -185,7 +185,10 @@ impl Page {
 
     /// The markup of the whole document.
     pub async fn content(&self) -> Result<String, Error> {
-        Ok(string(&self.act("source", json!({})).await?))
+        Ok(match self.act("source", json!({})).await? {
+            Value::String(source) => source,
+            _ => String::new(),
+        })
     }
 
     /// Wait until the page has a URL that `is_it` takes, and its `load` event.

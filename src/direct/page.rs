@@ -432,7 +432,7 @@ impl Page {
         let reply = tokio::time::timeout(answer, attempt)
             .await
             .map_err(|_| late(&format!("{operation}, the page didn't answer"), answer))??;
-        done(&reply)
+        done(reply)
     }
 
     /// Run an operation once, in the document of a place. One that is gone is an error.
@@ -442,7 +442,7 @@ impl Page {
         operation: &str,
         argument: &Value,
     ) -> Result<Value, Error> {
-        done(&self.ask_world(place, operation, argument).await?)
+        done(self.ask_world(place, operation, argument).await?)
     }
 
     /// Chrome's reply to an operation. A world that has less than it needs gets that first: `selectors.js`, or all
@@ -1469,11 +1469,15 @@ impl Page {
 }
 
 /// What `page.js` gave, or why it failed.
-fn done(reply: &Value) -> Result<Value, Error> {
+fn done(mut reply: Value) -> Result<Value, Error> {
     if !reply["exceptionDetails"].is_null() {
         return Err(Error::Script(thrown(&reply["exceptionDetails"])));
     }
-    let mut answer = reply["result"]["value"].clone();
+    let mut answer = reply
+        .get_mut("result")
+        .and_then(|result| result.get_mut("value"))
+        .map(Value::take)
+        .unwrap_or_default();
     let Some(kind) = answer["kind"].as_str() else {
         return Ok(answer["ok"].take());
     };
