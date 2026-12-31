@@ -169,6 +169,14 @@ card.press("Pay").await?;
 card.assert_see("Paid").await?;
 ```
 
+`page.popup(step)` gives the tab that a step opens, with the headers, scripts and credentials of its page:
+
+```rust
+let invoice = page.popup(page.click("text=Print")).await?;
+invoice.assert_see("Invoice 1").await?;
+invoice.close().await?;
+```
+
 `page.set_content(html)` writes a document without a server, and `page.add_style_tag` adds a style sheet.
 
 `ContextOptions::http_credentials` answers servers that ask for a name and a password with a 401.

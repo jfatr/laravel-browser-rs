@@ -3,12 +3,13 @@
 //! `@FAR@` the server by the other name of this machine, which is another site.
 use super::differences::Case;
 
-/// A frame with something of each kind, which tells `#log` of its page what it hears.
+/// A frame with something of each kind, which tells `#log` of its page what it hears. How often the
+/// pointer comes over an element depends on when Chrome draws, so only the first time counts.
 macro_rules! form {
     ($around:literal) => {
         concat!(
             $around,
-            "<iframe id=f srcdoc=\"<style>body{margin:5px}</style><p id=p>In <i hidden>not</i> frame</p><p class=two>A</p><p class=two>B</p><input id=a value=old><input id=c type=checkbox><select id=s><option value=1>One</option><option value=2>Two</option></select><button id=b>Go</button><button id=off disabled>Off</button><a id=l href='#x' title=here>Link</a><script>const log = text => parent.document.getElementById('log').append(text + ' '); for (const type of ['click', 'change', 'input', 'dblclick', 'contextmenu', 'keydown', 'mouseover']) addEventListener(type, event => log(type + ':' + event.target.id))</script>\"></iframe>"
+            "<iframe id=f srcdoc=\"<style>body{margin:5px}</style><p id=p>In <i hidden>not</i> frame</p><p class=two>A</p><p class=two>B</p><input id=a value=old><input id=c type=checkbox><select id=s><option value=1>One</option><option value=2>Two</option></select><button id=b>Go</button><button id=off disabled>Off</button><a id=l href='#x' title=here>Link</a><script>const log = text => parent.document.getElementById('log').append(text + ' '); const over = new Set(); addEventListener('mouseover', ({ target: { id } }) => id && !over.has(id) && over.add(id) && log('over:' + id)); for (const type of ['click', 'change', 'input', 'dblclick', 'contextmenu', 'keydown']) addEventListener(type, event => log(type + ':' + event.target.id))</script>\"></iframe>"
         )
     };
 }
@@ -369,9 +370,5 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
     ("frame: two frames, counted", "1 []", "Strict []"),
     // Playwright waits until an element is still in its frame, and not until the frame is. Where the input lands
     // depends on both.
-    (
-        "frame: never still",
-        "[mouseover:b mouseover: mouseover:b click:b]",
-        "Timeout []",
-    ),
+    ("frame: never still", "[over:b click:b]", "Timeout []"),
 ];

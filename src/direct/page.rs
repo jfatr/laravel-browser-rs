@@ -7,8 +7,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::chrome::{Browser, GONE, Undo, parse};
-use super::context::{ContextOptions, DROPPED, Device, metrics};
+use super::context::{ContextOptions, Device, metrics};
 use super::frames::{Path as Frames, within};
+use super::popups::Holder;
 use super::tab::{End, Home, SCRIPT, SELECTORS, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
@@ -155,6 +156,8 @@ pub struct Page {
     aims: AtomicU64,
     /// How long a navigation that names no limit waits.
     navigation_timeout: Mutex<Duration>,
+    /// For a tab that a page opened, whose session goes with this.
+    _holder: Option<Holder>,
 }
 
 /// A world to run a script in: its name, and the session of the process that has it, or none for the tab's own.
@@ -211,7 +214,28 @@ impl Page {
             held: Mutex::new(keyboard::Held::new()),
             aims: AtomicU64::new(0),
             options,
+            _holder: None,
         }
+    }
+
+    /// Another tab of the same context.
+    pub(super) fn beside(
+        &self,
+        browser: Browser,
+        session: String,
+        window: Value,
+        tab: Arc<Tab>,
+        options: ContextOptions,
+        holder: Holder,
+    ) -> Self {
+        Self {
+            _holder: Some(holder),
+            ..Self::new(browser, session, self.context.clone(), window, tab, options)
+        }
+    }
+
+    pub(super) const fn browser(&self) -> &Browser {
+        &self.browser
     }
 
     pub(super) fn session(&self) -> &str {
@@ -235,10 +259,6 @@ impl Page {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn closed(&self) {
-        self.tab.close(DROPPED);
-    }
-
     /// How long a step waits, from [`ContextOptions::timeout`] or [`set_timeout`](Self::set_timeout).
     pub fn timeout(&self) -> Duration {
         *self.timeout.lock().unwrap_or_else(PoisonError::into_inner)
@@ -249,13 +269,24 @@ impl Page {
         *self.timeout.lock().unwrap_or_else(PoisonError::into_inner) = limit;
     }
 
-    /// The origins of the documents that the tab showed.
+    /// The origins of the documents that the tab showed, and those that it opened.
     pub(super) fn origins(&self) -> Vec<String> {
-        self.tab.state().origins.clone()
+        let mut origins = self.tab.state().origins.clone();
+        for (_, tab) in self.tab.descendants() {
+            for origin in &tab.state().origins {
+                if !origins.contains(origin) {
+                    origins.push(origin.clone());
+                }
+            }
+        }
+        origins
     }
 
     pub(super) fn set_origins(&self, origins: Vec<String>) {
         self.tab.state().origins = origins;
+        for (_, tab) in self.tab.descendants() {
+            tab.state().origins.clear();
+        }
     }
 
     pub(super) async fn clear_cache(&self) -> Result<(), Error> {

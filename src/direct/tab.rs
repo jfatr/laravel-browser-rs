@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::context::HttpCredentials;
 use super::page::{ConsoleMessage, Place};
-use super::{Error, dialogs, downloads};
+use super::{Error, dialogs, downloads, popups};
 
 /// The world [`page.js`](page.js) runs in.
 pub(super) const WORLD: &str = "laravel-direct";
@@ -73,6 +73,10 @@ pub(super) struct State {
     pub(super) written: usize,
     /// The dialogs of the page and of its frames.
     pub(super) dialogs: dialogs::Dialogs,
+    /// The steps that wait for the page to open a tab, and what opened for them.
+    pub(super) popups: popups::Popups,
+    /// Each tab that a step got so, with its session.
+    pub(super) opened: Vec<(String, Arc<Tab>)>,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
     /// The credentials of the context, and the requests that got some.
@@ -581,6 +585,11 @@ impl Tab {
         }
     }
 
+    /// Wake whoever waits, after something else than an event changed the state.
+    pub(super) fn notify(&self) {
+        self.changed.send_replace(());
+    }
+
     /// An error once the tab is closed.
     pub(super) fn check(&self) -> Result<(), Error> {
         match &self.state().closed {
@@ -781,6 +790,7 @@ impl Tab {
                 state.written += 1;
                 state.lifecycle.clear();
             }
+            "Page.windowOpen" => state.popups.ask(params),
             "Page.javascriptDialogClosed" => state.dialogs.close(params),
             "Input.dragIntercepted" => state.dragged = Some(params["data"].clone()),
             _ => return,

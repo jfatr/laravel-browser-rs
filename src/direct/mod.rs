@@ -32,6 +32,7 @@ mod files;
 mod frames;
 mod keyboard;
 mod page;
+mod popups;
 mod steps;
 mod tab;
 

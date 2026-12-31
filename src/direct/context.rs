@@ -453,38 +453,17 @@ impl Context {
         let tab = Arc::new(Tab::new(&target));
         tab.state().credentials = credentials;
         chrome.add_tab(&session, Arc::clone(&tab));
-        let families = json!({ "fontFamilies": fonts() });
         tab.state().keep(Setting {
             method: "Page.setFontFamilies",
-            params: families.clone(),
+            params: json!({ "fontFamilies": fonts() }),
         });
 
         let window = chrome
             .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
             .await?;
         let window = window["windowId"].clone();
-        let device = options.device.clone().unwrap_or_default();
-        let [bounds, metrics] = page::size(&window, options.viewport, &device);
-        let set_up = [
-            ("Page.enable", json!({})),
-            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
-            ("Runtime.enable", json!({})),
-            ("Log.enable", json!({})),
-            ("Target.setAutoAttach", children()),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                // Not in the empty document, which few tests use: see `Page::world`.
-                json!({ "source": SCRIPT, "worldName": WORLD }),
-            ),
-            ("Page.setFontFamilies", families),
-            (
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            ),
-            bounds,
-            metrics,
-        ]
-        .map(|(method, params)| chrome.send(Some(&session), method, params));
+        let set_up = set_up_commands(&window, &options)
+            .map(|(method, params)| chrome.send(Some(&session), method, params));
         for done in set_up {
             done.await?;
         }
@@ -519,14 +498,12 @@ impl Context {
     /// Close the tab and forget the cookies and the storage now, whoever still has the context. Every later step
     /// is an [`Error::Closed`].
     pub fn close(&self) {
-        self.chrome().remove_tab(self.page.session());
         self.page.closed();
         self.isolated.dispose();
     }
 
     /// The same, and wait until the browser did it. After that the page asks nothing more of its server.
     pub async fn close_and_wait(self) -> Result<(), Error> {
-        self.chrome().remove_tab(self.page.session());
         self.page.closed();
         self.isolated.disposed().await
     }
@@ -774,6 +751,34 @@ async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> 
         })
         .await?;
     Ok(text(&target, "targetId"))
+}
+
+/// What every tab gets first, whoever opened it.
+pub(super) fn set_up_commands(
+    window: &Value,
+    options: &ContextOptions,
+) -> [(&'static str, Value); 10] {
+    let device = options.device.clone().unwrap_or_default();
+    let [bounds, metrics] = page::size(window, options.viewport, &device);
+    [
+        ("Page.enable", json!({})),
+        ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+        ("Runtime.enable", json!({})),
+        ("Log.enable", json!({})),
+        ("Target.setAutoAttach", children()),
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            // Not in the empty document, which few tests use: see `Page::world`.
+            json!({ "source": SCRIPT, "worldName": WORLD }),
+        ),
+        ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
+        (
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        ),
+        bounds,
+        metrics,
+    ]
 }
 
 /// Give a session of a target.

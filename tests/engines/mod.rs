@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod differences;
 pub mod frames;
 pub mod operations;
+pub mod popups;
 pub mod regressions;
 pub mod scenarios;
 pub mod selectors;
@@ -782,6 +783,7 @@ impl Tab {
         let sheet = style.clone().map(|(kind, given)| (kind.to_owned(), given));
         let (into, given) = (field.clone(), files.clone());
         let heard = self.dialogs.clone();
+        let home = self.base.clone();
         step!(
             self,
             "operate",
@@ -955,6 +957,9 @@ impl Tab {
                         };
                         page.add_style_tag(options.build()).await.map(|_| none())?
                     }
+                    "popup" => popups::playwright(&page, &to, action)
+                        .await?
+                        .replace(&home, ""),
                     "count-of" => locator.count().await?.to_string(),
                     "answer" => heard.click(&page, &to, action).await?,
                     "dialogs" => format!("{:?}", heard.all()),
@@ -1117,6 +1122,7 @@ impl Tab {
                         };
                         tab.add_style_tag(&style).await.map(|()| none())?
                     }
+                    "popup" => popups::direct(tab, target).await?.replace(&self.base, ""),
                     "count-of" => tab.count(target).await?.to_string(),
                     "answer" => dialogs::direct(tab, target).await?,
                     "dialogs" => {

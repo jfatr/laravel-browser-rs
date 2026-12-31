@@ -295,6 +295,8 @@ pub(super) struct Chrome {
     /// What the thread of [`write`] sends. Chrome quits when this goes.
     commands: mpsc::Sender<Vec<u8>>,
     routes: Mutex<Routes>,
+    /// How many steps want new tabs to wait: see `popups.rs`.
+    pub(super) holders: Mutex<usize>,
     /// Closes when this goes, or when the process ends.
     _alive: PipeWriter,
     last_id: AtomicU64,
@@ -319,6 +321,7 @@ impl Chrome {
         let chrome = Arc::new(Self {
             commands: sender,
             routes: Mutex::default(),
+            holders: Mutex::default(),
             _alive: alive,
             last_id: AtomicU64::new(0),
             has_quit: Arc::default(),
@@ -337,6 +340,10 @@ impl Chrome {
 
     fn routes(&self) -> MutexGuard<'_, Routes> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn tabs(&self) -> Vec<Arc<Tab>> {
+        self.routes().tabs.values().cloned().collect()
     }
 
     pub(super) fn has_quit(&self) -> bool {
@@ -502,10 +509,13 @@ impl Chrome {
             {
                 self.end_session(session, "it was closed");
             }
+            // What only the steps that wait for a tab ask for: see `popups.rs`.
+            if event == "Target.attachedToTarget" {
+                self.tab_opened(&message["params"]);
+            }
             // What only the steps that wait for a download ask for: see `downloads.rs`.
             if event == "Target.targetCreated" || event.starts_with("Browser.download") {
-                let tabs: Vec<_> = self.routes().tabs.values().cloned().collect();
-                for tab in tabs {
+                for tab in self.tabs() {
                     tab.follow_downloads(event, &message["params"]);
                 }
             }
@@ -575,6 +585,7 @@ impl Chrome {
                     "Page.frameNavigated",
                     "Page.frameAttached",
                     "Page.frameDetached",
+                    "Page.windowOpen",
                     "Network.requestWillBeSent",
                     "Network.loadingFinished",
                     "Network.loadingFailed",

@@ -1579,3 +1579,177 @@ async fn clicks_at_once_inside_and_outside_of_a_frame() {
     page.click("#b").await.unwrap();
     frame.click("#b").await.unwrap();
 }
+
+/// A page that opens tabs: `a` without an opener, `o` with one, `x` of another site, and `w` with a script.
+fn opens() -> u16 {
+    serve(move |path| {
+        match path.split_once('?') {
+        Some((_, port)) => format!(
+            "<a id=a href=/tab target=_blank>A</a><a id=o href=/tab rel=opener target=_blank>O</a>\
+            <a id=x href='http://localhost:{port}/tab' rel=opener target=_blank>X</a>\
+            <button id=w onclick=\"out.append('before '); window.open('/tab'); out.append('after')\">W</button><p id=out></p>"
+        ),
+        None => "<title>Tab</title><p id=p></p><button id=b onclick=\"p.textContent = confirm('Sure?')\">B</button>\
+            <script>const seen = [window.init, new Date(0).getHours(), innerWidth]; console.log('hello')</script>"
+            .into(),
+    }
+    })
+}
+
+/// The first document of a tab has all that was set, however the page opens it.
+#[tokio::test]
+async fn a_tab_begins_with_what_the_page_has() {
+    let port = opens();
+    for args in [&[][..], &["--site-per-process"]] {
+        let (browser, _) = launch("tabs", args);
+        let context = open(&browser).await;
+        let page = context.page();
+        page.set_timezone("Asia/Tokyo").await.unwrap();
+        page.add_init_script("window.init = (window.init ?? 0) + 1")
+            .await
+            .unwrap();
+        page.goto(&format!("http://127.0.0.1:{port}/?{port}"))
+            .await
+            .unwrap();
+        for link in ["#a", "#o", "#x", "#w"].repeat(5) {
+            let tab = page.popup(page.click(link)).await.unwrap();
+            assert!(tab.url().ends_with("/tab"), "{link}: {}", tab.url());
+            tab.wait_until(Ready::Load).await.unwrap();
+            let seen = tab.evaluate("seen", None).await.unwrap();
+            assert_eq!(seen, serde_json::json!([1, 9, 1280]), "{link} {args:?}");
+            assert_eq!(tab.console_messages().len(), 1);
+            // Its dialogs are its own.
+            tab.answer_dialog(Answer::Accept, tab.click("#b"))
+                .await
+                .unwrap();
+            assert_eq!(tab.text("#p").await.unwrap(), "true");
+            assert!(page.dialogs().is_empty());
+            // So is the next document.
+            tab.reload().await.unwrap();
+            let seen = tab.evaluate("seen", None).await.unwrap();
+            assert_eq!(seen, serde_json::json!([1, 9, 1280]), "{link} {args:?}");
+            tab.close().await.unwrap();
+            assert!(tab.is_closed() && !page.is_closed());
+            let read = tab.title().await;
+            assert!(matches!(read, Err(Error::Closed(_))), "{read:?}");
+        }
+        assert!(page.text("#out").await.unwrap().ends_with("before after"));
+    }
+}
+
+/// A server that asks who it is gets the credentials in a tab too.
+#[tokio::test]
+async fn a_tab_has_the_credentials_of_its_context() {
+    let port = private();
+    let (browser, _) = launch("tab-credentials", &[]);
+    let mut options = ContextOptions::default();
+    options.http_credentials = vec![HttpCredentials::new("ada", "secret")];
+    let context = browser.context_with("", options).await.unwrap();
+    let page = context.page();
+    for how in ["", "noopener"] {
+        let open = format!("window.open('http://127.0.0.1:{port}/', '', '{how}') === 1");
+        let opens = async { page.evaluate(&open, None).await };
+        let tab = page.popup(opens).await.unwrap();
+        tab.wait_until(Ready::Load).await.unwrap();
+        let said = tab.console_messages().into_iter().map(|entry| entry.text);
+        let said: Vec<_> = said.collect();
+        assert_eq!(
+            said,
+            [
+                format!("127.0.0.1:{port} in"),
+                format!("localhost:{port} in")
+            ]
+        );
+    }
+}
+
+/// While a step waits for a tab, Chrome holds every new one. The others go on: those of other contexts, those that
+/// their pages open, and what a step that ended left.
+#[tokio::test]
+async fn tabs_that_nobody_waits_for_go_on() {
+    let port = opens();
+    let url = format!("http://127.0.0.1:{port}/?{port}");
+    let (browser, _) = launch("held", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&url).await.unwrap();
+    let kept = page.popup(page.click("#w")).await.unwrap();
+
+    let others = async |turn: usize| {
+        let other = open(&browser).await;
+        let page = other.page();
+        page.goto(&url).await.unwrap();
+        for _ in 0..3 {
+            page.click("#w").await.unwrap();
+        }
+        let out = page.text("#out").await.unwrap();
+        assert_eq!(out.matches("after").count(), 3, "{turn}: {out}");
+        let tab = page.popup(page.click("#a")).await.unwrap();
+        assert_eq!(tab.title().await.unwrap(), "Tab");
+    };
+    futures_util::future::join_all((0..6).map(others)).await;
+
+    // One that failed, one that waited in vain and those that nobody waits for any more.
+    let failed = page.popup(page.click("#absent")).await;
+    assert!(matches!(failed, Err(Error::Timeout(_))), "{failed:?}");
+    let none = page.popup(page.count("p")).await;
+    assert!(matches!(none, Err(Error::Timeout(_))), "{none:?}");
+    for turn in 0..20 {
+        let opening = page.popup(page.click("#w"));
+        let _ = tokio::time::timeout(Duration::from_millis(turn * 6), opening).await;
+    }
+    page.click("#w").await.unwrap();
+    page.assert_text("#out", "before after").await.unwrap();
+    // And after the last one that somebody has.
+    assert_eq!(kept.title().await.unwrap(), "Tab");
+    drop(kept);
+    let before = page.text("#out").await.unwrap().matches("after").count();
+    page.click("#w").await.unwrap();
+    let after = page.text("#out").await.unwrap().matches("after").count();
+    assert_eq!(after, before + 1);
+    drop(open(&browser).await);
+}
+
+/// A step that opens two tabs gives them in their order, and a tab goes with its context.
+#[tokio::test]
+async fn two_tabs_of_a_step_and_of_a_closed_context() {
+    let port = opens();
+    let (browser, _) = launch("two-tabs", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    page.goto(&format!("http://127.0.0.1:{port}/?{port}"))
+        .await
+        .unwrap();
+    let mut second = None;
+    let open = "window.open('/tab#one'); window.open('/tab#two'); 1";
+    let first = page
+        .popup(async {
+            second = Some(page.popup(page.evaluate(open, None)).await?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let second = second.unwrap();
+    assert!(first.url().ends_with("#one") && second.url().ends_with("#two"));
+    second
+        .evaluate("localStorage.setItem('a', '1')", None)
+        .await
+        .unwrap();
+    let third = second
+        .popup(second.evaluate("window.open('about:blank') && 1", None))
+        .await
+        .unwrap();
+    let state = context.storage_state().await.unwrap();
+    assert_eq!(state.local_storage.len(), 1);
+    // A context stays without the tab that it began with.
+    page.close().await.unwrap();
+    assert_eq!(first.title().await.unwrap(), "Tab");
+    context.close();
+    for tab in [&first, &second, &third] {
+        let read = tab.title().await;
+        assert!(
+            tab.is_closed() && matches!(read, Err(Error::Closed(_))),
+            "{read:?}"
+        );
+    }
+}

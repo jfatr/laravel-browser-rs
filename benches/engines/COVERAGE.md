@@ -49,7 +49,7 @@ what `migration/browser-ops.php` generates.
 | `assertSee`, `assertDontSee`, `assertPathIs`, `assertVisible`, `assertMissing`, `assertCount`, `assertValue`, `assertChecked`, `assertEnabled`, `assertScript` | Covered | |
 | Other URL, attribute, source, title and link assertions | Covered | They read what `text`, `attribute`, `url` and `evaluate` give |
 | `resize`, `offline`, the time zone | Covered | |
-| Dark mode, locale, user agent, geolocation, touch, the device | Covered | `ContextOptions`, with the commands that Playwright sends. Tabs that the page opens have none of it |
+| Dark mode, locale, user agent, geolocation, touch, the device | Covered | `ContextOptions`, with the commands that Playwright sends. Tabs that the page opens have it when `Page::popup` waits for them |
 | The proxy of `Browse::connect_case` | Covered | `ContextOptions::proxy`, with `CaseProxy` |
 | Extra headers | Covered | `Page::set_extra_headers`, for workers and frames in another process too |
 | Cookies and local storage of a context, saved and given to another | Covered | `Context::storage_state` and `set_storage_state` |
@@ -66,7 +66,7 @@ what `migration/browser-ops.php` generates.
 | Uploads (`attach`, `setInputFiles`) | Covered | `Page::set_input_files`: one, several or none, to hidden and disabled inputs and by a label. The events and the types of the usual extensions are Playwright's. A text field is an error, where Playwright does nothing and goes on. Folders (`webkitdirectory`) are missing, as in playwright-rs |
 | Downloads | Checked | `Page::download`: the name and the content of the file that a step downloads, also from a tab that the step opens |
 | Frames (`withinFrame`) | Covered | `Page::frame`, and `Frame::frame` for one inside of another: steps, reads, assertions and scripts, in frames of another site too, whether they share the process of the page or have their own. A frame that never stops moving can't be clicked in, a turned one neither, and two that match are an error where Playwright counts in the first. Pictures of their elements, `wait_for_function`, `wait_for_url` and going elsewhere are missing in a frame |
-| Tabs that the page opens | Hard | The same work as frames of another site, plus which one is the current page |
+| Tabs that the page opens | Covered | `Page::popup` runs a step and gives the tab that comes, with the options of the context and what was set in the page before its first request, `Page::close` and `is_closed`. What is set in the page later doesn't reach it. A tab that opens during any other step is nobody's, as before |
 | Accessibility (axe) | Covered | `Page::evaluate_everywhere` puts the script in the page and its frames. A frame of another process is an error |
 | `getByRole`, `getByText`, `getByLabel`, `getByTestId`, `getByAltText`, `getByTitle`, `getByPlaceholder`, `filter`, `and`, `or` | Covered | As the selectors that Playwright writes for them, `internal:role=` and the like |
 | CSS with `:has()`, `:has-text()`, `:text()`, `:text-is()`, `:text-matches()`, `:visible`, `:nth-match()`, `:is()`, `:not()`, `:scope`, and across shadow roots | Covered | `selectors.js`, loaded into a document when a step needs it. `page.js` finds `#id`, `.class`, `tag` and `[name="x"]` by itself |
