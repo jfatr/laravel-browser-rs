@@ -10,6 +10,7 @@
 
 mod bridge;
 mod browse;
+mod compile_cache;
 mod coverage;
 #[cfg(all(feature = "direct-chrome", unix))]
 pub mod direct;
@@ -25,6 +26,7 @@ mod mobile;
 mod page;
 mod server;
 mod shared;
+mod warm;
 pub use shared::SharedChromium;
 
 pub use self::browse::{Browse, BrowsesFrontend, CaseProxy};
@@ -35,7 +37,7 @@ pub use self::mobile::locator::MobileLocator;
 pub use self::mobile::pattern::TextPattern;
 pub use self::mobile::screen::Frame;
 pub use self::mobile::{Direction, Mobile, MobileApp, OpensMobileApp};
-pub use self::page::Page;
+pub use self::page::{ConsoleMessage, Page};
 pub use self::server::{BrowserServiceProvider, MarkServedRequests, TestServer};
 pub use playwright_rs;
 pub use regex::Regex;

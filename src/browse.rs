@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use laravel::Application;
-use playwright_rs::protocol::BrowserContext;
+use playwright_rs::protocol::{BrowserContext, Page as Tab};
 
+use crate::warm::{self, Kind};
 use crate::{Frontend, Page, TestServer, coverage, driver, lane};
 
 /// Browse a [`Frontend`] against the test's own application.
@@ -54,9 +55,12 @@ impl BrowsesFrontend for Application {
 pub struct Browse<S = TestServer> {
     base_url: String,
     context: Option<BrowserContext>,
+    /// The page that came with the context, until the first visit.
+    first_page: Mutex<Option<Tab>>,
     covered_pages: Arc<Mutex<Vec<coverage::CoveredPage>>>,
     server: S,
     _case_proxy: Option<CaseProxy>,
+    _counted: warm::Counted,
 }
 
 impl Browse {
@@ -70,8 +74,8 @@ impl Browse {
     pub async fn connect_case(base_url: &str, id: &str) -> Browse<()> {
         assert!(valid_case(id), "invalid case identifier");
         let url = Self::normalize_url(base_url);
-        let proxy = CaseProxy::start(&url, id).await;
-        Browse::open(url, (), None, Some(proxy)).await
+        let origin = case_origin(&url);
+        Browse::open(url, (), None, Some((origin, id.to_owned()))).await
     }
 
     /// Validate a server URL without launching Playwright.
@@ -100,45 +104,38 @@ impl<S> Browse<S> {
         base_url: String,
         server: S,
         headers: Option<HashMap<String, String>>,
-        case_proxy: Option<CaseProxy>,
+        case: Option<(reqwest::Url, String)>,
     ) -> Self {
-        let browser = driver::browser()
+        let kind = if case.is_some() {
+            Kind::Case
+        } else {
+            Kind::Plain
+        };
+        let (opened, counted) = warm::open(kind)
             .await
-            .unwrap_or_else(|error| panic!("{error}"));
-        let proxy_url = case_proxy.as_ref().map(|proxy| proxy.url.clone());
-        let context = driver::run(async move {
-            let context = if let Some(url) = proxy_url {
-                use playwright_rs::protocol::{BrowserContextOptions, ProxySettings};
-                browser
-                    .new_context_with_options(
-                        BrowserContextOptions::builder()
-                            .proxy(ProxySettings::new(url).bypass("<-loopback>"))
-                            .build(),
-                    )
-                    .await?
-            } else {
-                let context = browser.new_context().await?;
-                if let Some(headers) = headers {
-                    context.set_extra_http_headers(headers).await?;
-                }
-                context
-            };
-            if coverage::enabled() {
-                coverage::prepare(&context).await?;
-            }
-            Ok::<_, playwright_rs::Error>(context)
-        })
-        .await
-        .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));
+            .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));
+        if let Some((proxy, (origin, id))) = opened.proxy.as_ref().zip(case) {
+            proxy.serve(origin, id);
+        }
+        let context = opened.context;
+        if let Some(headers) = headers {
+            let context = context.clone();
+            driver::run(async move { context.set_extra_http_headers(headers).await })
+                .await
+                .unwrap_or_else(|error| panic!("couldn't set the headers of a context: {error}"));
+        }
 
         Self {
             base_url,
             context: Some(context),
+            first_page: Mutex::new(opened.page),
             covered_pages: Arc::default(),
             server,
-            _case_proxy: case_proxy,
+            _case_proxy: opened.proxy,
+            _counted: counted,
         }
     }
+
     /// Close this context, saving its coverage first, before releasing its test server.
     ///
     /// It awaits the browser instead of blocking the thread, so a server running on the
@@ -181,8 +178,16 @@ impl<S> Browse<S> {
             .context
             .clone()
             .expect("the context is open until the browse drops");
+        let first = self
+            .first_page
+            .lock()
+            .expect("the first page lock is never poisoned")
+            .take();
         let (page, covered) = driver::run(async move {
-            let page = context.new_page().await?;
+            let page = match first {
+                Some(page) => page,
+                None => context.new_page().await?,
+            };
             let covered = if coverage::enabled() {
                 Some(coverage::start(&context, &page).await?)
             } else {
@@ -251,11 +256,13 @@ pub(crate) fn valid_case(id: &str) -> bool {
 
 // Chromium follows redirects outside Playwright's route handler. A per-context
 // loopback listener checks each hop and never places the ID in the browser.
+// It may start before its test is known, and refuses every request until then.
 /// A local proxy that marks the requests to one server as those of one test case, and refuses the
 /// rest. [`Browse::connect_case`] has its own. It stops when dropped.
 #[derive(Debug)]
 pub struct CaseProxy {
     url: String,
+    case: Arc<OnceLock<(reqwest::Url, String)>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for CaseProxy {
@@ -263,6 +270,22 @@ impl Drop for CaseProxy {
         self.task.abort();
     }
 }
+/// The server that a case's requests may reach: a local one.
+fn case_origin(url: &str) -> reqwest::Url {
+    let base = reqwest::Url::parse(url).expect("a normalized URL");
+    assert!(
+        base.scheme() == "http"
+            && (base.host_str() == Some("localhost")
+                || base.host_str() == Some("[::1]")
+                || base
+                    .host_str()
+                    .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                    .is_some_and(|ip| ip.is_loopback())),
+        "leased cases require loopback HTTP"
+    );
+    base
+}
+
 /// How long the case proxy waits to connect upstream, and for each next piece of a response.
 const CASE_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -274,7 +297,15 @@ impl CaseProxy {
     /// Panics when `base` isn't a local HTTP server or `id` isn't a case's.
     pub async fn start(base: &str, id: &str) -> Self {
         assert!(valid_case(id), "invalid case identifier");
-        Self::start_with(base, id, CASE_PROXY_TIMEOUT).await
+        let origin = case_origin(base);
+        let proxy = Self::ahead().await;
+        proxy.serve(origin, id.to_owned());
+        proxy
+    }
+
+    /// Start a proxy whose test comes later, with [`CaseProxy::serve`].
+    pub(crate) async fn ahead() -> Self {
+        Self::start_with(CASE_PROXY_TIMEOUT).await
     }
 
     /// The proxy's own URL.
@@ -282,7 +313,14 @@ impl CaseProxy {
         &self.url
     }
 
-    async fn start_with(base: &str, id: &str, timeout: std::time::Duration) -> Self {
+    /// Let requests to the origin of `base` through, as those of the test `id`.
+    fn serve(&self, base: reqwest::Url, id: String) {
+        self.case
+            .set((base, id))
+            .expect("a case proxy serves one test");
+    }
+
+    async fn start_with(timeout: std::time::Duration) -> Self {
         use axum::{
             Router,
             body::{Body, HttpBody},
@@ -290,19 +328,8 @@ impl CaseProxy {
             http::{StatusCode, header},
             response::{IntoResponse, Response},
         };
-        let base = reqwest::Url::parse(base).unwrap();
-        assert!(
-            base.scheme() == "http"
-                && (base.host_str() == Some("localhost")
-                    || base.host_str() == Some("[::1]")
-                    || base
-                        .host_str()
-                        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
-                        .is_some_and(|ip| ip.is_loopback())),
-            "leased cases require loopback HTTP"
-        );
-        let origin = base.origin();
-        let id = id.to_owned();
+        let case: Arc<OnceLock<(reqwest::Url, String)>> = Arc::default();
+        let served = Arc::clone(&case);
         driver::run(async move {
             // Bound connecting and each silence, not the whole response: the proxy streams
             // bodies, and a live response (server-sent events, long polls) may run longer.
@@ -315,14 +342,16 @@ impl CaseProxy {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let app = Router::new().fallback(move |request: Request| {
                 let client = client.clone();
-                let id = id.clone();
-                let origin = origin.clone();
+                let served = Arc::clone(&served);
                 async move {
+                    let Some((base, id)) = served.get() else {
+                        return StatusCode::FORBIDDEN.into_response();
+                    };
                     let (mut parts, body) = request.into_parts();
                     let Ok(target) = reqwest::Url::parse(&parts.uri.to_string()) else {
                         return StatusCode::FORBIDDEN.into_response();
                     };
-                    if target.origin() != origin
+                    if target.origin() != base.origin()
                         || !target.username().is_empty()
                         || target.password().is_some()
                     {
@@ -362,7 +391,7 @@ impl CaseProxy {
             let task = tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            Self { url, task }
+            Self { url, case, task }
         })
         .await
     }
@@ -392,7 +421,8 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let proxy = CaseProxy::start_with(&url, "case-a", Duration::from_millis(500)).await;
+        let proxy = CaseProxy::start_with(Duration::from_millis(500)).await;
+        proxy.serve(super::case_origin(&url), "case-a".to_owned());
         let client = crate::loopback::builder()
             .proxy(reqwest::Proxy::http(&proxy.url).unwrap())
             .build()

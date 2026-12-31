@@ -1,7 +1,12 @@
 use std::future::Future;
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
 use playwright_rs::protocol::{Browser, Playwright};
+use playwright_rs::server::connection::{Connection, ConnectionExt};
+use playwright_rs::server::transport::PipeTransport;
+use tokio::io::AsyncReadExt;
+use tokio::process::Child;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::OnceCell;
 use tokio::task::{JoinError, JoinSet};
@@ -9,7 +14,8 @@ use tokio::task::{JoinError, JoinSet};
 use crate::Error;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-static BROWSER: OnceCell<(Option<Playwright>, Browser)> = OnceCell::const_new();
+/// The driver's process, when this process has one of its own, and its browser.
+static BROWSER: OnceCell<(Option<(Child, Playwright)>, Browser)> = OnceCell::const_new();
 
 /// The process's own runtime, which outlives every test's runtime, so the Playwright connection,
 /// the bridge and the frontend probe keep running between tests.
@@ -64,13 +70,9 @@ pub(crate) async fn browser() -> Result<Browser, Error> {
                     let browser = shared_browser(&endpoint.to_string_lossy()).await?;
                     return Ok((None, browser));
                 }
-                let playwright = Playwright::launch().await.map_err(Error::Browser)?;
-                let browser = playwright
-                    .chromium()
-                    .launch()
-                    .await
-                    .map_err(Error::Browser)?;
-                Ok::<_, Error>((Some(playwright), browser))
+                let (process, playwright) = launch_driver().await?;
+                let browser = playwright.chromium().launch().await?;
+                Ok::<_, Error>((Some((process, playwright)), browser))
             })
             .await
             .map(|(_, browser)| browser.clone())
@@ -78,14 +80,63 @@ pub(crate) async fn browser() -> Result<Browser, Error> {
     .await
 }
 
+/// `Playwright::launch`, with Node's compile cache: that one takes no environment for the driver, and
+/// setting a variable of this process would reach everything else a test starts.
+///
+/// The driver closes its browser and ends when this process does, as its standard input closes.
+async fn launch_driver() -> playwright_rs::Result<(Child, Playwright)> {
+    let (node, cli) = playwright_rs::server::driver::get_driver_executable()?;
+    let mut command = Command::new(node);
+    command
+        .arg(cli)
+        .arg("run-driver")
+        .env("PW_LANG_NAME", "rust")
+        .env("PW_LANG_NAME_VERSION", env!("CARGO_PKG_RUST_VERSION"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Inherited, what Node writes there while it stops would reach the user's terminal.
+        .stderr(Stdio::piped());
+    // Ctrl-C in the terminal ends this process, and that ends the driver in order.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    crate::compile_cache::enable(&mut command);
+
+    let failed = |reason: String| {
+        playwright_rs::Error::LaunchFailed(format!("the Playwright driver didn't start: {reason}"))
+    };
+    let mut process = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| failed(error.to_string()))?;
+    let (stdin, stdout, mut stderr) = (
+        process.stdin.take().expect("stdin is piped"),
+        process.stdout.take().expect("stdout is piped"),
+        process.stderr.take().expect("stderr is piped"),
+    );
+    let (transport, messages) = PipeTransport::new(stdin, stdout);
+    let (sender, receiver) = transport.into_parts();
+    let connection = Arc::new(Connection::new(sender, receiver, messages));
+    let reader = Arc::clone(&connection);
+    tokio::spawn(async move { reader.run().await });
+
+    // Nobody answers once the driver has ended, so its end is the answer. What it wrote says why.
+    let mut log = Vec::new();
+    let root = tokio::select! {
+        root = connection.initialize_playwright() => root?,
+        _ = stderr.read_to_end(&mut log) => {
+            return Err(failed(String::from_utf8_lossy(&log).trim().to_owned()));
+        }
+    };
+    // Keep reading: a full pipe would stop the driver.
+    tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    let playwright = connection.get_typed::<Playwright>(root.guid()).await?;
+    Ok((process, playwright))
+}
+
 // Connect directly to the pre-launched browser. BrowserType::connect would
 // first require a second, unused Node driver in every test binary.
 async fn shared_browser(endpoint: &str) -> Result<Browser, Error> {
-    use playwright_rs::server::{
-        connection::{Connection, ConnectionExt},
-        transport::WebSocketTransport,
-    };
-    use std::sync::Arc;
+    use playwright_rs::server::transport::WebSocketTransport;
     let invalid = || playwright_rs::Error::ProtocolError("shared Chromium unavailable".into());
     if !crate::shared::local_endpoint(endpoint) {
         return Err(invalid().into());

@@ -37,7 +37,9 @@ impl SharedChromium {
     fn launch_up_to(browsers: usize) -> io::Result<Self> {
         let (node, cli) =
             playwright_rs::server::driver::get_driver_executable().map_err(io::Error::other)?;
-        let mut child = Command::new(node)
+        let mut command = Command::new(node);
+        crate::compile_cache::enable(&mut command);
+        let mut child = command
             .arg("-e")
             .arg(SERVER)
             .arg(cli.canonicalize()?)
