@@ -738,8 +738,12 @@ pub const RACES: &[&str] = &[
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
     let tab = Tab::open(engine, &server.url, LIMITS).await;
     let mut seen = Vec::new();
+    // No step ran then, so it isn't how one ended.
+    if let Err(failure) = tab.html(&format!("{LOG}{page}")).await {
+        tab.close().await;
+        return format!("no page: {:?}", failure.kind);
+    }
     let result: Step = async {
-        tab.html(&format!("{LOG}{page}")).await?;
         for line in steps.lines() {
             let line = line.replace("@NL@", "\n");
             let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
