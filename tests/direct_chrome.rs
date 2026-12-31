@@ -1325,3 +1325,32 @@ async fn credentials_for_no_origin_are_refused() {
         );
     }
 }
+
+/// Writing a document has the limit of a navigation, and leaves nothing for the next document when it is over.
+#[tokio::test]
+async fn a_document_that_never_loads_has_a_limit() {
+    let port = serve(|path| {
+        if path == "/never" {
+            std::thread::sleep(3 * LIMIT);
+        }
+        String::new()
+    });
+    let (browser, _) = launch("content", &[]);
+    let context = open(&browser).await;
+    let page = context.page();
+    let never = format!("<p>A</p><img src='http://127.0.0.1:{port}/never'>");
+    let written = page.set_content(&never).await;
+    assert!(matches!(written, Err(Error::Timeout(_))), "{written:?}");
+    assert_eq!(page.text("p").await.unwrap(), "A");
+    page.set_content("<p>B</p>").await.unwrap();
+    assert_eq!(page.text("p").await.unwrap(), "B");
+    // One that a script of the page writes isn't waited for, as before.
+    let open = "document.open(); document.write('<p>C</p>')";
+    page.evaluate(open, None).await.unwrap();
+    page.wait_until(Ready::Load).await.unwrap();
+    page.goto(FREEZES).await.unwrap();
+    tokio::time::sleep(LIMIT).await;
+    let written = tokio::time::timeout(HUNG, page.set_content("<p>D</p>")).await;
+    let written = written.expect("the writing never ends");
+    assert!(matches!(written, Err(Error::Timeout(_))), "{written:?}");
+}

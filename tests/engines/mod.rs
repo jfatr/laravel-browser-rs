@@ -1,6 +1,7 @@
 //! One set of steps over both engines, so that a scenario runs the same on each.
 #![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
+pub mod contents;
 pub mod dialogs;
 pub mod differences;
 pub mod operations;
@@ -162,6 +163,7 @@ impl From<pw::Error> for Failure {
             || has("Node is not an <input>")
             || has("requires passing a path to a directory")
             || has("not attached to the DOM")
+            || has("Failed to read CSS file")
         {
             Kind::Element
         } else {
@@ -379,7 +381,7 @@ impl Tab {
     }
 
     pub async fn goto(&self, path: &str) -> Step {
-        let url = if path.contains("://") {
+        let url = if path.contains("://") || path.starts_with("about:") {
             path.to_owned()
         } else {
             format!("{}{path}", self.base)
@@ -767,6 +769,12 @@ impl Tab {
         } else {
             (String::new(), Vec::new())
         };
+        let style = target.split_once('|').filter(|_| verb == "style");
+        let style = style.map(|(kind, given)| match kind {
+            "path" => (kind, self.upload(&format!("|{given}")).1[0].clone()),
+            _ => (kind, given.into()),
+        });
+        let sheet = style.clone().map(|(kind, given)| (kind.to_owned(), given));
         let (into, given) = (field.clone(), files.clone());
         let heard = self.dialogs.clone();
         step!(
@@ -926,6 +934,23 @@ impl Tab {
                             .await
                             .map(|()| none())?
                     }
+                    "set-content" => {
+                        let options = pw::protocol::GotoOptions::new().timeout(action);
+                        let written = page.set_content(&to, Some(options)).await;
+                        written.map(|()| none())?
+                    }
+                    "style" => {
+                        let (kind, given) = sheet.unwrap();
+                        let options = pw::protocol::AddStyleTagOptions::builder();
+                        let given = given.to_str().unwrap();
+                        let options = match kind.as_str() {
+                            "content" => options.content(given),
+                            "url" => options.url(given),
+                            _ => options.path(given),
+                        };
+                        page.add_style_tag(options.build()).await.map(|_| none())?
+                    }
+                    "count-of" => locator.count().await?.to_string(),
                     "answer" => heard.click(&page, &to, action).await?,
                     "dialogs" => format!("{:?}", heard.all()),
                     "hold" => page.keyboard().down(&to).await.map(|()| none())?,
@@ -1076,6 +1101,18 @@ impl Tab {
                     "wait-url" => {
                         (tab.wait_for_url(|url| url.ends_with(target)).await).map(|()| none())?
                     }
+                    "set-content" => tab.set_content(target).await.map(|()| none())?,
+                    "style" => {
+                        let (kind, given) = style.unwrap();
+                        let text = given.to_str().unwrap().to_owned();
+                        let style = match kind {
+                            "content" => direct::StyleTag::Content(text),
+                            "url" => direct::StyleTag::Url(text),
+                            _ => direct::StyleTag::Path(given),
+                        };
+                        tab.add_style_tag(&style).await.map(|()| none())?
+                    }
+                    "count-of" => tab.count(target).await?.to_string(),
                     "answer" => dialogs::direct(tab, target).await?,
                     "dialogs" => {
                         let all: Vec<_> = tab.dialogs().iter().map(dialogs::shown).collect();
@@ -1105,6 +1142,7 @@ impl Tab {
             let folder = tempfile::tempdir().unwrap();
             for (name, content) in [
                 ("a.txt", "first"),
+                ("hides.css", "#a { display: none }"),
                 ("b.csv", "1,2"),
                 ("empty.json", ""),
                 ("Dos ñ.PDF", "%PDF"),

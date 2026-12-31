@@ -66,6 +66,9 @@ pub(super) struct State {
     pub(super) heard: Vec<(String, String)>,
     /// The downloads since a step first asked for one.
     pub(super) downloads: downloads::Downloads,
+    /// How many steps are writing the document, and how many times it was opened for one.
+    pub(super) writers: usize,
+    pub(super) written: usize,
     /// The dialogs of the page and of its frames.
     pub(super) dialogs: dialogs::Dialogs,
     /// What a drag of the browser carries, once it began.
@@ -720,6 +723,14 @@ impl Tab {
             | "Network.requestWillBeSent"
             | "Network.loadingFinished"
             | "Network.loadingFailed" => {}
+            // A page can write in its own document for ever, so its events only count for a step.
+            "Page.documentOpened" => {
+                if state.writers == 0 || !is_main(&params["frame"]["id"]) {
+                    return;
+                }
+                state.written += 1;
+                state.lifecycle.clear();
+            }
             "Page.javascriptDialogClosed" => state.dialogs.close(params),
             "Input.dragIntercepted" => state.dragged = Some(params["data"].clone()),
             _ => return,

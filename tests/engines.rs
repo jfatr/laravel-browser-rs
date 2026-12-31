@@ -46,6 +46,13 @@ async fn both_engines_upload_alike() {
     compare(CASES, DIFFERENT).await;
 }
 
+/// The same for documents and styles that a step writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_engines_write_documents_alike() {
+    use engines::contents::{CASES, DIFFERENT};
+    compare(CASES, DIFFERENT).await;
+}
+
 /// The same for dialogs that a step answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_engines_answer_dialogs_alike() {
@@ -475,7 +482,8 @@ async fn an_assertion_lets_the_page_render() {
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
     use engines::{
-        dialogs, differences, differences::run, operations, selectors, sessions, steps, uploads,
+        contents, dialogs, differences, differences::run, operations, selectors, sessions, steps,
+        uploads,
     };
     use futures_util::StreamExt as _;
 
@@ -488,7 +496,8 @@ async fn repeat_a_case() {
         .chain(operations::CASES)
         .chain(sessions::CASES)
         .chain(steps::CASES)
-        .chain(dialogs::CASES);
+        .chain(dialogs::CASES)
+        .chain(contents::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {

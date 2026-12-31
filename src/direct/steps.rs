@@ -225,7 +225,7 @@ impl Page {
             .map_err(|_| late("evaluating a script", limit))?
     }
 
-    async fn in_page(&self, world: &str, source: &str) -> Result<Value, Error> {
+    pub(super) async fn in_page(&self, world: &str, source: &str) -> Result<Value, Error> {
         let evaluated = json!({
             "expression": source, "uniqueContextId": world, "awaitPromise": true, "returnByValue": true,
             "userGesture": true,
@@ -392,4 +392,5 @@ fn stop_looking(chrome: &Chrome, session: Option<&str>, began: &Value) {
     drop(chrome.send(session, "Runtime.releaseObject", object));
 }
 
-const REPLACED: &str = "Execution context was destroyed, most likely because of a navigation";
+pub(super) const REPLACED: &str =
+    "Execution context was destroyed, most likely because of a navigation";

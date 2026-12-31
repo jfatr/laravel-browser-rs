@@ -61,7 +61,7 @@ what `migration/browser-ops.php` generates.
 | `add_init_script` of a page and of a context | Covered | `Page::add_init_script`, `Context::add_init_script`. They run in the order they were added, where Playwright runs the context's first |
 | `scroll_into_view_if_needed`, `bounding_box`, `wait_for_element_state` | Covered | `Page::scroll_into_view`, `bounding_box` and `wait_for_state`, on the first element that matches at that moment, as playwright-rs does |
 | Picture of an element | Covered | `Page::screenshot_element`, the same bytes as Playwright's |
-| `add_style_tag`, `set_content` | Easy | |
+| `add_style_tag`, `set_content` | Covered | `Page::add_style_tag`, with rules, a URL or a file, and an error when the page can't load it or its policy refuses it. `Page::set_content` waits for `load`, and the window, the URL and the origin stay |
 | Dialogs | Covered | `Page::answer_dialog` accepts, dismisses or writes in the one that a step opens, and gives its message; `Page::dialogs` lists all. One that no step expects is dismissed, as in Playwright. A text for an `alert` or a `confirm` is an error, where Playwright drops it and accepts |
 | Uploads (`attach`, `setInputFiles`) | Covered | `Page::set_input_files`: one, several or none, to hidden and disabled inputs and by a label. The events and the types of the usual extensions are Playwright's. A text field is an error, where Playwright does nothing and goes on. Folders (`webkitdirectory`) are missing, as in playwright-rs |
 | Downloads | Checked | `Page::download`: the name and the content of the file that a step downloads, also from a tab that the step opens |

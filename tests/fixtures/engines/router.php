@@ -109,6 +109,15 @@ switch ($path) {
         }
         $page('Private', '<p id="log">'.$text($given).'</p>');
         break;
+    case '/hides.css':
+        usleep((int) ($_GET['ms'] ?? 0) * 1000);
+        header('Content-Type: text/css');
+        echo '#a { display: none }';
+        break;
+    case '/no-style':
+        header("Content-Security-Policy: style-src 'none'");
+        $page('No style', '<p id="log">as it was</p>');
+        break;
     case '/no-eval':
         header("Content-Security-Policy: script-src 'unsafe-inline'");
         $page('No eval', <<<'HTML'

@@ -172,7 +172,7 @@ pub(super) fn late(what: &str, limit: Duration) -> Error {
 }
 
 /// Playwright's zero, which is no limit for a navigation.
-const fn or_forever(limit: Duration) -> Duration {
+pub(super) const fn or_forever(limit: Duration) -> Duration {
     if limit.is_zero() {
         Duration::MAX
     } else {

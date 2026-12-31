@@ -260,21 +260,24 @@ globalThis.__direct ??= (() => {
     mouse: ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'],
     hover: ['mousemove'],
   };
-  for (const [kind, type] of Object.entries(guarded).flatMap(([kind, types]) => types.map((type) => [kind, type]))) {
-    // Registered before any script of the page runs, so a click that would land elsewhere reaches nothing.
-    addEventListener(
-      type,
-      (event) => {
-        if (guard?.kind !== kind || !event.isTrusted) return;
-        guard.result ??= hit([event.clientX, event.clientY], guard.target) ?? 'done';
-        if (guard.result !== 'done') {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-        }
-      },
-      { capture: true, passive: false },
-    );
-  }
+  const watch = () => {
+    for (const [kind, type] of Object.entries(guarded).flatMap(([kind, types]) => types.map((type) => [kind, type]))) {
+      // Registered before any script of the page runs, so a click that would land elsewhere reaches nothing.
+      addEventListener(
+        type,
+        (event) => {
+          if (guard?.kind !== kind || !event.isTrusted) return;
+          guard.result ??= hit([event.clientX, event.clientY], guard.target) ?? 'done';
+          if (guard.result !== 'done') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        { capture: true, passive: false },
+      );
+    }
+  };
+  watch();
   // Whether it has the same place in frames at least 15 ms apart: the first frame after an idle time
   // comes at once, and a page's timers may not have run before the second.
   const isSteady = async (element, time = 15) => {
@@ -540,6 +543,13 @@ globalThis.__direct ??= (() => {
     // Whether one of the first hundred is visible: Pest looks at no more.
     seen: ({ selector }) => find(selector).slice(0, 100).some(isVisible),
     title: () => document.title,
+    // Opening a document takes the listeners of its window away, ours too. They come before those of its scripts.
+    write: ({ html }) => {
+      document.open();
+      watch();
+      document.write(html);
+      document.close();
+    },
     tree: () => selectors().tree(),
     selectorOf: ({ reference }) => selectors().selectorOf(reference),
     source: () => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + (document.documentElement?.outerHTML ?? ''),

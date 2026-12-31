@@ -160,6 +160,8 @@ let dialog = page.answer_dialog(Answer::Accept, page.click("#delete")).await?;
 assert_eq!(dialog.message, "Delete the report?");
 ```
 
+`page.set_content(html)` writes a document without a server, and `page.add_style_tag` adds a style sheet.
+
 `ContextOptions::http_credentials` answers servers that ask for a name and a password with a 401.
 
 ## Run the suites on PostgreSQL
