@@ -545,6 +545,15 @@ impl Chrome {
                     drop(self.begin_with(Some(session), "Page.enable", nothing, None, gone));
                 }
             }
+            // A frame in another process asks in its own session.
+            "Fetch.requestPaused" => {
+                let (method, params) = tab.paused(&message["params"]);
+                drop(self.send(Some(session), method, params));
+            }
+            "Fetch.authRequired" => {
+                let answer = tab.state().authenticate(&message["params"]);
+                drop(self.send(Some(session), "Fetch.continueWithAuth", answer));
+            }
             // The rest of what a child says is about its own documents, not about the tab's.
             _ if source.session.is_some() => {
                 if [
@@ -568,17 +577,6 @@ impl Chrome {
                 let answer = tab.state().dialogs.open(&message["params"]);
                 drop(self.send(Some(session), "Page.handleJavaScriptDialog", answer));
             }
-            // Only the tabs that read and write the storage of an origin ask for this.
-            "Fetch.requestPaused" => drop(self.send(
-                Some(session),
-                "Fetch.fulfillRequest",
-                json!({
-                    "requestId": message["params"]["requestId"], "responseCode": 200,
-                    "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
-                    // <html></html>
-                    "body": "PGh0bWw+PC9odG1sPg==",
-                }),
-            )),
             "Inspector.targetCrashed" => self.end_session(session, "it crashed"),
             _ => tab.receive(&source, event, &message["params"]),
         }

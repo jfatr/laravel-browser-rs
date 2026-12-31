@@ -34,7 +34,7 @@ mod steps;
 mod tab;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
-pub use self::context::{Context, ContextOptions, Cookie, Device, StorageState};
+pub use self::context::{Context, ContextOptions, Cookie, Device, HttpCredentials, StorageState};
 pub use self::dialogs::{Answer, Dialog};
 pub use self::downloads::Download;
 pub use self::page::{Button, Click, ConsoleMessage, Page, Ready, Rect, State};

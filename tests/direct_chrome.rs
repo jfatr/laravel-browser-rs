@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use laravel_browser::direct::{
-    Answer, Browser, Context, ContextOptions, Device, Error, LaunchOptions, Ready,
+    Answer, Browser, Context, ContextOptions, Device, Error, HttpCredentials, LaunchOptions, Ready,
 };
 
 /// The limit of each step, and the time after which one counts as hung.
@@ -1225,4 +1225,103 @@ async fn a_dialog_of_a_frame_of_another_site_gets_its_answer() {
         .map(|entry| entry.text)
         .collect();
     assert_eq!(said, ["said yes", "said null"]);
+}
+
+/// A server that asks for `ada:secret`, says what it got, and has a frame of the other name of this machine.
+fn private() -> u16 {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let asked: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+                let of = |name: &str| {
+                    let lines = asked.iter().filter_map(|line| line.split_once(": "));
+                    let mut of = lines.filter(|(given, _)| given.eq_ignore_ascii_case(name));
+                    of.next().map(|(_, value)| value.to_owned())
+                };
+                let is_right = of("authorization").as_deref() == Some("Basic YWRhOnNlY3JldA==");
+                let host = of("host").unwrap_or_default();
+                let (status, said) = if is_right {
+                    ("200 OK", "in")
+                } else {
+                    ("401 Unauthorized\r\nWWW-Authenticate: Basic realm=x", "out")
+                };
+                let mut body = format!("<script>console.log('{host} {said}')</script>");
+                if host.starts_with("127") {
+                    body.push_str(&format!("<iframe src='http://localhost:{port}/'></iframe>"));
+                }
+                let head =
+                    format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close");
+                let length = body.len();
+                let _ = write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{body}");
+            });
+        }
+    });
+    port
+}
+
+/// A frame in another process is asked for in the name of its own origin.
+#[tokio::test]
+async fn a_frame_of_another_site_has_its_own_credentials() {
+    let port = private();
+    let (browser, _) = launch("credentials", &["--site-per-process"]);
+    let (page, frame) = (format!("127.0.0.1:{port}"), format!("localhost:{port}"));
+    for (origin, wanted) in [
+        (None, [format!("{page} in"), format!("{frame} in")]),
+        (Some(&page), [format!("{page} in"), format!("{frame} out")]),
+        (Some(&frame), [format!("{page} out"), format!("{frame} in")]),
+    ] {
+        let mut credentials = HttpCredentials::new("ada", "secret");
+        credentials.origin = origin.map(|host| format!("http://{}/", host.to_uppercase()));
+        assert!(!format!("{credentials:?}").contains("secret"));
+        let mut options = ContextOptions::default();
+        options.http_credentials = vec![credentials];
+        let context = browser.context_with("", options).await.unwrap();
+        context
+            .page()
+            .goto(&format!("http://{page}/"))
+            .await
+            .unwrap();
+        let said = context.page().console_messages().into_iter();
+        let said: Vec<_> = said
+            .filter(|entry| entry.kind == "log")
+            .map(|entry| entry.text)
+            .collect();
+        assert_eq!(said, wanted, "{origin:?}");
+        // The storage of an origin is read in a tab that asks nobody.
+        assert!(
+            context
+                .storage_state()
+                .await
+                .unwrap()
+                .local_storage
+                .is_empty()
+        );
+    }
+}
+
+/// Credentials for what is no origin would never be given, and the test would read a refusal.
+#[tokio::test]
+async fn credentials_for_no_origin_are_refused() {
+    let (browser, _) = launch("no-origin", &[]);
+    for origin in [
+        "example.org",
+        "http://example.org/login",
+        "",
+        "ftp://example.org",
+        "http://",
+    ] {
+        let mut credentials = HttpCredentials::new("ada", "secret");
+        credentials.origin = Some(origin.into());
+        let mut options = ContextOptions::default();
+        options.http_credentials = vec![credentials];
+        let opened = browser.context_with("", options).await;
+        assert!(
+            matches!(opened, Err(Error::Navigation(_))),
+            "{origin}: {opened:?}"
+        );
+    }
 }

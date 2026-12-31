@@ -160,6 +160,8 @@ let dialog = page.answer_dialog(Answer::Accept, page.click("#delete")).await?;
 assert_eq!(dialog.message, "Delete the report?");
 ```
 
+`ContextOptions::http_credentials` answers servers that ask for a name and a password with a 401.
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;

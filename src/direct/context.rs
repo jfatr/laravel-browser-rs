@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::Error;
 use super::chrome::{Browser, Chrome, children, limited, received};
 use super::page::{self, Page};
-use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
+use super::tab::{SCRIPT, Setting, Tab, WORLD, origin, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -42,6 +42,66 @@ pub struct ContextOptions {
     pub geolocation: Option<(f64, f64)>,
     /// What every page can do without asking, in Chrome's words, such as `geolocation`.
     pub permissions: Vec<String>,
+    /// The names and passwords for the servers that ask for them with a 401: the first ones that are for the
+    /// origin of the request, or for any. Every request takes a round trip more then.
+    pub http_credentials: Vec<HttpCredentials>,
+}
+
+/// A name and a password for HTTP authentication.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HttpCredentials {
+    /// The name.
+    pub username: String,
+    /// The password.
+    pub password: String,
+    /// The only origin that gets them, such as `https://example.org`, or any without it.
+    pub origin: Option<String>,
+}
+
+impl HttpCredentials {
+    /// Credentials for every server that asks.
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            origin: None,
+        }
+    }
+
+    /// The same with its origin as Chrome writes it. Another word would never be the origin of a request, and
+    /// the page would be a refusal without a reason.
+    fn checked(&self) -> Result<Self, Error> {
+        let Some(given) = &self.origin else {
+            return Ok(self.clone());
+        };
+        let written = given.trim_end_matches('/').to_ascii_lowercase();
+        let port = if written.starts_with("https:") {
+            ":443"
+        } else {
+            ":80"
+        };
+        let written = written.strip_suffix(port).unwrap_or(&written).to_owned();
+        if origin(&written).as_ref() != Some(&written) {
+            return Err(Error::Navigation(format!(
+                "the credentials are for `{given}`, which isn't an origin such as https://example.org"
+            )));
+        }
+        Ok(Self {
+            origin: Some(written),
+            ..self.clone()
+        })
+    }
+}
+
+/// Without the password, which would end in the output of a test.
+impl std::fmt::Debug for HttpCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpCredentials")
+            .field("username", &self.username)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The device of a [`Context`].
@@ -144,6 +204,7 @@ impl Default for ContextOptions {
             user_agent: None,
             geolocation: None,
             permissions: Vec::new(),
+            http_credentials: Vec::new(),
         }
     }
 }
@@ -198,6 +259,10 @@ impl ContextOptions {
                 "Emulation.setEmulatedMedia",
                 json!({ "media": "", "features": features }),
             ));
+        }
+        if !self.http_credentials.is_empty() {
+            // The driver lets each request go on: see `Chrome::receive`.
+            commands.push(("Fetch.enable", json!({ "handleAuthRequests": true })));
         }
         commands
     }
@@ -357,6 +422,9 @@ impl Context {
         base_url: &str,
         options: ContextOptions,
     ) -> Result<Self, Error> {
+        let credentials = (options.http_credentials.iter())
+            .map(HttpCredentials::checked)
+            .collect::<Result<_, _>>()?;
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
             .make(
@@ -383,6 +451,7 @@ impl Context {
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
         let tab = Arc::new(Tab::new(&target));
+        tab.state().credentials = credentials;
         chrome.add_tab(&session, Arc::clone(&tab));
         let families = json!({ "fontFamilies": fonts() });
         tab.state().keep(Setting {
@@ -624,7 +693,7 @@ impl<'a> Blank<'a> {
         // From here on dropping it closes the tab.
         let mut blank = Self {
             context,
-            tab: Arc::new(Tab::new(&target)),
+            tab: Arc::new(Tab::blank(&target)),
             target,
             session: String::new(),
         };

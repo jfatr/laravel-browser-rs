@@ -187,6 +187,61 @@ async fn both_engines_take_a_time_zone_and_a_proxy() {
     assert_eq!(ours, theirs);
 }
 
+/// A server that asks who it is gets the credentials of the context, or refuses the page.
+#[tokio::test]
+async fn both_engines_give_their_credentials() {
+    use engines::sessions::{CREDENTIALS, PRIVATE, credentials};
+    use laravel_browser::direct::{Browser, ContextOptions, HttpCredentials};
+    use laravel_browser::playwright_rs::protocol::HttpCredentials as Theirs;
+
+    let server = Server::start(4);
+    for (name, given, path, wanted) in CREDENTIALS {
+        let given: Vec<_> = (given.iter())
+            .map(|one| credentials(one, &server.url))
+            .collect();
+        let url = format!("{}{path}", server.url);
+        let browser = engines::playwright().await;
+        let (all, to) = (given.clone(), url.clone());
+        let theirs = laravel_browser::run(async move {
+            let context = browser.new_context().await.unwrap();
+            let all = all.into_iter().map(|(user, password, origin)| {
+                let one = Theirs::new(user, password);
+                match origin {
+                    Some(origin) => one.origin(origin),
+                    None => one,
+                }
+            });
+            context.set_http_credentials(all.collect()).await.unwrap();
+            let page = context.new_page().await.unwrap();
+            page.goto(&to, None).await.unwrap();
+            let read: serde_json::Value = page.evaluate::<(), _>(PRIVATE, None).await.unwrap();
+            context.close().await.unwrap();
+            read
+        })
+        .await;
+
+        let mut options = ContextOptions::default();
+        let all = given.into_iter().map(|(user, password, origin)| {
+            let mut one = HttpCredentials::new(user, password);
+            one.origin = origin;
+            one
+        });
+        options.http_credentials = all.collect();
+        let browser = Browser::shared().unwrap();
+        let context = browser.context_with("", options).await.unwrap();
+        let page = context.page();
+        page.goto(&url).await.unwrap();
+        let ours = page.evaluate(PRIVATE, None).await.unwrap();
+
+        assert_eq!(
+            theirs,
+            serde_json::json!([wanted, wanted, wanted]),
+            "{name}"
+        );
+        assert_eq!(ours, theirs, "{name}");
+    }
+}
+
 /// Playwright has no operation for a field's name, nor for a checkbox that is neither checked nor unchecked.
 #[tokio::test]
 async fn the_direct_engine_finds_fields_and_mixed_checkboxes() {

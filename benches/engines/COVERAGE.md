@@ -53,7 +53,7 @@ what `migration/browser-ops.php` generates.
 | The proxy of `Browse::connect_case` | Covered | `ContextOptions::proxy`, with `CaseProxy` |
 | Extra headers | Covered | `Page::set_extra_headers`, for workers and frames in another process too |
 | Cookies and local storage of a context, saved and given to another | Covered | `Context::storage_state` and `set_storage_state` |
-| HTTP credentials | Easy | `Fetch` |
+| HTTP credentials | Covered | `ContextOptions::http_credentials`, one or several, each for an origin or for all. They answer a 401 and not a proxy, and wrong ones leave the page that the server refuses with, as in Playwright. Each request of such a context waits for the driver (`Fetch`) |
 | `back`, `forward` | Covered | |
 | `waitForSelector`, `waitForFunction`, `waitForURL`, the title and the source of the document | Covered | `Page::wait_for`, `wait_for_function`, `wait_for_url`, `title`, `content` |
 | The value of a script with its types: `undefined`, dates, `NaN` | Covered | `Page::evaluate_typed` |

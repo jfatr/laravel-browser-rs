@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::context::HttpCredentials;
 use super::page::ConsoleMessage;
 use super::{Error, dialogs, downloads};
 
@@ -20,6 +21,8 @@ pub(super) const SELECTORS: &str = include_str!("selectors.js");
 pub(super) struct Tab {
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    /// Whether every request of it gets an empty page, and its server never hears of it.
+    is_blank: bool,
     /// Held while a setting goes to the tab and to its children, so that two at once don't mix.
     pub(super) setting: tokio::sync::Mutex<()>,
 }
@@ -67,6 +70,9 @@ pub(super) struct State {
     pub(super) dialogs: dialogs::Dialogs,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
+    /// The credentials of the context, and the requests that got some.
+    pub(super) credentials: Vec<HttpCredentials>,
+    authenticated: HashSet<String>,
     /// What the test set in the tab, for its workers and its frames in another process.
     pub(super) settings: Vec<Setting>,
 }
@@ -311,6 +317,28 @@ impl State {
         self.settings.push(setting);
     }
 
+    /// What to answer to a server that asks who it is. One that refuses the credentials asks again, and its
+    /// refusal is the page then. A proxy never gets those of a site.
+    pub(super) fn authenticate(&mut self, params: &Value) -> Value {
+        let id = params["requestId"].as_str().unwrap_or_default();
+        let answer = if params["authChallenge"]["source"] == "Proxy" {
+            json!({ "response": "Default" })
+        } else if self.authenticated.contains(id) {
+            json!({ "response": "CancelAuth" })
+        } else {
+            let origin = origin(params["request"]["url"].as_str().unwrap_or_default());
+            let is_for = |one: &&HttpCredentials| one.origin.is_none() || one.origin == origin;
+            match self.credentials.iter().find(is_for) {
+                Some(one) => {
+                    self.authenticated.insert(id.to_owned());
+                    json!({ "response": "ProvideCredentials", "username": one.username, "password": one.password })
+                }
+                None => json!({ "response": "Default" }),
+            }
+        };
+        json!({ "requestId": id, "authChallengeResponse": answer })
+    }
+
     /// Whether the page is about to be replaced.
     pub(super) const fn is_leaving(&self) -> bool {
         self.is_scheduled || self.is_started
@@ -422,8 +450,32 @@ impl Tab {
                 ..State::default()
             }),
             changed: watch::channel(()).0,
+            is_blank: false,
             setting: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// One whose requests get an empty page.
+    pub(super) fn blank(frame: &str) -> Self {
+        Self {
+            is_blank: true,
+            ..Self::new(frame)
+        }
+    }
+
+    /// What to do with a request that Chrome holds: only a blank tab, and one with credentials, asks for that.
+    pub(super) fn paused(&self, params: &Value) -> (&'static str, Value) {
+        let id = &params["requestId"];
+        if !self.is_blank {
+            return ("Fetch.continueRequest", json!({ "requestId": id }));
+        }
+        let answer = json!({
+            "requestId": id, "responseCode": 200,
+            "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+            // <html></html>
+            "body": "PGh0bWw+PC9odG1sPg==",
+        });
+        ("Fetch.fulfillRequest", answer)
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
@@ -678,7 +730,7 @@ impl Tab {
 }
 
 /// The origin of an HTTP(S) URL. Chrome wrote it, so its host is in lower case and has no default port.
-fn origin(url: &str) -> Option<String> {
+pub(super) fn origin(url: &str) -> Option<String> {
     let scheme = ["http://", "https://"]
         .into_iter()
         .find(|scheme| url.starts_with(scheme))?;
