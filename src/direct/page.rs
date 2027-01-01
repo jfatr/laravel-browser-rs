@@ -10,7 +10,7 @@ use super::chrome::{Browser, GONE, Undo, parse};
 use super::context::{ContextOptions, Device, metrics};
 use super::frames::{Path as Frames, is_gone, within};
 use super::popups::Holder;
-use super::tab::{End, Home, SCRIPT, SELECTORS, Setting, Tab, WORLD, thrown};
+use super::tab::{End, Home, SELECTORS, Setting, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
 
 /// How long a step's answer may take beyond the step's own time.
@@ -221,6 +221,10 @@ impl Page {
         }
     }
 
+    pub(super) fn is_on_blood(&self) -> bool {
+        self.browser.chrome.is_blood
+    }
+
     /// Another tab of the same context.
     pub(super) fn beside(
         &self,
@@ -373,11 +377,12 @@ impl Page {
         if let Some(frame) = frame {
             let created = json!({ "frameId": frame, "worldName": WORLD });
             let created = self.send("Page.createIsolatedWorld", created).await?;
+            let script = self.browser.chrome.script();
             let script =
-                json!({ "expression": SCRIPT, "contextId": created["executionContextId"] });
+                json!({ "expression": script, "contextId": created["executionContextId"] });
             self.send("Runtime.evaluate", script).await?;
         }
-        self.tab.wait(|state| state.driver_world.clone()).await
+        self.tab.world(|state| &state.driver_world).await
     }
 
     /// Run an operation of `page.js`, again in the next document when a navigation replaces this one.
@@ -465,7 +470,7 @@ impl Page {
             let missing = if reply["result"]["value"]["kind"] == "load" {
                 SELECTORS
             } else if thrown.is_some_and(|thrown| thrown.starts_with(NO_SCRIPT)) {
-                SCRIPT
+                self.chrome().script()
             } else {
                 return Ok(reply);
             };
@@ -615,6 +620,7 @@ impl Page {
     }
 
     async fn travel(&self, steps: i64) -> Result<(), Error> {
+        self.tab.state().fresh()?;
         let arrived = async {
             let history = self.send("Page.getNavigationHistory", json!({})).await?;
             let at = history["currentIndex"].as_i64().unwrap_or_default() + steps;
@@ -644,6 +650,7 @@ impl Page {
 
     /// Load the page again.
     pub async fn reload(&self) -> Result<(), Error> {
+        self.tab.state().fresh()?;
         let url = self.url();
         self.load(
             &url,
@@ -885,15 +892,40 @@ impl Page {
             let events = self.held().press("Delete")?;
             return self.input(key_commands(events), deadline).await;
         }
-        let text = json!({ "text": value });
+        let text = json!({ "text": filled["value"].as_str().unwrap_or(value) });
         self.input(vec![("Input.insertText", text)], deadline).await
+    }
+
+    /// Blood Browser edits with Meta as with Control, which Chrome does on macOS only.
+    pub(super) fn check_keys(&self, keys: &str) -> Result<(), Error> {
+        let (held, key) = keys.rsplit_once('+').unwrap_or((keys, ""));
+        let edits = ["", "a", "c", "v", "x", "y", "z"].contains(&key.to_lowercase().as_str());
+        let is_meta = edits && held.split('+').any(|key| key == "Meta");
+        if !self.is_on_blood() || !is_meta || cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        Err(Error::Element(format!(
+            "Blood Browser takes {keys} as it does with Control: run this test on Chrome"
+        )))
+    }
+
+    async fn focus_to_type(
+        &self,
+        selector: &str,
+        text: &str,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        let mut wanted = json!({ "selector": selector });
+        if self.is_on_blood() {
+            wanted["text"] = json!(text);
+        }
+        self.act_by("focus", wanted, deadline).await.map(drop)
     }
 
     /// Type `text` where the caret of a field is, key by key: at the start if it wasn't focused.
     pub async fn type_text(&self, selector: &str, text: &str) -> Result<(), Error> {
         let deadline = self.deadline();
-        self.act_by("focus", json!({ "selector": selector }), deadline)
-            .await?;
+        self.focus_to_type(selector, text, deadline).await?;
         let events = keyboard::type_text(&self.held(), text);
         self.input(events, deadline).await?;
         self.settle(deadline).await
@@ -901,10 +933,15 @@ impl Page {
 
     /// Focus an element and press a key, or keys together, such as `Enter` or `Control+A`.
     pub async fn press_key(&self, selector: &str, keys: &str) -> Result<(), Error> {
+        self.check_keys(keys)?;
         let events = self.held().press(keys)?;
         let deadline = self.deadline();
-        self.act_by("focus", json!({ "selector": selector }), deadline)
-            .await?;
+        let text = if keys.chars().nth(1).is_none() {
+            keys
+        } else {
+            ""
+        };
+        self.focus_to_type(selector, text, deadline).await?;
         self.input(key_commands(events), deadline).await?;
         self.settle(deadline).await
     }
@@ -917,8 +954,7 @@ impl Page {
         pause: Duration,
     ) -> Result<(), Error> {
         let deadline = self.deadline();
-        self.act_by("focus", json!({ "selector": selector }), deadline)
-            .await?;
+        self.focus_to_type(selector, text, deadline).await?;
         for letter in text.chars() {
             let events = keyboard::type_text(&self.held(), letter.encode_utf8(&mut [0; 4]));
             self.input(events, deadline).await?;
@@ -1168,7 +1204,7 @@ impl Page {
     /// which is called with `argument`. The value is the one playwright-rs gives.
     pub async fn evaluate(&self, script: &str, argument: Option<&Value>) -> Result<Value, Error> {
         let deadline = self.deadline();
-        let world = self.tab.wait(|state| state.page_world.clone());
+        let world = self.tab.world(|state| &state.page_world);
         let world = (tokio::time::timeout(deadline.left(), world).await)
             .map_err(|_| deadline.late("evaluating a script"))??;
         let session = None;

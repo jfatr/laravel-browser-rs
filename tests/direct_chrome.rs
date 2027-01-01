@@ -1079,6 +1079,25 @@ async fn two_clicks_at_once_click_both_buttons() {
     }
 }
 
+/// Blood Browser is asked for by the path of its executable, and what is there has to say that it is it.
+#[tokio::test]
+async fn no_other_browser_is_taken_for_blood() {
+    let mut options = LaunchOptions::default();
+    let failure = Browser::launch_blood(&options).await.unwrap_err();
+    assert!(failure.to_string().contains("needs the path"), "{failure}");
+
+    options.executable = Some("/nonexistent/blood-browser".into());
+    let failure = Browser::launch_blood(&options).await.unwrap_err();
+    let wanted = "couldn't start Blood Browser at /nonexistent/blood-browser";
+    assert!(failure.to_string().contains(wanted), "{failure}");
+
+    options.executable = Some(laravel_browser::direct::find_chrome().unwrap());
+    let failure = Browser::launch_blood(&options).await.unwrap_err();
+    let failure = failure.to_string();
+    assert!(failure.contains("Chrome/"), "{failure}");
+    assert!(failure.contains("not Blood Browser"), "{failure}");
+}
+
 #[tokio::test]
 async fn a_download_gives_its_name_and_its_content() {
     let browser = Browser::shared().unwrap();

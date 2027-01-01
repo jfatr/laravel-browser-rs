@@ -181,6 +181,10 @@ invoice.close().await?;
 
 `ContextOptions::http_credentials` answers servers that ask for a name and a password with a 401.
 
+`Browser::launch_blood` drives Blood Browser instead, for a quick pass while tests are being written. Give it the path
+of its executable: nothing downloads it. A pass there isn't final, so run the tests on Chrome before a merge. See
+[what it gets wrong](benches/engines/BLOOD.md).
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;

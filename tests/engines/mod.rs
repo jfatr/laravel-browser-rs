@@ -5,6 +5,8 @@ pub mod contents;
 pub mod dialogs;
 pub mod differences;
 pub mod frames;
+pub mod guards;
+pub mod more;
 pub mod operations;
 pub mod popups;
 pub mod regressions;
@@ -189,6 +191,8 @@ pub enum Engine {
     Direct,
     /// The direct engine, without waiting two frames for a click's element to stay in place.
     DirectUnsteady,
+    /// The direct engine on the Blood Browser that `LARAVEL_BROWSER_BLOOD` names, which nothing here installs.
+    Blood,
 }
 
 impl Engine {
@@ -205,11 +209,12 @@ impl Engine {
             Self::PlaywrightPageWaits => "playwright-page-waits",
             Self::Direct => "direct",
             Self::DirectUnsteady => "direct-unsteady",
+            Self::Blood => "blood",
         }
     }
 
     pub const fn is_direct(self) -> bool {
-        matches!(self, Self::Direct | Self::DirectUnsteady)
+        matches!(self, Self::Direct | Self::DirectUnsteady | Self::Blood)
     }
 }
 
@@ -328,10 +333,10 @@ impl Tab {
             let mut options = direct::ContextOptions::default();
             options.timeout = limits.action;
             options.assertion_timeout = limits.assertion;
-            options.steady = engine == Engine::Direct;
+            options.steady = engine != Engine::DirectUnsteady;
             Driver::Direct(
-                direct::Browser::shared()
-                    .unwrap()
+                direct_browser(engine)
+                    .await
                     .context_with(base, options)
                     .await
                     .unwrap(),
@@ -1381,6 +1386,21 @@ fn hashed(picture: &[u8]) -> String {
     let mut hasher = DefaultHasher::new();
     picture.hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// The browser of the direct engine, which the process starts once.
+pub async fn direct_browser(engine: Engine) -> direct::Browser {
+    static BLOOD: tokio::sync::OnceCell<direct::Browser> = tokio::sync::OnceCell::const_new();
+    if engine != Engine::Blood {
+        return direct::Browser::shared().unwrap();
+    }
+    let start = async || {
+        let path = std::env::var_os("LARAVEL_BROWSER_BLOOD");
+        let mut options = direct::LaunchOptions::default();
+        options.executable = Some(path.expect("LARAVEL_BROWSER_BLOOD is its path").into());
+        direct::Browser::launch_blood(&options).await.unwrap()
+    };
+    BLOOD.get_or_init(start).await.clone()
 }
 
 /// The browser of the process, launched as `src/driver.rs` does: once, on first use. The variable

@@ -15,6 +15,7 @@ pub(super) const WORLD: &str = "laravel-direct";
 /// What runs in it, and what a step loads into it when it needs more.
 pub(super) const SCRIPT: &str = include_str!("page.js");
 pub(super) const SELECTORS: &str = include_str!("selectors.js");
+pub(super) const ON_BLOOD: &str = concat!(include_str!("page.js"), include_str!("blood.js"));
 
 /// What the events of a tab said so far. The pipe's thread writes it and the steps wait on it.
 #[derive(Debug)]
@@ -97,6 +98,12 @@ pub(super) struct State {
     pub(super) console: Vec<ConsoleMessage>,
     pub(super) errors: Vec<String>,
     pub(super) closed: Option<String>,
+    /// Why the document that Blood Browser still shows isn't the one that Chrome would.
+    stale: Option<String>,
+    /// Whether the tab is of Blood Browser.
+    is_blood: bool,
+    /// The loader of the navigation that began last.
+    going: String,
     /// The frames of the page, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
     /// Whether the network of the page and of all its frames was quiet at once, in the documents there are.
@@ -358,6 +365,31 @@ impl State {
         self.since(before).find(|end| !matches!(end, End::Within))
     }
 
+    /// A page didn't load, which leaves Blood Browser where it was. Chrome shows a page of its own.
+    fn fail_to_load(&mut self, params: &Value) {
+        let error = params["errorText"].as_str().unwrap_or_default();
+        let is_going = !self.going.is_empty() && params["requestId"] == self.going.as_str();
+        if !self.is_blood || !is_going || params["canceled"] == true || error == "net::ERR_ABORTED"
+        {
+            return;
+        }
+        self.stale = Some(format!(
+            "{error}: Blood Browser shows the page before it instead of an error, run this test on Chrome"
+        ));
+        self.url = "chrome-error://chromewebdata/".into();
+        self.ends.push(End::Document {
+            loader: std::mem::take(&mut self.going),
+            is_failure: true,
+        });
+        self.stay();
+    }
+
+    /// An error when Chrome would show another document.
+    pub(super) fn fresh(&self) -> Result<(), Error> {
+        let stale = self.stale.clone();
+        stale.map_or(Ok(()), |reason| Err(Error::Navigation(reason)))
+    }
+
     pub(super) fn has_document(&self) -> bool {
         (self.ends.iter()).any(|end| matches!(end, End::Document { .. }))
     }
@@ -539,10 +571,11 @@ impl State {
 }
 
 impl Tab {
-    pub(super) fn new(frame: &str) -> Self {
+    pub(super) fn new(frame: &str, is_blood: bool) -> Self {
         Self {
             state: Mutex::new(State {
                 frame: frame.to_owned(),
+                is_blood,
                 url: "about:blank".into(),
                 frames: HashMap::from([(frame.to_owned(), Requests::new(None, None))]),
                 ..State::default()
@@ -558,7 +591,7 @@ impl Tab {
     pub(super) fn beside(&self, frame: &str) -> Self {
         Self {
             family: Arc::clone(&self.family),
-            ..Self::new(frame)
+            ..Self::new(frame, self.state().is_blood)
         }
     }
 
@@ -566,7 +599,7 @@ impl Tab {
     pub(super) fn blank(frame: &str) -> Self {
         Self {
             is_blank: true,
-            ..Self::new(frame)
+            ..Self::new(frame, false)
         }
     }
 
@@ -610,6 +643,20 @@ impl Tab {
                 return Err(Error::Closed("its driver is gone".into()));
             }
         }
+    }
+
+    /// Wait for one of the worlds of the document. There is none in a page that didn't load on Blood Browser.
+    pub(super) async fn world(
+        &self,
+        read: impl Fn(&State) -> &Option<String> + Send + Sync,
+    ) -> Result<String, Error> {
+        self.wait(|state| {
+            let world = || read(state).clone().map(Ok);
+            state
+                .fresh()
+                .map_or_else(|error| Some(Err(error)), |()| world())
+        })
+        .await?
     }
 
     /// Wait until the network of the page and its frames is quiet.
@@ -728,6 +775,7 @@ impl Tab {
                     loader: loader.to_owned(),
                     is_failure: frame["unreachableUrl"].is_string(),
                 });
+                state.stale = None;
                 state.stay();
             }
             "Page.navigatedWithinDocument" => {
@@ -784,6 +832,7 @@ impl Tab {
                 state.is_asked = false;
                 state.is_started = true;
                 state.starts += 1;
+                state.going = params["loaderId"].as_str().unwrap_or_default().to_owned();
             }
             "Page.frameStoppedLoading" => {
                 if !is_main(&params["frameId"]) {
@@ -828,8 +877,8 @@ impl Tab {
             "Page.frameAttached"
             | "Page.frameDetached"
             | "Network.requestWillBeSent"
-            | "Network.loadingFinished"
-            | "Network.loadingFailed" => {}
+            | "Network.loadingFinished" => {}
+            "Network.loadingFailed" => state.fail_to_load(params),
             // A page can write in its own document for ever, so its events only count for a step.
             "Page.documentOpened" => {
                 if state.writers == 0 || !is_main(&params["frame"]["id"]) {
@@ -889,7 +938,7 @@ mod tests {
     /// Whoever waits may look only after the page went on, and hears how the first navigation ended.
     #[test]
     fn a_navigation_that_came_to_nothing_is_not_hidden_by_a_later_one() {
-        let tab = Tab::new("main");
+        let tab = Tab::new("main", false);
         let before = tab.state().before();
         let begin = || {
             let begun = json!({ "frameId": "main", "navigationType": "differentDocument" });
@@ -935,7 +984,7 @@ mod tests {
     /// A navigation asked for after another ran out of time doesn't end with that one.
     #[test]
     fn the_end_of_an_earlier_navigation_is_no_end_of_the_next() {
-        let tab = Tab::new("main");
+        let tab = Tab::new("main", false);
         let begun = json!({ "frameId": "main", "navigationType": "reload", "loaderId": "a" });
         tab.receive(&Source::default(), "Page.frameStartedNavigating", &begun);
         let before = tab.state().before();
@@ -965,7 +1014,7 @@ mod tests {
     /// A step through the history may stay in the document, and a reload never does.
     #[test]
     fn a_page_that_moves_does_not_end_its_reload() {
-        let tab = Tab::new("main");
+        let tab = Tab::new("main", false);
         let before = tab.state().before();
         let moved = json!({ "frameId": "main", "url": "http://localhost/b" });
         tab.receive(&Source::default(), "Page.navigatedWithinDocument", &moved);
@@ -991,7 +1040,7 @@ mod tests {
     /// Tabs that closed don't pile up in a context that opens many.
     #[test]
     fn a_family_forgets_the_tabs_that_nobody_has() {
-        let own = Arc::new(Tab::new("main"));
+        let own = Arc::new(Tab::new("main", false));
         own.family.add("main", &own);
         for _ in 0..5 {
             own.family.add("popup", &Arc::new(own.beside("popup")));

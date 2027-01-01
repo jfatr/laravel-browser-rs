@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::page::{Click, Deadline, Place, Rect, State, is_replaced, late, named, string};
 use super::steps::Presence;
-use super::tab::{Home, SCRIPT, WORLD};
+use super::tab::{Home, WORLD};
 use super::{Error, Page};
 
 /// How Playwright writes in a selector that what follows is inside of the frame.
@@ -219,8 +219,7 @@ impl Page {
         };
         let created = json!({ "frameId": frame, "worldName": WORLD });
         let created = self.send_to(&session, "Page.createIsolatedWorld", created);
-        let script =
-            json!({ "expression": SCRIPT, "contextId": created.await?["executionContextId"] });
+        let script = json!({ "expression": self.chrome().script(), "contextId": created.await?["executionContextId"] });
         self.send_to(&session, "Runtime.evaluate", script).await?;
         Ok(self.tab.state().world_in(frame, false))
     }

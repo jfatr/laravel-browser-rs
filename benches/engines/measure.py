@@ -29,6 +29,8 @@ RUST = [
     ("direct-unsteady", ""),
     ("direct-unsteady", "prewarm"),
 ]
+# On Blood Browser, whose path is in LARAVEL_BROWSER_BLOOD: only when --only names it.
+OTHERS = ["blood"]
 SCENARIOS = 12
 # How many seconds a run may take, and what it started may outlive it.
 LONGEST = 600
@@ -91,7 +93,7 @@ def memory(pids):
             continue
         found = re.search(r"^Pss:\s+(\d+)", rollup, re.M)
         program = os.path.basename(command.split(b"\0")[0].decode(errors="replace"))
-        kind = "chrome" if "chrom" in program else "node" if program == "node" else "runner"
+        kind = "chrome" if "chrom" in program else program if program in ("node", "blood-browser") else "runner"
         if found:
             kinds[kind] = kinds.get(kind, 0) + int(found[1]) / 1024
     return kinds
@@ -166,7 +168,7 @@ def main():
     names = [name + (f"+{option}" if option else "") for name, option in RUST]
     if arguments.pest:
         names.append("pest")
-    names = [name for name in names if not arguments.only or name in arguments.only]
+    names = [name for name in names + OTHERS if name in (arguments.only or names)]
     pest = server = profiles = None
     samples = []
     group = Group()

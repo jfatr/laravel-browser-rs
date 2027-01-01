@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use super::Error;
 use super::chrome::{Browser, Chrome, children, limited, received};
 use super::page::{self, Page};
-use super::tab::{SCRIPT, Setting, Tab, WORLD, thrown};
+use super::tab::{Setting, Tab, WORLD, thrown};
 
 /// How a [`Context`] shows its pages and how long its steps wait.
 #[derive(Debug, Clone)]
@@ -491,7 +491,7 @@ impl Context {
         };
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
-        let tab = Arc::new(Tab::new(&target));
+        let tab = Arc::new(Tab::new(&target, chrome.is_blood));
         tab.state().credentials = credentials;
         tab.family.add(&session, &tab);
         chrome.add_tab(&session, Arc::clone(&tab));
@@ -504,12 +504,17 @@ impl Context {
             .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
             .await?;
         let window = window["windowId"].clone();
-        let set_up = set_up_commands(&window, &options)
+        let set_up = set_up_commands(chrome.script(), &window, &options)
             .map(|(method, params)| chrome.send(Some(&session), method, params));
         for done in set_up {
             done.await?;
         }
-        for (method, params) in options.commands() {
+        let mut commands = options.commands();
+        // Blood Browser says only there that a page didn't load.
+        if chrome.is_blood && !options.follows_network {
+            commands.push(("Network.enable", json!({})));
+        }
+        for (method, params) in commands {
             let kept = params.clone();
             tab.state().keep(Arc::new(Setting {
                 method,
@@ -631,7 +636,7 @@ impl Context {
 
     /// Add cookies, in the place of those with the same name, domain and path. One that ended is deleted.
     pub async fn add_cookies(&self, cookies: &[Cookie]) -> Result<(), Error> {
-        self.storage("Storage.setCookies", written(cookies)?)
+        self.storage("Storage.setCookies", self.written(cookies)?)
             .await
             .map(drop)
     }
@@ -666,7 +671,7 @@ impl Context {
     /// origins that it showed goes, whether `state` has them or not. The current page stays as it is.
     pub async fn set_storage_state(&self, state: &StorageState) -> Result<(), Error> {
         // A state that can't be written leaves the one there is.
-        let cookies = written(&state.cookies)?;
+        let cookies = self.written(&state.cookies)?;
         match self.page.clear_cache().await {
             // The context may go on in other tabs.
             Err(Error::Closed(_)) => {
@@ -674,6 +679,11 @@ impl Context {
                 page.call("Network.clearBrowserCache", json!({})).await?;
             }
             cleared => cleared?,
+        }
+        if self.chrome().is_blood && !self.page.is_closed() {
+            // It has no command for these, and only the tab that registered them knows of them.
+            let forget = "navigator.serviceWorker?.getRegistrations().then(all => Promise.all(all.map(one => one.unregister()))).then(() => 1)";
+            self.page.evaluate(forget, None).await?;
         }
         self.clear_cookies().await?;
         if !state.cookies.is_empty() {
@@ -698,9 +708,14 @@ impl Context {
                     ),
                 )
                 .await?;
+                let types = if self.chrome().is_blood {
+                    "indexeddb,cache_storage"
+                } else {
+                    "indexeddb,service_workers,cache_storage,file_systems"
+                };
                 page.call(
                     "Storage.clearDataForOrigin",
-                    json!({ "origin": origin, "storageTypes": "indexeddb,service_workers,cache_storage,file_systems" }),
+                    json!({ "origin": origin, "storageTypes": types }),
                 )
                 .await?;
             }
@@ -718,6 +733,20 @@ impl Context {
             .ask("Browser.getVersion", json!({}))
             .await?;
         Ok(text(&version, "userAgent"))
+    }
+
+    fn written(&self, cookies: &[Cookie]) -> Result<Value, Error> {
+        // Chrome refuses these by itself, and Blood Browser says nothing.
+        let is_wrong =
+            |text: &str| text.contains(|letter: char| letter == ';' || letter.is_control());
+        let mut all = cookies.iter().filter(|_| self.chrome().is_blood);
+        if let Some(wrong) = all.find(|cookie| is_wrong(&cookie.name) || is_wrong(&cookie.value)) {
+            return Err(Error::Script(format!(
+                "the cookie {:?} has letters that no cookie can have",
+                wrong.name
+            )));
+        }
+        written(cookies)
     }
 
     const fn chrome(&self) -> &Arc<Chrome> {
@@ -839,6 +868,7 @@ async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> 
 
 /// What every tab gets first, whoever opened it.
 pub(super) fn set_up_commands(
+    script: &str,
     window: &Value,
     options: &ContextOptions,
 ) -> [(&'static str, Value); 10] {
@@ -853,7 +883,7 @@ pub(super) fn set_up_commands(
         (
             "Page.addScriptToEvaluateOnNewDocument",
             // Not in the empty document, which few tests use: see `Page::world`.
-            json!({ "source": SCRIPT, "worldName": WORLD }),
+            json!({ "source": script, "worldName": WORLD }),
         ),
         ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
         (

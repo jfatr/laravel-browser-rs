@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use engines::{Engine, Limits, Tab, scenarios};
-use laravel_browser::direct::Browser;
 use serde_json::json;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -28,6 +27,7 @@ pub fn main() {
     };
     let engine = Engine::ALL
         .into_iter()
+        .chain([Engine::Blood])
         .find(|engine| engine.name() == name)
         .expect("an engine's name");
     let (workers, repeats): (usize, usize) = (workers.parse().unwrap(), repeats.parse().unwrap());
@@ -136,7 +136,7 @@ pub fn main() {
 /// How many DevTools commands the direct engine sent.
 fn commands(engine: Engine) -> u64 {
     if engine.is_direct() {
-        Browser::shared().unwrap().commands_sent()
+        runtime().block_on(async { engines::direct_browser(engine).await.commands_sent() })
     } else {
         0
     }

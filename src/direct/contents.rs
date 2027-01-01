@@ -52,15 +52,32 @@ impl Page {
         if let Some(message) = written["result"]["value"]["message"].as_str() {
             return Err(Error::Script(message.to_owned()));
         }
+        if self.is_on_blood() {
+            return self.written_on_blood(&place, &written).await;
+        }
         // The events of the writing come before its answer.
         if !writing.has_begun() {
-            return Err(Error::Navigation(
-                "the page took no content, because it is leaving or being written".into(),
-            ));
+            return Err(untaken());
         }
         self.tab
             .wait(|state| Ready::Load.is_met(&state.lifecycle).then_some(()))
             .await
+    }
+
+    /// Blood Browser tells of no writing, so the document itself says whether it is another one and when it loaded.
+    async fn written_on_blood(&self, place: &Place, written: &Value) -> Result<(), Error> {
+        if written["result"]["value"]["ok"]["isNew"] != true {
+            return Err(untaken());
+        }
+        // Whoever waits for the writing has the limit.
+        let forever = json!({ "timeout": 1e12 });
+        match self.run_in(place, "loaded", &forever).await {
+            Err(error) if is_replaced(&error) => {
+                let is_loaded = |state: &super::tab::State| Ready::Load.is_met(&state.lifecycle);
+                self.tab.wait(|state| is_loaded(state).then_some(())).await
+            }
+            loaded => loaded.map(drop),
+        }
     }
 
     /// Add a style sheet to the current document and wait until it is there. It fails when the page can't load
@@ -83,7 +100,7 @@ impl Page {
         let limit = self.timeout();
         let source = format!("({})({style})", include_str!("style.js"));
         let added = async {
-            let world = self.tab.wait(|state| state.page_world.clone()).await?;
+            let world = self.tab.world(|state| &state.page_world).await?;
             self.in_page(&world, &source).await
         };
         tokio::time::timeout(limit, added)
@@ -91,6 +108,10 @@ impl Page {
             .map_err(|_| late("adding a style", limit))?
             .map(|_: Value| ())
     }
+}
+
+fn untaken() -> Error {
+    Error::Navigation("the page took no content, because it is leaving or being written".into())
 }
 
 /// A document that a step writes. Meanwhile the events of its load begin again when the page opens it.

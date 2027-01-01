@@ -191,6 +191,11 @@ impl Page {
         step: impl Future<Output = Result<T, Error>>,
     ) -> Result<Self, Error> {
         self.tab.check()?;
+        if self.is_on_blood() {
+            return Err(Error::Element(
+                "Blood Browser tells too little of the tabs that a page opens: run this test on Chrome".into(),
+            ));
+        }
         let (holder, held) = Holder::new(&self.browser().chrome);
         let waiting = Waiting::new(self, holder);
         self.tab.answered(limited("waiting for tabs", held).await)?;
@@ -246,7 +251,7 @@ impl Page {
         let window = json!({ "targetId": held.target });
         let window = chrome.ask("Browser.getWindowForTarget", window).await?;
         let window = window["windowId"].clone();
-        let commands = set_up_commands(&window, &sized);
+        let commands = set_up_commands(chrome.script(), &window, &sized);
         // Chrome takes the fonts once.
         let settings = (settings.into_iter())
             .filter(|one| one.method != "Page.setFontFamilies")
