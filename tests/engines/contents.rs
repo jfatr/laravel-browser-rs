@@ -32,7 +32,7 @@ pub const CASES: &[Case] = &[
     (
         "content: a script that throws",
         "",
-        "set-content <p id=log>a</p><script>throw new Error('no')</script>\nscript new Promise(done => setTimeout(done, 100))\nerrors",
+        "set-content <p id=log>a</p><script>throw new Error('no')</script>\nerrors",
     ),
     (
         "content: then another page",
