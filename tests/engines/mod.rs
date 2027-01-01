@@ -759,6 +759,9 @@ impl Tab {
             return Ok(context.add_init_script(target).await.map(|()| none())?);
         }
         if verb == "errors" {
+            if let Driver::Playwright { page, .. } = &*self.driver {
+                wait_for_errors(page).await;
+            }
             return Ok(self.page_errors().join(", "));
         }
         // A step on the session that must fail, and lets the case go on.
@@ -1343,6 +1346,15 @@ pub async fn compare(cases: &[differences::Case], different: &[(&str, &str, &str
         }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+/// The errors of a page can come after the answer to the step that made them on Playwright. The direct engine gets
+/// no time, because there they come before it.
+pub async fn wait_for_errors(page: &pw::protocol::Page) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while page.page_errors().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 /// `800x600`
