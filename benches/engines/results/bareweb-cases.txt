@@ -1,0 +1,185 @@
+direct | "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.112 Safari/537.36"
+bareweb | "BareWeb/0.1"
+scenario | press_button | passes
+scenario | click_link | passes
+scenario | form | fails: a value isn't the expected one, see above
+scenario | list | fails: Failure { kind: Other, message: "unsupported by bareweb: whether an element is visible" }
+scenario | late | fails: Failure { kind: Timeout, message: "the time ran out" }
+scenario | login | fails: Failure { kind: Other, message: "unsupported by bareweb: reading cookies" }
+scenario | wrong_password | passes
+scenario | keyboard | fails: Failure { kind: Other, message: "unsupported by bareweb: typing" }
+scenario | console | passes
+scenario | script | passes
+scenario | redirect | fails: Failure { kind: Assertion, message: "the time ran out" }
+scenario | screenshot | passes
+6 of 12 scenarios pass
+what a second context sees | ["",null,null] [], the first keeps ["mine=1","1","1"] | Failure { kind: Other, message: "unsupported by bareweb: reading cookies" }
+wrong failure | two matches that become one | [] | Other []
+differs | two visible matches | Strict [] | Other []
+wrong pass | hidden element | Timeout [] | [click:b]
+wrong pass | element without size | Timeout [] | [click:b]
+wrong failure | transparent element | [click:b] | Other []
+differs | visibility hidden | Timeout [] | Other []
+wrong failure | closed details | [click:summary click:b] | Other []
+wrong pass | covered element | Timeout [] | [click:b]
+wrong pass | covered when the pointer comes | Timeout [] | [click:b]
+wrong pass | no pointer events | Timeout [] | [click:b]
+wrong pass | disabled button | Timeout [] | [click:b]
+wrong pass | button in a disabled fieldset | Timeout [] | [click:b]
+wrong pass | aria-disabled button | Timeout [] | [click:b]
+wrong pass | inert button | Timeout [] | [click:b]
+wrong failure | appears later | [click:b] | Timeout []
+differs | moves for a while | [still click:b] | [click:b]
+wrong pass | moves for ever | Timeout [] | [click:b]
+wrong failure | replaced all the time | [click:b] | Timeout []
+wrong pass | outside of the page | Timeout [] | [click:b]
+differs | label of a hidden checkbox | true [click:l click:c] | false [click:l]
+wrong failure | check a label | true [click:c] | Element [click:l]
+differs | check a text field | Element [] | Element [click:c]
+wrong failure | role checkbox | true [click:c] | Element [click:c]
+wrong failure | fill a label | x [] | Element []
+wrong pass | fill a read-only field | Timeout [] | []
+wrong pass | fill a checkbox | Element [] | []
+wrong pass | fill a number | 12 Element [] | 12 []
+wrong pass | fill a date | 2026-12-27 Element [2026-12-27] | 2026-12-27 [2026-12-27 tomorrow]
+wrong failure | fill rich text | New [] | Element []
+differs | fill to nothing |  [input] |  [input change]
+differs | fill past the maximum length | abc [] | abcdef []
+differs | events of filling | [beforeinputtrue inputtrue changetrue blurtrue click:g] | [click:g]
+wrong failure | events of typing | [keydownKeyA keypressKeyA input keyupKeyA keydownSpace keypressSpace input keyupSpace input] | Other []
+wrong failure | typing after a value | cab [] | Other []
+wrong failure | select a late option | B [] | Timeout []
+wrong pass | select a disabled option | Timeout [] | []
+differs | select on a field | Element [] | Timeout []
+differs | unknown key | Element [] | Other []
+wrong failure | select all and delete |  [] | Other []
+wrong failure | tab moves the focus | "g" [] | Other []
+wrong failure | text goes away | [] | Assertion []
+wrong failure | exact text selector | [click:button] | Strict []
+wrong failure | text of a submit input | [click:b] | Timeout []
+wrong failure | text-is selector | [click:y] | Script []
+wrong failure | nth selector | [click:y click:x] | Script []
+wrong failure | visible selector | [click:y click:y] | Script []
+differs | shadow DOM | Strict [click:host inner] | Timeout []
+wrong pass | press a button hidden from assistive technology | Timeout [] | [click:b]
+wrong failure | press an image button | [click:img] | Timeout []
+differs | invalid selector | Selector [] | Timeout []
+differs | frame selector | Selector [] | Timeout []
+wrong failure | click opens a page later | [] | Assertion [click:b]
+differs | click submits a form | /about? [] | /about []
+wrong failure | navigation while waiting | [] | Timeout []
+differs | navigation while asserting | Timeout [] | Assertion []
+wrong failure | navigation while reading | About Page [] | Timeout []
+differs | navigation during a script | Script [] | Timeout []
+wrong failure | click that answers nothing | Go [click:b] | Timeout []
+wrong failure | click that downloads | Go [click:b] | Timeout []
+wrong failure | click that opens a tab | Go [click:b] | Timeout []
+differs | click to a fragment | "#there" [click:b] | "#there" []
+wrong failure | history changes the path | [click:b] | Assertion [click:b]
+differs | alert | [click:b after] | [click:b]
+differs | confirm | [click:b false] | [click:b]
+differs | prompt | [click:b null] | [click:b]
+differs | script that is a function | "A" [] | null []
+wrong failure | script of statements | 2 [] | Script []
+differs | script that gives a date | {} [] | "1970-01-01T00:00:00.000Z" []
+differs | script that gives an element | {} [] | {"_classList":null,"_style":null,"_dataset":null} []
+wrong pass | page that freezes | 1 Timeout [] | 1 [click:b]
+wrong failure | page that replaces builtins | [click:b] | Script
+wrong pass | clipped to nothing | Timeout [] | [click:b]
+wrong pass | parent without height | Timeout [] | [click:b]
+differs | scaled to nothing | Timeout [] | Other []
+wrong pass | moved out by a transform | Timeout [] | [click:b]
+differs | skipped by content-visibility | Timeout [] | Other []
+differs | hidden by a layer | Timeout [] | Other []
+wrong failure | hidden by :has | [] | Other []
+wrong failure | hidden by :is and :not | [] | Other []
+wrong failure | hidden by nesting | [] | Other []
+wrong failure | hidden by a media query | [] | Other []
+wrong failure | hidden by a container query | [] | Other []
+wrong failure | hidden by @supports | [] | Other []
+wrong failure | hidden by a variable | [] | Other []
+wrong failure | hidden by calc | [] | Other []
+wrong failure | shown again inside a hidden parent | [click:b] | Other []
+wrong failure | hidden after an animation | [] | Other []
+wrong failure | hidden after a transition | [] | Other []
+wrong pass | text of a closed dialog | Assertion [] | []
+wrong pass | text of closed details | Assertion [] | []
+wrong pass | text of a hidden popover | Assertion [] | []
+differs | text of line breaks | One
+wrong failure | hidden until found | [] | Other []
+wrong pass | covered by a grid neighbour | Timeout [] | [click:b]
+wrong pass | covered by z-index | Timeout [] | [click:b]
+wrong pass | covered in another stacking context | Timeout [] | [click:b]
+wrong pass | covered by a negative margin | Timeout [] | [click:b]
+wrong pass | covered by a transformed box | Timeout [] | [click:b]
+wrong pass | covered by a sticky header | Timeout [] | [click:b]
+wrong pass | behind a modal dialog | Timeout [click:in] | [click:in click:b]
+wrong pass | covered by a pseudo-element | Timeout [] | [click:b]
+wrong pass | round corner | Timeout [] | [click:b]
+differs | events of a click | [pointerovertrue0 mouseentertrue0 pointermovetrue0 pointerovertrue0 mouseentertrue0 pointermovetrue0 pointerdowntrue0 mousedowntrue1 focustrue0 pointeruptrue0 mouseuptrue1 click:b clicktrue1] | [click:b]
+differs | click on a label | "f" [click:l focus click:f] | "" [click:l]
+wrong failure | click takes the focus away | "b" [change blur click:body] | Other []
+differs | mousedown that keeps the focus | "f" [click:f click:b] | "" [click:f click:b]
+wrong failure | tab skips what can't take the focus | "g" [] | Other []
+wrong failure | tab follows tabindex | "h" [] | Other []
+wrong failure | tab stays in a modal dialog | "" [] | Other []
+wrong failure | escape closes a dialog | [close] | Other []
+wrong failure | focus on a disabled field | [body] | Assertion []
+differs | autofocus | "f" [] | "" []
+wrong failure | space presses a button | [click:b] | Other []
+wrong failure | space on a checkbox | true [click:c] | Other []
+wrong failure | arrows in a radio group | true [click:s] | Other []
+wrong failure | arrows in a select | B [B] | Other []
+wrong failure | letters in a number field | 12 [] | Other []
+wrong failure | focus-visible style | [click:f] | Other []
+differs | hover style | Assertion [click:b] | Other []
+wrong pass | required field stops a form | Assertion [click:b] | []
+wrong pass | wrong email stops a form | Assertion [click:b] | []
+wrong pass | pattern stops a form | Assertion [click:b] | []
+differs | minimum length stops a form | Assertion [click:b] | Other []
+wrong pass | range stops a form | Assertion [click:b] | []
+wrong pass | custom validity stops a form | Assertion [click:b] | []
+differs | disabled submit button and enter | Assertion [] | Other []
+differs | enter with two fields and no button | Assertion [] | Other []
+differs | button outside of its form | /about?a=1&c=2 [] | /about?a=1 []
+differs | address of the button | /about?c=2 [] | /late []
+differs | what a form sends | /about?a=1+%26+%C3%A9&c=on&e=x%0D%0Ay&f=1&f=2 [] | /about?a=1%20%26%20%C3%A9&c=on&e=x%0Ay&f=1 []
+differs | reset | old [click:b] | new [click:b]
+wrong failure | submit from a script | [] | Assertion [click:b]
+wrong failure | going back | 1 [] | 1 Assertion []
+wrong failure | meta refresh | [] | Assertion []
+wrong failure | location.replace | [] | Assertion []
+differs | refused scheme | Assertion [click:b] | Navigation [click:b]
+differs | server that isn't there | Assertion [] | Navigation [click:b]
+wrong failure | popstate | [click:b popnull] | Assertion [click:b]
+wrong failure | errors nobody catches | ["TypeCannot read properties of null (reading 'x')", "late", "refused"] [Uncaught TypeError: Cannot read properties of null (reading 'x') Uncaught Error: late refused] | Assertion []
+differs | syntax error in a page | ["SyntaxUnexpected end of input"] [next] | [] [next]
+differs | error of a missing name | ["Referencemissing is not defined"] [click:b] | ["missing is not defined"] [click:b]
+wrong failure | message of a type error | [Cannot read properties of undefined (reading 'x') {}.x is not a function Expected property name or '}' in JSON at position 1 (line 1 column 2)] | Assertion [cannot read property 'x' of undefined not a function Expected property name or '}' in JSON at position 1 (line 1 column 2)]
+wrong failure | order of tasks | [now micro then timer frame] | Assertion [timer]
+wrong failure | observers | [changed size50 seentrue] | Assertion []
+wrong failure | custom element | [v1 connected] | Assertion []
+differs | dates and numbers by language | "1.234,50 € Thursday, 1 January 1970 hace 1 día " [1.234,50 € Thursday, 1 January 1970 hace 1 día] | "" []
+differs | modern syntax | "static 1 3 1 2 a-b- 2026 " [static 1 3 1 2 a-b- 2026] | "static 1 3 1 " [static 1 3 1]
+wrong failure | sizes of a layout | [100,200,100] [] | Script []
+differs | cookies of a script | "a=1; d=4" [a=1; d=4] | "d=4; secure; samesite=none" [d=4; secure; samesite=none]
+wrong pass | another site's answer | Assertion [TypeError] | [read]
+197 cases, 81 that Chrome stops: {"differs": 46, "same": 47, "wrong failure": 65, "wrong pass": 39}
+stack | Vue: list, filter and sort | differs | "Ada\nAlan\nGrace [\"Grace\",\"Alan\",\"Ada\"] [] []" | "Assertion []"
+stack | Vue: lazy route and validation | differs | "[] []" | "Timeout []"
+stack | Vue: dialog over the page | differs | "\"cancel\" [] []" | "Timeout []"
+stack | Vue: a dialog covers its page | same | "Timeout []" | "Timeout []"
+stack | Vue: escape | differs | "[]" | "Timeout []"
+stack | Vue: going back | differs | "1 []" | "Timeout []"
+stack | React: list and deferred filter | differs | "Alan [] []" | "Assertion []"
+stack | React: action of a form | differs | " [] []" | "Timeout []"
+stack | React: required field | differs | "Assertion []" | "Timeout []"
+stack | React: menu | differs | "[] []" | "Timeout []"
+stack | React: menu by keys | differs | "[] []" | "Other []"
+stack | React: listbox and switch | differs | "Owner [\"true\",\"oklch(0.546 0.245 262.881)\"] [] []" | "Timeout []"
+stack | React: dialog | differs | "\"headlessui-dialog-_r_d_\" [] []" | "Timeout []"
+stack | React: a dialog covers its page | same | "Timeout []" | "Timeout []"
+stack | React: lazy part that measures itself | differs | "160 [] []" | "Timeout []"
+stack | Alpine: menu and model | differs | "Grace [] []" | "Other []"
+stack | Alpine: click outside | differs | "[] []" | "Other []"
+stack | Alpine: closed menu | same | "Timeout []" | "Timeout []"

@@ -23,6 +23,18 @@ async fn both_engines_pass_the_scenarios() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The same engine on a browser that something else started.
+#[cfg(feature = "direct-websocket")]
+#[tokio::test]
+async fn the_scenarios_pass_over_a_websocket() {
+    let server = Server::start(1);
+    for name in scenarios::NAMES {
+        let tab = Tab::open(Engine::DirectCdp, &server.url, Limits::default()).await;
+        scenarios::run(name, &tab).await.unwrap();
+        tab.close().await;
+    }
+}
+
 /// Every case ends the same on both engines, but for the ones that `DIFFERENT` lists.
 /// `ENGINES_PRINT=1` with `--nocapture` prints them all, and `ENGINES_ONLY=role` runs those whose name
 /// contains it.
@@ -152,7 +164,7 @@ async fn both_engines_take_a_time_zone_and_a_proxy() {
     let read = "[document.body.innerText, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getHours()]";
     let local = "http://127.0.0.1:8099/local";
 
-    let browser = engines::playwright().await;
+    let browser = engines::playwright(Engine::Playwright).await;
     let options = BrowserContextOptions::builder()
         .timezone_id("Asia/Tokyo".into())
         .proxy(ProxySettings::new(address.clone()).bypass("<-loopback>"))
@@ -394,6 +406,128 @@ async fn repeat_a_case() {
             *counts.entry(outcome).or_insert(0) += 1;
         }
         println!("{}: {counts:?}", engine.name());
+    }
+}
+
+/// How another browser does: `ENGINES_OTHER=direct-cdp` with the command that `ENGINES_CDP` or
+/// `ENGINES_BAREWEB` names. Prints each scenario, and each case that ends in another way than on Chrome
+/// with the same driver. A "wrong pass" went through all its steps where Chrome stops at one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs another browser"]
+async fn another_browser() {
+    use engines::differences::{CASES, run};
+    use engines::more;
+    use futures_util::{FutureExt as _, StreamExt as _};
+
+    let wanted = std::env::var("ENGINES_OTHER").expect("the name of an engine");
+    let mut every = Engine::ALL.into_iter().chain(Engine::OTHERS);
+    let other = every.find(|engine| engine.name() == wanted).unwrap();
+    let chrome = if other == Engine::PlaywrightCdp {
+        Engine::Playwright
+    } else {
+        Engine::Direct
+    };
+    let server = &Server::start(4);
+    // Says which browsers these are, so that no engine is compared with itself.
+    for engine in [chrome, other] {
+        let tab = Tab::open(engine, &server.url, Limits::default()).await;
+        tab.goto("/about").await.unwrap();
+        println!(
+            "{} | {}",
+            engine.name(),
+            tab.script("navigator.userAgent").await.unwrap()
+        );
+        tab.close().await;
+    }
+    // `ENGINES_STACK_ONLY=1` skips the scenarios and the cases.
+    let is_whole = std::env::var_os("ENGINES_STACK_ONLY").is_none();
+    let (names, cases) = if is_whole {
+        (&scenarios::NAMES[..], CASES.iter().chain(more::CASES))
+    } else {
+        (&[][..], [].iter().chain(&[]))
+    };
+    let mut passed = 0;
+    for name in names {
+        let result = std::panic::AssertUnwindSafe(async {
+            let tab = Tab::open(other, &server.url, Limits::default()).await;
+            let result = scenarios::run(name, &tab).await;
+            tab.close().await;
+            result
+        });
+        let result = match result.catch_unwind().await {
+            Ok(Ok(())) => {
+                passed += 1;
+                "passes".to_owned()
+            }
+            Ok(Err(failure)) => format!("fails: {failure:?}"),
+            Err(_) => "fails: a value isn't the expected one, see above".to_owned(),
+        };
+        println!("scenario | {name} | {result}");
+    }
+    println!("{passed} of {} scenarios pass", names.len());
+
+    let outcomes: Vec<_> = futures_util::stream::iter(cases)
+        .map(|case| async move {
+            let expected = run(chrome, server, case).await;
+            (case.0, expected, run(other, server, case).await)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    let shared = [
+        more::contexts_share(chrome, server).await,
+        more::contexts_share(other, server).await,
+    ];
+    println!("what a second context sees | {} | {}", shared[0], shared[1]);
+    let stops = |outcome: &str| {
+        let steps = outcome.split('[').next().unwrap();
+        [
+            "Timeout",
+            "Assertion",
+            "Strict",
+            "Selector",
+            "Element",
+            "Navigation",
+            "Script",
+            "Other",
+        ]
+        .iter()
+        .any(|kind| steps.split(' ').any(|word| word == *kind))
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    for (name, expected, outcome) in &outcomes {
+        let kind = match (stops(expected), stops(outcome)) {
+            _ if expected == outcome => "same",
+            (true, false) => "wrong pass",
+            (false, true) => "wrong failure",
+            _ => "differs",
+        };
+        *counts.entry(kind).or_insert(0) += 1;
+        if kind != "same" {
+            println!("{kind} | {name} | {expected} | {outcome}");
+        }
+    }
+    let refused = outcomes
+        .iter()
+        .filter(|(_, expected, _)| stops(expected))
+        .count();
+    println!(
+        "{} cases, {refused} that Chrome stops: {counts:?}",
+        outcomes.len()
+    );
+
+    // `npm ci && npm run build && npm run serve` in tests/fixtures/stack, at this address.
+    if let Ok(url) = std::env::var("ENGINES_STACK") {
+        for (name, path, steps) in more::STACK {
+            let expected = more::stack(chrome, &url, path, steps).await;
+            let outcome = more::stack(other, &url, path, steps).await;
+            let same = if expected == outcome {
+                "same"
+            } else {
+                "differs"
+            };
+            println!("stack | {name} | {same} | {expected:?} | {outcome:?}");
+        }
     }
 }
 

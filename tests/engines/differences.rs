@@ -1,7 +1,7 @@
 //! Pages that make a step wait, fail or land elsewhere, and what each engine does with them.
 use std::time::Duration;
 
-use super::{Engine, Limits, Server, Step, Tab};
+use super::{Engine, Kind, Limits, Server, Step, Tab};
 
 pub const LIMITS: Limits = Limits {
     action: Duration::from_millis(1000),
@@ -734,13 +734,29 @@ pub const RACES: &[&str] = &[
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
-    let tab = Tab::open(engine, &server.url, LIMITS).await;
-    let mut seen = Vec::new();
     // The other name of this machine is another site.
     let far = server.url.replace("127.0.0.1", "localhost");
     let page = page.replace("@FAR@", &far);
+    let page = format!("{LOG}{page}");
+    let mut tab = Tab::open(engine, &server.url, LIMITS).await;
+    let mut opened = tab.html(&page).await;
+    // A busy machine can take longer than the limit, which is for the steps: open it once more.
+    if opened
+        .as_ref()
+        .is_err_and(|failure| failure.kind == Kind::Timeout)
+    {
+        tab.close().await;
+        tab = Tab::open(engine, &server.url, LIMITS).await;
+        opened = tab.html(&page).await;
+    }
+    follow(engine, tab, opened, steps).await
+}
+
+/// Takes the steps in a tab whose first page is open, or failed to.
+pub async fn follow(engine: Engine, tab: Tab, opened: Step, steps: &str) -> String {
+    let mut seen = Vec::new();
     // No step ran then, so it isn't how one ended.
-    if let Err(failure) = tab.html(&format!("{LOG}{page}")).await {
+    if let Err(failure) = opened {
         tab.close().await;
         return format!("no page: {:?}", failure.kind);
     }
@@ -781,6 +797,7 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
                 "read-checked" => seen.push(tab.is_checked(target).await?.to_string()),
                 "script" => seen.push(tab.script(target).await?.to_string()),
                 "url" => seen.push(tab.url()),
+                "page-errors" => seen.push(format!("{:?}", tab.page_errors())),
                 "tree" => seen.push(tab.tree().await?),
                 // The elements that match, in order.
                 "ids" => {

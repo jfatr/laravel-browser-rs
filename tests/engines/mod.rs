@@ -1,10 +1,12 @@
-//! One set of steps over both engines, so that a scenario runs the same on each.
+//! One set of steps over every engine, so that a scenario runs the same on each.
 #![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
+pub mod bareweb;
 pub mod contents;
 pub mod dialogs;
 pub mod differences;
 pub mod frames;
+pub mod more;
 pub mod operations;
 pub mod popups;
 pub mod regressions;
@@ -19,7 +21,7 @@ use std::cell::{OnceCell, RefCell};
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use laravel_browser::direct;
@@ -189,6 +191,12 @@ pub enum Engine {
     Direct,
     /// The direct engine, without waiting two frames for a click's element to stay in place.
     DirectUnsteady,
+    /// The crate's engine on the browser that `ENGINES_CDP` starts: see [`endpoint`].
+    PlaywrightCdp,
+    /// The direct engine on that browser.
+    DirectCdp,
+    /// bareweb, which has a protocol of its own.
+    Bareweb,
 }
 
 impl Engine {
@@ -199,17 +207,23 @@ impl Engine {
         Self::DirectUnsteady,
     ];
 
+    /// Those that need another browser, which nothing here installs.
+    pub const OTHERS: [Self; 3] = [Self::PlaywrightCdp, Self::DirectCdp, Self::Bareweb];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Playwright => "playwright",
             Self::PlaywrightPageWaits => "playwright-page-waits",
             Self::Direct => "direct",
             Self::DirectUnsteady => "direct-unsteady",
+            Self::PlaywrightCdp => "playwright-cdp",
+            Self::DirectCdp => "direct-cdp",
+            Self::Bareweb => "bareweb",
         }
     }
 
     pub const fn is_direct(self) -> bool {
-        matches!(self, Self::Direct | Self::DirectUnsteady)
+        matches!(self, Self::Direct | Self::DirectUnsteady | Self::DirectCdp)
     }
 }
 
@@ -235,6 +249,7 @@ enum Driver {
         waits_in_page: bool,
     },
     Direct(direct::Context),
+    Bareweb(bareweb::Bareweb),
 }
 
 /// The tab of one test, in a context of its own.
@@ -252,7 +267,12 @@ pub struct Tab {
 
 /// Runs a Playwright call where the crate runs it, and times the step.
 macro_rules! step {
-    ($self:ident, $name:literal, |$page:ident| $playwright:expr, |$tab:ident| $direct:expr) => {{
+    ($self:ident, $name:literal, |$page:ident| $playwright:expr, |$tab:ident| $direct:expr) => {
+        step!($self, $name, |$page| $playwright, |$tab| $direct, |$tab| {
+            $direct
+        })
+    };
+    ($self:ident, $name:literal, |$page:ident| $playwright:expr, |$tab:ident| $direct:expr, |$bareweb:pat_param| $other:expr) => {{
         let started = Instant::now();
         let result: Step<_> = match &*$self.driver {
             Driver::Playwright { page, .. } => {
@@ -263,6 +283,7 @@ macro_rules! step {
                 let $tab = context.page();
                 $direct
             }
+            Driver::Bareweb($bareweb) => $other,
         };
         $self.steps.borrow_mut().push(($name, started.elapsed()));
         result
@@ -328,16 +349,17 @@ impl Tab {
             let mut options = direct::ContextOptions::default();
             options.timeout = limits.action;
             options.assertion_timeout = limits.assertion;
-            options.steady = engine == Engine::Direct;
+            options.steady = engine != Engine::DirectUnsteady;
             Driver::Direct(
-                direct::Browser::shared()
-                    .unwrap()
+                direct_browser(engine)
                     .context_with(base, options)
                     .await
                     .unwrap(),
             )
+        } else if engine == Engine::Bareweb {
+            Driver::Bareweb(bareweb::Bareweb::start(limits))
         } else {
-            let browser = playwright().await;
+            let browser = playwright(engine).await;
             let (context, page) = laravel_browser::run(async move {
                 let context = browser.new_context().await?;
                 let page = context.new_page().await?;
@@ -599,7 +621,8 @@ impl Tab {
                     .mode(pw::protocol::AriaSnapshotMode::Ai);
                 Ok(page.locator("body").aria_snapshot(options).await?)
             },
-            |tab| Ok(tab.tree().await?)
+            |tab| Ok(tab.tree().await?),
+            |_| bareweb::unsupported("the tree of a page")
         );
         let refs = laravel_browser::Regex::new(r"\[ref=e\d+\]").unwrap();
         Ok(refs.replace_all(&tree?, "[ref]").into_owned())
@@ -1146,7 +1169,8 @@ impl Tab {
                     "picture" => fingerprint(&tab.still_screenshot(target == "full").await?),
                     _ => panic!("no step {verb}"),
                 })
-            }
+            },
+            |_| bareweb::unsupported(verb)
         )
     }
 
@@ -1215,6 +1239,7 @@ impl Tab {
                     .map(|cookie| (cookie.name, cookie.value))
                     .collect::<Vec<_>>()
             }
+            Driver::Bareweb(tab) => tab.cookies().await?,
             Driver::Direct(context) => context
                 .cookies()
                 .await?
@@ -1238,6 +1263,7 @@ impl Tab {
                 .await?
             }
             Driver::Direct(context) => sessions::direct(context, verb, &target, &base).await?,
+            Driver::Bareweb(_) => bareweb::unsupported(verb)?,
         };
         Ok(read.replace(&self.base, "@"))
     }
@@ -1246,6 +1272,7 @@ impl Tab {
         match &*self.driver {
             Driver::Playwright { page, .. } => page.url(),
             Driver::Direct(context) => context.page().url(),
+            Driver::Bareweb(tab) => tab.url(),
         }
         .replace(&self.base, "")
     }
@@ -1258,6 +1285,7 @@ impl Tab {
                 .iter()
                 .map(|entry| (entry.type_().to_owned(), entry.text().to_owned()))
                 .collect(),
+            Driver::Bareweb(tab) => tab.console_messages(),
             Driver::Direct(context) => context
                 .page()
                 .console_messages()
@@ -1282,6 +1310,7 @@ impl Tab {
                 .into_iter()
                 .map(|error| first(error.to_string()))
                 .collect(),
+            Driver::Bareweb(tab) => tab.page_errors().into_iter().map(first).collect(),
             Driver::Direct(context) => context
                 .page()
                 .page_errors()
@@ -1290,6 +1319,62 @@ impl Tab {
                 .collect(),
         }
     }
+}
+
+/// The browser of the direct engine: the process's own Chrome, or the one behind [`endpoint`].
+pub fn direct_browser(engine: Engine) -> direct::Browser {
+    #[cfg(feature = "direct-websocket")]
+    if engine == Engine::DirectCdp {
+        static CONNECTED: OnceLock<direct::Browser> = OnceLock::new();
+        return CONNECTED
+            .get_or_init(|| direct::Browser::connect(endpoint()).unwrap())
+            .clone();
+    }
+    assert_ne!(
+        engine,
+        Engine::DirectCdp,
+        "needs the feature direct-websocket"
+    );
+    direct::Browser::shared().unwrap()
+}
+
+/// Where the browser that `ENGINES_CDP` starts listens: a command that prints a `ws://` address, such as
+/// `blood-browser serve --cdp --port=0`. The headless shell of the direct engine if it isn't set.
+pub fn endpoint() -> &'static str {
+    static STARTED: OnceLock<(String, Mutex<Child>)> = OnceLock::new();
+    &STARTED
+        .get_or_init(|| {
+            let command = std::env::var("ENGINES_CDP").unwrap_or_else(|_| {
+                let chrome = direct::find_chrome().unwrap();
+                format!(
+                    "{} --no-sandbox --remote-debugging-port=0",
+                    chrome.display()
+                )
+            });
+            // Its input closes with this process, however it ends, and then the browser goes too.
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "\"$@\" & read -r _; kill $!; wait", "sh"])
+                .args(command.split_whitespace())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = BufReader::new(child.stderr.take().unwrap());
+            let address = loop {
+                let mut line = String::new();
+                assert!(
+                    log.read_line(&mut line).unwrap() > 0,
+                    "it printed no address"
+                );
+                if let Some(at) = line.find("ws://") {
+                    break line[at..].trim().to_owned();
+                }
+            };
+            std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+            (address, Mutex::new(child))
+        })
+        .0
 }
 
 /// Runs each case on both engines, and fails with those that end otherwise than `different` says.
@@ -1385,14 +1470,25 @@ fn hashed(picture: &[u8]) -> String {
 
 /// The browser of the process, launched as `src/driver.rs` does: once, on first use. The variable
 /// `ENGINES_CHANNEL=chromium` runs the whole Chromium instead of the headless shell.
-pub async fn playwright() -> pw::protocol::Browser {
+pub async fn playwright(engine: Engine) -> pw::protocol::Browser {
     use tokio::sync::OnceCell;
-    static BROWSER: OnceCell<(pw::protocol::Playwright, pw::protocol::Browser)> =
-        OnceCell::const_new();
-    laravel_browser::run(async {
-        BROWSER
-            .get_or_init(|| async {
+    type Launched = OnceCell<(pw::protocol::Playwright, pw::protocol::Browser)>;
+    static CHROME: Launched = OnceCell::const_new();
+    static CONNECTED: Launched = OnceCell::const_new();
+    laravel_browser::run(async move {
+        let browser = if engine == Engine::PlaywrightCdp {
+            &CONNECTED
+        } else {
+            &CHROME
+        };
+        browser
+            .get_or_init(|| async move {
                 let playwright = pw::protocol::Playwright::launch().await.unwrap();
+                if engine == Engine::PlaywrightCdp {
+                    let browser = playwright.chromium().connect_over_cdp(endpoint(), None);
+                    let browser = browser.await.unwrap();
+                    return (playwright, browser);
+                }
                 let mut options = pw::api::LaunchOptions::new();
                 if let Ok(channel) = std::env::var("ENGINES_CHANNEL") {
                     options = options.channel(channel);

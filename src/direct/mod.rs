@@ -35,6 +35,7 @@ mod page;
 mod popups;
 mod steps;
 mod tab;
+mod transport;
 
 pub use self::chrome::{Browser, LaunchOptions, find_chrome};
 pub use self::contents::StyleTag;

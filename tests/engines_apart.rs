@@ -49,7 +49,7 @@ async fn both_engines_give_their_credentials() {
             .map(|one| credentials(one, &server.url))
             .collect();
         let url = format!("{}{path}", server.url);
-        let browser = engines::playwright().await;
+        let browser = engines::playwright(engines::Engine::Playwright).await;
         let (all, to) = (given.clone(), url.clone());
         let theirs = laravel_browser::run(async move {
             let context = browser.new_context().await.unwrap();

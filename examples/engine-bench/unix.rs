@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use engines::{Engine, Limits, Tab, scenarios};
-use laravel_browser::direct::Browser;
 use serde_json::json;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -28,6 +27,7 @@ pub fn main() {
     };
     let engine = Engine::ALL
         .into_iter()
+        .chain(Engine::OTHERS)
         .find(|engine| engine.name() == name)
         .expect("an engine's name");
     let (workers, repeats): (usize, usize) = (workers.parse().unwrap(), repeats.parse().unwrap());
@@ -45,7 +45,13 @@ pub fn main() {
     });
     let sent = commands(engine);
 
-    let tests: Vec<&str> = (0..repeats).flat_map(|_| scenarios::NAMES).collect();
+    // `ENGINES_SCENARIOS` names some of them, for an engine that can't run all.
+    let wanted = std::env::var("ENGINES_SCENARIOS").ok();
+    let names = scenarios::NAMES.into_iter().filter(|name| {
+        let listed = |wanted: &String| wanted.split(',').any(|word| word == *name);
+        wanted.as_ref().is_none_or(listed)
+    });
+    let tests: Vec<&str> = (0..repeats).flat_map(|_| names.clone()).collect();
     let next = AtomicUsize::new(0);
     let results: Mutex<BTreeMap<&str, Vec<f64>>> = Mutex::default();
     let surplus = Mutex::new(Vec::new());
@@ -136,7 +142,7 @@ pub fn main() {
 /// How many DevTools commands the direct engine sent.
 fn commands(engine: Engine) -> u64 {
     if engine.is_direct() {
-        Browser::shared().unwrap().commands_sent()
+        engines::direct_browser(engine).commands_sent()
     } else {
         0
     }

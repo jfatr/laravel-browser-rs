@@ -2,7 +2,8 @@
 
 `laravel_browser::direct` (feature `direct-chrome`) starts Chrome with `--remote-debugging-pipe` and
 speaks the DevTools protocol from the test process, without Node. These are its figures against the
-crate's Playwright engine. [COVERAGE.md](COVERAGE.md) lists what it can't do.
+crate's Playwright engine. [COVERAGE.md](COVERAGE.md) lists what it can't do and
+[OTHER-BROWSERS.md](OTHER-BROWSERS.md) tries two browsers that aren't Chrome.
 
 ## Setup
 

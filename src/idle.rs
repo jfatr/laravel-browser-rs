@@ -301,6 +301,11 @@ mod tests {
             let (watcher, in_use) = self.watcher(timeout).await;
             watcher.launch(&shell(script)).unwrap();
             eventually("the script didn't start", || self.log().contains("ready")).await;
+            // The script may say so before the watcher has written down its process.
+            eventually("the script has no process", || {
+                self.marker().is_some_and(|marker| !marker[0].is_empty())
+            })
+            .await;
             in_use
         }
 

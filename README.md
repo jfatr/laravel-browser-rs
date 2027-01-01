@@ -150,6 +150,7 @@ or output layouts.
 The `direct-chrome` feature adds `laravel_browser::direct`, an engine that starts Chrome and drives it over a
 pipe, without Node. It is faster and covers less, and nothing uses it unless you call it. See
 [its figures](benches/engines/README.md) and [what it covers](benches/engines/COVERAGE.md).
+With `direct-websocket`, `Browser::connect` uses a browser that runs already, at its `ws://` address.
 
 A step that opens a dialog can answer it and read its message. Without an answer, dialogs are dismissed:
 

@@ -25,10 +25,13 @@ thiserror = "2"
 serde_json = "1"
 regex = "1"
 base64 = { version = "0.23", optional = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 
 [features]
 # An experimental engine that drives Chrome without Playwright, next to it: `laravel_browser::direct`.
 direct-chrome = ["dep:base64"]
+# The same engine on a browser that runs already, over a WebSocket.
+direct-websocket = ["direct-chrome", "dep:tungstenite"]
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite", "database-postgres"] }
