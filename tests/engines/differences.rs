@@ -1,7 +1,7 @@
 //! Pages that make a step wait, fail or land elsewhere, and what each engine does with them.
 use std::time::Duration;
 
-use super::{Engine, Limits, Server, Step, Tab};
+use super::{Engine, Kind, Limits, Server, Step, Tab};
 
 pub const LIMITS: Limits = Limits {
     action: Duration::from_millis(1000),
@@ -736,9 +736,19 @@ pub const RACES: &[&str] = &[
 
 /// What a case left: what its steps read, the failure if any, and the events that reached the page.
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
-    let tab = Tab::open(engine, &server.url, LIMITS).await;
-    let result = tab.html(&format!("{LOG}{page}")).await;
-    follow(engine, tab, result, steps).await
+    let page = format!("{LOG}{page}");
+    let mut tab = Tab::open(engine, &server.url, LIMITS).await;
+    let mut opened = tab.html(&page).await;
+    // A busy machine can take longer than the limit, which is for the steps: open it once more.
+    if opened
+        .as_ref()
+        .is_err_and(|failure| failure.kind == Kind::Timeout)
+    {
+        tab.close().await;
+        tab = Tab::open(engine, &server.url, LIMITS).await;
+        opened = tab.html(&page).await;
+    }
+    follow(engine, tab, opened, steps).await
 }
 
 /// Takes the steps in a tab whose first page is open, or failed to.
