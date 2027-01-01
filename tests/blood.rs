@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use engines::differences::{self, Case, run};
 use engines::{
-    Engine, Limits, Server, Tab, guards, more, operations, regressions, scenarios, selectors,
-    sessions, steps, trees, uploads,
+    Engine, Limits, Server, Tab, contents, dialogs, frames, guards, more, operations, popups,
+    regressions, scenarios, selectors, sessions, steps, trees, uploads,
 };
 use futures_util::StreamExt as _;
 
@@ -48,7 +48,7 @@ fn stops(outcome: &str) -> bool {
 
 /// The cases of every other test, and the ones of what the engine does on Blood Browser alone.
 fn cases() -> impl Iterator<Item = Case> {
-    let sets: [&[Case]; 9] = [
+    let sets: [&[Case]; 12] = [
         guards::CASES,
         differences::CASES,
         more::CASES,
@@ -58,6 +58,9 @@ fn cases() -> impl Iterator<Item = Case> {
         sessions::CASES,
         operations::CASES,
         trees::CASES,
+        dialogs::CASES,
+        contents::CASES,
+        frames::CASES,
     ];
     let known = regressions::CASES.iter();
     let known = known.map(|(name, page, steps, ..)| (*name, *page, *steps));
@@ -134,7 +137,7 @@ async fn blood_passes_nothing_that_chrome_stops() {
 #[ignore = "needs Blood Browser"]
 async fn what_it_cannot_tell_is_refused() {
     let server = Server::start(1);
-    for case in guards::REFUSED {
+    for case in guards::REFUSED.iter().chain(&popups::CASES[1..2]) {
         let chrome = run(Engine::Direct, &server, case).await;
         assert!(!stops(&chrome), "{} on Chrome: {chrome}", case.0);
         let blood = run(Engine::Blood, &server, case).await;

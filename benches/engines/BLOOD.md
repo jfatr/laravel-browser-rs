@@ -44,6 +44,8 @@ engine makes up for:
 | A text longer than `maxlength` leaves the field empty | Fills what fits, and fails with letters beyond ASCII |
 | A sign or a point typed into a number field deletes what it had | Fails. `fill` works |
 | Says that it can compile any script, so statements are taken for an expression | Tries by itself |
+| Tells of no document that a step writes, so `set_content` failed | Asks the document itself |
+| Names no window for some of the tabs that a page opens, nor the size that it asks for | `Page::popup` fails |
 | Meta edits as Control does, on Linux too | Fails, but on macOS |
 | Has no command to clear the service workers of an origin, so no session could be restored | Unregisters those of the current page with a script. Those of other origins that the tab showed may stay |
 
@@ -59,6 +61,8 @@ These differences stay. None lets a wrong test pass in the cases, but one that l
 - `autofocus` comes some milliseconds after `load`.
 - A `mousemove` that the engine stopped, because something covered the element, isn't sent again when the pointer
   stays where it is.
+- A frame isn't scrolled into the window for a step inside of it, so a click on what lies beyond the window runs out of time.
+  So does one in a frame that went to another site, and staying in a page that asks before it is left.
 - A hover on a page that takes 700 ms to handle a `mousemove` runs out of a limit of one second.
 
 Shadow roots, dialogs on top, a shape that opens while the click waits and the rest of what the engine does are in

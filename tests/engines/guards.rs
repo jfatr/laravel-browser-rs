@@ -147,6 +147,32 @@ pub const CASES: &[Case] = &[
         "<input id=f type=number>",
         "type #f|125\nread-value #f\nfill #f|-1.5\nread-value #f",
     ),
+    // --- Documents that a step writes, and frames ---
+    (
+        "written: enter",
+        "",
+        "set-content <form action=/about><input id=f><input></form>\nkeys #f|Enter\npath /about",
+    ),
+    (
+        "written: clip",
+        "",
+        "set-content <button id=b style='clip-path:inset(50%)'>A</button>\nclick #b",
+    ),
+    (
+        "frame: enter",
+        "<iframe srcdoc=\"<form action=/about><input id=f><input></form>\"></iframe>",
+        "keys iframe >> internal:control=enter-frame >> #f|Enter\nhidden iframe >> internal:control=enter-frame >> h1\nvisible iframe >> internal:control=enter-frame >> #f",
+    ),
+    (
+        "frame: clip inside of it",
+        "<iframe srcdoc=\"<button id=b style='clip-path:inset(50%)'>A</button>\"></iframe>",
+        "click iframe >> internal:control=enter-frame >> #b",
+    ),
+    (
+        "frame: clip around it",
+        "<div style='clip-path:inset(100%)'><iframe srcdoc='<button id=b>A</button>'></iframe></div>",
+        "click iframe >> internal:control=enter-frame >> #b",
+    ),
     // --- A page that doesn't load ---
     (
         "gone: the text of the page before",

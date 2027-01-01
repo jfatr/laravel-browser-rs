@@ -122,7 +122,8 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
   time in a debug build, and can come out of order. Here they come on the same pipe before the answer: 0 of 200.
 - When an element is covered as the pointer reaches it, both fail, but with Playwright the page's own listeners
   can see the stray click. When it is replaced all the time, they saw two clicks in 11 of 100 runs, and one here.
-- Frames fail here with an error.
+- Two frames that match are an error here, where Playwright counts in the first one. A click in a frame waits until the
+  frame is still too, so it fails in one that never stops moving, where Playwright clicks.
 
 - Selectors: `selectors.cjs` reads random ones on random pages with Playwright's own script and with ours. 2,710,800
   selectors, of which 332,410 match something, and the role, name and states of 275,196 elements: no difference. The
@@ -131,7 +132,7 @@ but the ones that `DIFFERENT` and `RACES` list with their reason. The ones worth
 ## Run it
 
 ```shell
-cargo test --features direct-chrome --test engines --test direct_chrome
+cargo test --features direct-chrome --test engines --test engines_apart --test direct_chrome
 node benches/engines/selectors.cjs <folder of playwright-core>
 cargo build --release --features direct-chrome --example engine-bench
 python3 benches/engines/measure.py --output figures.json   # Linux, as root for its cgroup

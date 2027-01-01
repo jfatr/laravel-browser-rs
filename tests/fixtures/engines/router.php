@@ -99,6 +99,25 @@ switch ($path) {
     case '/headers':
         echo '<p id="log">'.$text(($_SERVER['HTTP_X_ROLE'] ?? 'none').' '.($_SERVER['HTTP_X_OTHER'] ?? 'none').' '.($_SERVER['HTTP_COOKIE'] ?? 'no cookies')).'</p>';
         break;
+    case '/private':
+        // What the scenario says is right: `user:password`.
+        $given = ($_SERVER['PHP_AUTH_USER'] ?? '-').':'.($_SERVER['PHP_AUTH_PW'] ?? '-');
+        if ($given !== ($_GET['is'] ?? '')) {
+            header('WWW-Authenticate: Basic realm="'.$path.'"', true, 401);
+            $page('Private', '<p id="log">refused '.$text($given).'</p>');
+            break;
+        }
+        $page('Private', '<p id="log">'.$text($given).'</p>');
+        break;
+    case '/hides.css':
+        usleep((int) ($_GET['ms'] ?? 0) * 1000);
+        header('Content-Type: text/css');
+        echo '#a { display: none }';
+        break;
+    case '/no-style':
+        header("Content-Security-Policy: style-src 'none'");
+        $page('No style', '<p id="log">as it was</p>');
+        break;
     case '/no-eval':
         header("Content-Security-Policy: script-src 'unsafe-inline'");
         $page('No eval', <<<'HTML'

@@ -98,7 +98,6 @@ __direct.guards ??= (() => {
     roots.add(root);
     root.addEventListener('submit', onSubmit, { capture: true });
   };
-  watch(window);
   const onKey = (event) => {
     if (!event.isTrusted) return;
     if (event.key !== 'Enter' || event.type === 'keyup') {
@@ -109,10 +108,16 @@ __direct.guards ??= (() => {
     if (origin.getRootNode?.() instanceof ShadowRoot) watch(origin.getRootNode());
     enter = { origin, events: event.type === 'keydown' ? [event] : [...(enter?.events ?? []), event] };
   };
-  for (const type of ['keydown', 'keypress', 'keyup']) addEventListener(type, onKey, { capture: true });
+  const listen = () => {
+    addEventListener('submit', onSubmit, { capture: true });
+    for (const type of ['keydown', 'keypress', 'keyup']) addEventListener(type, onKey, { capture: true });
+  };
+  listen();
 
   return {
     cut,
+    // Again, in a document that took the listeners of its window away.
+    watch: listen,
     // A field takes nothing of a text beyond its `maxlength`, where Chrome takes what fits.
     fits: (control, value) => {
       const isLimited = control.localName === 'textarea' || (isText(control) && control.type !== 'number');

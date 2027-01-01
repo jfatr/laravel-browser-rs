@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -42,6 +43,106 @@ pub struct ContextOptions {
     pub geolocation: Option<(f64, f64)>,
     /// What every page can do without asking, in Chrome's words, such as `geolocation`.
     pub permissions: Vec<String>,
+    /// The names and passwords for the servers that ask for them with a 401: the first ones that are for the
+    /// origin of the request, or for any. Every request takes a round trip more then.
+    pub http_credentials: Vec<HttpCredentials>,
+}
+
+/// A name and a password for HTTP authentication.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HttpCredentials {
+    /// The name.
+    pub username: String,
+    /// The password.
+    pub password: String,
+    /// The only origin that gets them, such as `https://example.org`, or any without it.
+    pub origin: Option<String>,
+}
+
+impl HttpCredentials {
+    /// Credentials for every server that asks.
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            origin: None,
+        }
+    }
+
+    /// The same with its origin as Chrome writes it. Another word would never be the origin of a request, and
+    /// the page would be a refusal without a reason.
+    fn checked(&self) -> Result<Self, Error> {
+        let Some(given) = &self.origin else {
+            return Ok(self.clone());
+        };
+        let origin = written_origin(given).ok_or_else(|| {
+            Error::Navigation(format!(
+                "the credentials are for `{given}`, which isn't an origin such as https://example.org"
+            ))
+        })?;
+        Ok(Self {
+            origin: Some(origin),
+            ..self.clone()
+        })
+    }
+}
+
+/// An origin as Chrome writes it, or none for what it would write otherwise or refuse: a part of an IPv4 address, or
+/// letters beyond ASCII. This module has no crate to read a URL: see its doc.
+fn written_origin(given: &str) -> Option<String> {
+    let given = given.to_ascii_lowercase();
+    let (scheme, place) = given
+        .strip_suffix('/')
+        .unwrap_or(&given)
+        .split_once("://")?;
+    let own = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (host, rest) = if let Some(inside) = place.strip_prefix('[') {
+        let (address, rest) = inside.split_once(']')?;
+        let address: Ipv6Addr = address.parse().ok()?;
+        if address.to_ipv4_mapped().is_some() {
+            return None;
+        }
+        (format!("[{address}]"), rest)
+    } else {
+        let (host, rest) = place.split_at(place.find(':').unwrap_or(place.len()));
+        let is_letter = |one: u8| one.is_ascii_alphanumeric() || b".-_".contains(&one);
+        if host.is_empty() || !host.bytes().all(is_letter) {
+            return None;
+        }
+        let last = host.strip_suffix('.').unwrap_or(host).rsplit('.').next()?;
+        let is_number = last.bytes().all(|one| one.is_ascii_digit())
+            || (last.strip_prefix("0x"))
+                .is_some_and(|rest| rest.bytes().all(|one| one.is_ascii_hexdigit()));
+        if is_number && host.parse::<Ipv4Addr>().is_err() {
+            return None;
+        }
+        (host.to_owned(), rest)
+    };
+    if rest.is_empty() {
+        return Some(format!("{scheme}://{host}"));
+    }
+    let port = (rest.strip_prefix(':')).filter(|port| port.bytes().all(|one| one.is_ascii_digit()));
+    let port: u16 = port?.parse().ok()?;
+    Some(if port == own {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    })
+}
+
+/// Without the password, which would end in the output of a test.
+impl std::fmt::Debug for HttpCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpCredentials")
+            .field("username", &self.username)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The device of a [`Context`].
@@ -144,6 +245,7 @@ impl Default for ContextOptions {
             user_agent: None,
             geolocation: None,
             permissions: Vec::new(),
+            http_credentials: Vec::new(),
         }
     }
 }
@@ -198,6 +300,10 @@ impl ContextOptions {
                 "Emulation.setEmulatedMedia",
                 json!({ "media": "", "features": features }),
             ));
+        }
+        if !self.http_credentials.is_empty() {
+            // The driver lets each request go on: see `Chrome::receive`.
+            commands.push(("Fetch.enable", json!({ "handleAuthRequests": true })));
         }
         commands
     }
@@ -357,6 +463,9 @@ impl Context {
         base_url: &str,
         options: ContextOptions,
     ) -> Result<Self, Error> {
+        let credentials = (options.http_credentials.iter())
+            .map(HttpCredentials::checked)
+            .collect::<Result<_, _>>()?;
         let chrome = Arc::clone(&browser.chrome);
         let created = chrome
             .make(
@@ -383,39 +492,20 @@ impl Context {
         let target = open_tab(&chrome, &isolated.id).await?;
         let session = attach(&chrome, &target).await?;
         let tab = Arc::new(Tab::new(&target, chrome.is_blood));
+        tab.state().credentials = credentials;
+        tab.family.add(&session, &tab);
         chrome.add_tab(&session, Arc::clone(&tab));
-        let families = json!({ "fontFamilies": fonts() });
-        tab.state().keep(Setting {
+        tab.state().keep(Arc::new(Setting {
             method: "Page.setFontFamilies",
-            params: families.clone(),
-        });
+            params: json!({ "fontFamilies": fonts() }),
+        }));
 
         let window = chrome
             .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
             .await?;
         let window = window["windowId"].clone();
-        let device = options.device.clone().unwrap_or_default();
-        let [bounds, metrics] = page::size(&window, options.viewport, &device);
-        let set_up = [
-            ("Page.enable", json!({})),
-            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
-            ("Runtime.enable", json!({})),
-            ("Log.enable", json!({})),
-            ("Target.setAutoAttach", children()),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                // Not in the empty document, which few tests use: see `Page::world`.
-                json!({ "source": chrome.script(), "worldName": WORLD }),
-            ),
-            ("Page.setFontFamilies", families),
-            (
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            ),
-            bounds,
-            metrics,
-        ]
-        .map(|(method, params)| chrome.send(Some(&session), method, params));
+        let set_up = set_up_commands(chrome.script(), &window, &options)
+            .map(|(method, params)| chrome.send(Some(&session), method, params));
         for done in set_up {
             done.await?;
         }
@@ -426,10 +516,10 @@ impl Context {
         }
         for (method, params) in commands {
             let kept = params.clone();
-            tab.state().keep(Setting {
+            tab.state().keep(Arc::new(Setting {
                 method,
                 params: kept,
-            });
+            }));
             chrome.send(Some(&session), method, params).await?;
         }
         if !options.permissions.is_empty() {
@@ -455,14 +545,12 @@ impl Context {
     /// Close the tab and forget the cookies and the storage now, whoever still has the context. Every later step
     /// is an [`Error::Closed`].
     pub fn close(&self) {
-        self.chrome().remove_tab(self.page.session());
         self.page.closed();
         self.isolated.dispose();
     }
 
     /// The same, and wait until the browser did it. After that the page asks nothing more of its server.
     pub async fn close_and_wait(self) -> Result<(), Error> {
-        self.chrome().remove_tab(self.page.session());
         self.page.closed();
         self.isolated.disposed().await
     }
@@ -480,7 +568,42 @@ impl Context {
     /// Run `script` in each later document of the context, before its own scripts. It runs after the ones
     /// that [`Page::add_init_script`] added earlier, where Playwright runs the context's first.
     pub async fn add_init_script(&self, script: &str) -> Result<(), Error> {
-        self.page.add_init_script(script).await
+        let setting = Arc::new(Setting {
+            method: "Page.addScriptToEvaluateOnNewDocument",
+            params: json!({ "source": script }),
+        });
+        let limit = self.page.timeout();
+        tokio::time::timeout(limit + page::MARGIN, self.set_everywhere(&setting))
+            .await
+            .map_err(|_| page::late(setting.method, limit))?
+    }
+
+    /// Set something once in each tab. One that opens meanwhile has the settings that its opener kept by then, and
+    /// is there to be found if those were without this one.
+    async fn set_everywhere(&self, setting: &Arc<Setting>) -> Result<(), Error> {
+        let own = self.page.tab();
+        let lacks = |tab: &Tab| {
+            let state = tab.state();
+            !(state.settings.iter()).any(|kept| Arc::ptr_eq(kept, setting))
+        };
+        let mut is_set = false;
+        loop {
+            let tabs = own.family.tabs().into_iter();
+            let Some((session, tab)) = tabs.into_iter().find(|(_, tab)| lacks(tab)) else {
+                break;
+            };
+            let set = match tab.check() {
+                Ok(()) => tab.answered(self.chrome().set(&session, &tab, setting).await),
+                closed => closed,
+            };
+            match set {
+                Ok(()) => is_set = true,
+                // For a tab that it opened and that isn't in the list yet.
+                Err(Error::Closed(_)) => tab.state().keep(Arc::clone(setting)),
+                failed => return failed,
+            }
+        }
+        if is_set { Ok(()) } else { own.check() }
     }
 
     /// The cookies of every site.
@@ -528,7 +651,7 @@ impl Context {
     /// The cookies, and the local storage of every origin the context showed.
     pub async fn storage_state(&self) -> Result<StorageState, Error> {
         let mut state = StorageState::new(self.cookies().await?, Vec::new());
-        let origins = self.page.origins();
+        let origins = self.page.tab().family.origins();
         if origins.is_empty() {
             return Ok(state);
         }
@@ -549,8 +672,15 @@ impl Context {
     pub async fn set_storage_state(&self, state: &StorageState) -> Result<(), Error> {
         // A state that can't be written leaves the one there is.
         let cookies = self.written(&state.cookies)?;
-        self.page.clear_cache().await?;
-        if self.chrome().is_blood {
+        match self.page.clear_cache().await {
+            // The context may go on in other tabs.
+            Err(Error::Closed(_)) => {
+                let page = Blank::open(self).await?;
+                page.call("Network.clearBrowserCache", json!({})).await?;
+            }
+            cleared => cleared?,
+        }
+        if self.chrome().is_blood && !self.page.is_closed() {
             // It has no command for these, and only the tab that registered them knows of them.
             let forget = "navigator.serviceWorker?.getRegistrations().then(all => Promise.all(all.map(one => one.unregister()))).then(() => 1)";
             self.page.evaluate(forget, None).await?;
@@ -560,7 +690,7 @@ impl Context {
             self.storage("Storage.setCookies", cookies).await?;
         }
         let given = state.local_storage.iter().map(|(origin, _)| origin.clone());
-        let mut origins = self.page.origins();
+        let mut origins = self.page.tab().family.origins();
         origins.retain(|origin| state.local_storage.iter().all(|(given, _)| given != origin));
         origins.extend(given.clone());
         if !origins.is_empty() {
@@ -590,7 +720,7 @@ impl Context {
                 .await?;
             }
         }
-        self.page.set_origins(given.collect());
+        self.page.tab().family.set_origins(given.collect());
         Ok(())
     }
 
@@ -653,7 +783,7 @@ impl<'a> Blank<'a> {
         // From here on dropping it closes the tab.
         let mut blank = Self {
             context,
-            tab: Arc::new(Tab::new(&target, chrome.is_blood)),
+            tab: Arc::new(Tab::blank(&target)),
             target,
             session: String::new(),
         };
@@ -736,6 +866,35 @@ async fn open_tab(chrome: &Arc<Chrome>, context: &str) -> Result<String, Error> 
     Ok(text(&target, "targetId"))
 }
 
+/// What every tab gets first, whoever opened it.
+pub(super) fn set_up_commands(
+    script: &str,
+    window: &Value,
+    options: &ContextOptions,
+) -> [(&'static str, Value); 10] {
+    let device = options.device.clone().unwrap_or_default();
+    let [bounds, metrics] = page::size(window, options.viewport, &device);
+    [
+        ("Page.enable", json!({})),
+        ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+        ("Runtime.enable", json!({})),
+        ("Log.enable", json!({})),
+        ("Target.setAutoAttach", children()),
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            // Not in the empty document, which few tests use: see `Page::world`.
+            json!({ "source": script, "worldName": WORLD }),
+        ),
+        ("Page.setFontFamilies", json!({ "fontFamilies": fonts() })),
+        (
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        ),
+        bounds,
+        metrics,
+    ]
+}
+
 /// Give a session of a target.
 async fn attach(chrome: &Chrome, target: &str) -> Result<String, Error> {
     let target = json!({ "targetId": target, "flatten": true });
@@ -788,4 +947,41 @@ fn fonts() -> Value {
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_origin;
+
+    #[test]
+    fn an_origin_is_written_as_chrome_does() {
+        for (given, written) in [
+            ("http://example.org", "http://example.org"),
+            ("HTTPS://Example.org:443/", "https://example.org"),
+            ("http://example.org:443", "http://example.org:443"),
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+            ("http://[0:0::1]:8080", "http://[::1]:8080"),
+            ("http://my_app.test:080", "http://my_app.test"),
+        ] {
+            assert_eq!(written_origin(given).as_deref(), Some(written), "{given}");
+        }
+        for given in [
+            "http://127.1",
+            "http://256.1.1.1",
+            "http://010.0.0.1",
+            "http://0x7f.1",
+            "http://example.0x1",
+            "http://[::ffff:1.2.3.4]",
+            "http://[::1",
+            "http://[::1]8",
+            "http://a b",
+            "http://example.org:",
+            "http://example.org:+80",
+            "http://example.org:99999",
+            "http://example.org//",
+            "http://a.\u{f1}.org",
+        ] {
+            assert_eq!(written_origin(given), None, "{given}");
+        }
+    }
 }

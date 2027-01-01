@@ -5,7 +5,7 @@
 #[path = "engines/mod.rs"]
 mod engines;
 
-use engines::{Engine, Limits, Server, Tab, scenarios};
+use engines::{Engine, Limits, Server, Tab, compare, scenarios};
 
 #[tokio::test]
 async fn both_engines_pass_the_scenarios() {
@@ -262,56 +262,6 @@ async fn the_selector_of_a_ref_finds_its_element() -> Result<(), laravel_browser
     context.close_and_wait().await
 }
 
-async fn compare(cases: &[engines::differences::Case], different: &[(&str, &str, &str)]) {
-    use engines::differences::{RACES, run};
-    use futures_util::StreamExt as _;
-
-    let server = Server::start(4);
-    let server = &server;
-    let only = std::env::var("ENGINES_ONLY").unwrap_or_default();
-    let cases = cases.iter().filter(|(name, ..)| name.contains(&only));
-    let outcomes: Vec<_> = futures_util::stream::iter(cases)
-        .map(|case| async move {
-            let playwright = run(Engine::Playwright, server, case).await;
-            let direct = run(Engine::Direct, server, case).await;
-            if case.0 == "console after loading" {
-                return (
-                    case.0,
-                    String::new(),
-                    if direct == "2 []" {
-                        String::new()
-                    } else {
-                        direct
-                    },
-                );
-            }
-            if RACES.contains(&case.0) {
-                let steps = |outcome: String| outcome.split('[').next().unwrap().trim().to_owned();
-                return (case.0, steps(playwright), steps(direct));
-            }
-            (case.0, playwright, direct)
-        })
-        .buffered(4)
-        .collect()
-        .await;
-    let mut unexpected = Vec::new();
-    for (name, playwright, direct) in &outcomes {
-        if std::env::var_os("ENGINES_PRINT").is_some() {
-            println!("{name} | {playwright} | {direct}");
-        }
-        let known = different.iter().find(|(known, ..)| known == name);
-        let is_expected = known.map_or(playwright == direct, |(_, one, other)| {
-            playwright == one && direct == other
-        });
-        if !is_expected {
-            unexpected.push(format!(
-                "{name}: Playwright {playwright:?}, direct {direct:?}"
-            ));
-        }
-    }
-    assert!(unexpected.is_empty(), "{unexpected:#?}");
-}
-
 /// Pages on which the direct engine once passed, failed or waited otherwise than Playwright. `ENGINES_ONLY`
 /// runs those whose name contains it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -412,7 +362,10 @@ async fn an_assertion_lets_the_page_render() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "repeats one case"]
 async fn repeat_a_case() {
-    use engines::{differences, differences::run, operations, selectors, sessions, steps, uploads};
+    use engines::{
+        contents, dialogs, differences, differences::run, frames, operations, popups, selectors,
+        sessions, steps, uploads,
+    };
     use futures_util::StreamExt as _;
 
     let wanted = std::env::var("ENGINES_CASE").expect("the name of a case");
@@ -423,7 +376,11 @@ async fn repeat_a_case() {
         .chain(uploads::CASES)
         .chain(operations::CASES)
         .chain(sessions::CASES)
-        .chain(steps::CASES);
+        .chain(steps::CASES)
+        .chain(dialogs::CASES)
+        .chain(contents::CASES)
+        .chain(frames::CASES)
+        .chain(popups::CASES);
     let case = cases.find(|(name, ..)| *name == wanted).unwrap();
     let server = &Server::start(4);
     for engine in Engine::ALL {

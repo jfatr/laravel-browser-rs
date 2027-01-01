@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -214,7 +214,15 @@ async fn rebind(port: u16) -> Option<tokio::net::TcpListener> {
 
 /// The routing fingerprint of the bridge answering on `port`, if one does.
 async fn bridge_on(port: u16) -> Option<String> {
-    let response = loopback::client(Some(PROBE_TIMEOUT))
+    static PROBE: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        // Each probe must make a fresh connection to the port, which may have several listeners.
+        loopback::builder()
+            .timeout(PROBE_TIMEOUT)
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("a loopback client builds")
+    });
+    let response = PROBE
         .get(format!("http://127.0.0.1:{port}{IDENTITY_PATH}"))
         .send()
         .await

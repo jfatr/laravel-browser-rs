@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::page::ConsoleMessage;
-use super::{Error, downloads};
+use super::context::HttpCredentials;
+use super::page::{ConsoleMessage, Place};
+use super::{Error, dialogs, downloads, popups};
 
 /// The world [`page.js`](page.js) runs in.
 pub(super) const WORLD: &str = "laravel-direct";
@@ -21,8 +22,55 @@ pub(super) const ON_BLOOD: &str = concat!(include_str!("page.js"), include_str!(
 pub(super) struct Tab {
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    /// Whether every request of it gets an empty page, and its server never hears of it.
+    is_blank: bool,
     /// Held while a setting goes to the tab and to its children, so that two at once don't mix.
     pub(super) setting: tokio::sync::Mutex<()>,
+    /// What it shares with the other tabs of its context.
+    pub(super) family: Arc<Family>,
+}
+
+/// What the tabs of a context have together. A tab's state is locked before this, and never after.
+#[derive(Debug, Default)]
+pub(super) struct Family {
+    /// The origins of the documents that any frame showed, also in the tabs that closed.
+    origins: Mutex<Vec<String>>,
+    /// The context's own tab and those that [`Page::popup`](super::Page::popup) gave, with their sessions. The
+    /// browser has the open ones, and nobody the others.
+    tabs: Mutex<Vec<(String, Weak<Tab>)>>,
+}
+
+impl Family {
+    fn lock<T>(list: &Mutex<T>) -> MutexGuard<'_, T> {
+        list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn origins(&self) -> Vec<String> {
+        Self::lock(&self.origins).clone()
+    }
+
+    pub(super) fn set_origins(&self, origins: Vec<String>) {
+        *Self::lock(&self.origins) = origins;
+    }
+
+    fn show(&self, origin: String) {
+        let mut origins = Self::lock(&self.origins);
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+
+    pub(super) fn add(&self, session: &str, tab: &Arc<Tab>) {
+        let mut tabs = Self::lock(&self.tabs);
+        tabs.retain(|(_, tab)| tab.strong_count() > 0);
+        tabs.push((session.to_owned(), Arc::downgrade(tab)));
+    }
+
+    pub(super) fn tabs(&self) -> Vec<(String, Arc<Tab>)> {
+        (Self::lock(&self.tabs).iter())
+            .filter_map(|(session, tab)| Some((session.clone(), tab.upgrade()?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -56,8 +104,6 @@ pub(super) struct State {
     is_blood: bool,
     /// The loader of the navigation that began last.
     going: String,
-    /// The origins of the documents that any frame showed.
-    pub(super) origins: Vec<String>,
     /// The frames of the page, the main one too, and what each asks of the network.
     pub(super) frames: HashMap<String, Requests>,
     /// Whether the network of the page and of all its frames was quiet at once, in the documents there are.
@@ -66,14 +112,26 @@ pub(super) struct State {
     pub(super) has_far_frames: bool,
     /// The page's own world in every frame, by its number: the frame, and the name that Chrome takes.
     pub(super) worlds: HashMap<i64, (String, String)>,
+    /// The page's own world and this driver's in every frame, also of another process, by the name that Chrome takes.
+    inner: HashMap<String, World>,
     /// What the main frame's documents sent to each function of [`Page::listen`](super::Page::listen).
     pub(super) heard: Vec<(String, String)>,
     /// The downloads since a step first asked for one.
     pub(super) downloads: downloads::Downloads,
+    /// How many steps are writing the document, and how many times it was opened for one.
+    pub(super) writers: usize,
+    pub(super) written: usize,
+    /// The dialogs of the page and of its frames.
+    pub(super) dialogs: dialogs::Dialogs,
+    /// The steps that wait for the page to open a tab, and what opened for them.
+    pub(super) popups: popups::Popups,
     /// What a drag of the browser carries, once it began.
     pub(super) dragged: Option<Value>,
+    /// The credentials of the context, and the requests that got some.
+    pub(super) credentials: Vec<HttpCredentials>,
+    authenticated: HashSet<String>,
     /// What the test set in the tab, for its workers and its frames in another process.
-    pub(super) settings: Vec<Setting>,
+    pub(super) settings: Vec<Arc<Setting>>,
 }
 
 /// How long a frame asks for nothing before Playwright says that its network is idle.
@@ -90,11 +148,11 @@ pub(super) struct Requests {
     /// The frame it is in. The main one is in none.
     parent: Option<String>,
     /// Where it runs. What another session says of it is old.
-    home: Home,
+    pub(super) home: Home,
 }
 
 /// A session: of a child, or the tab's own.
-type Home = Option<String>;
+pub(super) type Home = Option<String>;
 
 impl Requests {
     fn new(parent: Option<String>, home: Home) -> Self {
@@ -144,6 +202,14 @@ impl Requests {
         }
         self.home.clone_from(home);
     }
+}
+
+/// A world of a frame, of the page or of this driver.
+#[derive(Debug)]
+struct World {
+    frame: String,
+    is_page: bool,
+    home: Home,
 }
 
 /// Who says an event: a child session of the tab, or none for the tab's own, and the frame that it is of.
@@ -254,9 +320,26 @@ impl State {
             self.frames.remove(&id);
             self.empty(&id);
         }
+        self.inner.retain(|_, world| world.home != *session);
         for frame in self.frames.values_mut() {
             frame.keep(|_, one| one != session);
         }
+    }
+
+    /// A world in the document of a frame, where the frame runs now: the page's own, or this driver's.
+    pub(super) fn world_in(&self, frame: &str, is_page: bool) -> Option<Place> {
+        let home = &self.frames.get(frame)?.home;
+        let is_it = |one: &World| one.frame == frame && one.is_page == is_page && one.home == *home;
+        let (world, _) = self.inner.iter().find(|(_, one)| is_it(one))?;
+        Some(Place {
+            session: home.clone(),
+            world: world.clone(),
+        })
+    }
+
+    /// The frame that a world is of.
+    pub(super) fn frame_of(&self, world: &str) -> Option<String> {
+        self.inner.get(world).map(|world| world.frame.clone())
     }
 
     /// Whether the frame is known and runs in another session than the one that speaks of it.
@@ -334,11 +417,33 @@ impl State {
     }
 
     /// Keep a setting, in the place of the one before it. Scripts add up.
-    pub(super) fn keep(&mut self, setting: Setting) {
+    pub(super) fn keep(&mut self, setting: Arc<Setting>) {
         if setting.method != "Page.addScriptToEvaluateOnNewDocument" {
             self.settings.retain(|kept| kept.method != setting.method);
         }
         self.settings.push(setting);
+    }
+
+    /// What to answer to a server that asks who it is. One that refuses the credentials asks again, and its
+    /// refusal is the page then. A proxy never gets those of a site.
+    pub(super) fn authenticate(&mut self, params: &Value) -> Value {
+        let id = params["requestId"].as_str().unwrap_or_default();
+        let answer = if params["authChallenge"]["source"] == "Proxy" {
+            json!({ "response": "Default" })
+        } else if self.authenticated.contains(id) {
+            json!({ "response": "CancelAuth" })
+        } else {
+            let origin = origin(params["request"]["url"].as_str().unwrap_or_default());
+            let is_for = |one: &&HttpCredentials| one.origin.is_none() || one.origin == origin;
+            match self.credentials.iter().find(is_for) {
+                Some(one) => {
+                    self.authenticated.insert(id.to_owned());
+                    json!({ "response": "ProvideCredentials", "username": one.username, "password": one.password })
+                }
+                None => json!({ "response": "Default" }),
+            }
+        };
+        json!({ "requestId": id, "authChallengeResponse": answer })
     }
 
     /// Whether the page is about to be replaced.
@@ -352,7 +457,20 @@ impl State {
         match event {
             "Runtime.executionContextCreated" => {
                 let context = &params["context"];
-                if context["auxData"]["isDefault"] == true
+                let is_page = context["auxData"]["isDefault"] == true;
+                if let Some(frame) = context["auxData"]["frameId"].as_str()
+                    && (is_page || context["name"] == WORLD)
+                {
+                    let world = World {
+                        frame: frame.to_owned(),
+                        is_page,
+                        home: source.session.clone(),
+                    };
+                    self.inner.insert(text(&context["uniqueId"]), world);
+                }
+                // A child has numbers of its own.
+                if source.session.is_none()
+                    && is_page
                     && let Some(number) = context["id"].as_i64()
                 {
                     let world = (
@@ -363,10 +481,20 @@ impl State {
                 }
             }
             "Runtime.executionContextDestroyed" => {
-                let number = params["executionContextId"].as_i64();
-                self.worlds.retain(|known, _| Some(*known) != number);
+                if let Some(world) = params["executionContextUniqueId"].as_str() {
+                    self.inner.remove(world);
+                }
+                if source.session.is_none() {
+                    let number = params["executionContextId"].as_i64();
+                    self.worlds.retain(|known, _| Some(*known) != number);
+                }
             }
-            "Runtime.executionContextsCleared" => self.worlds.clear(),
+            "Runtime.executionContextsCleared" => {
+                self.inner.retain(|_, world| world.home != source.session);
+                if source.session.is_none() {
+                    self.worlds.clear();
+                }
+            }
             "Page.frameAttached" => {
                 let parent = params["parentFrameId"].as_str().map(str::to_owned);
                 self.settle(&text(&params["frameId"]), parent, &source.session);
@@ -453,8 +581,41 @@ impl Tab {
                 ..State::default()
             }),
             changed: watch::channel(()).0,
+            is_blank: false,
             setting: tokio::sync::Mutex::default(),
+            family: Arc::default(),
         }
+    }
+
+    /// Another one of the same context.
+    pub(super) fn beside(&self, frame: &str) -> Self {
+        Self {
+            family: Arc::clone(&self.family),
+            ..Self::new(frame, self.state().is_blood)
+        }
+    }
+
+    /// One whose requests get an empty page.
+    pub(super) fn blank(frame: &str) -> Self {
+        Self {
+            is_blank: true,
+            ..Self::new(frame, false)
+        }
+    }
+
+    /// What to do with a request that Chrome holds: only a blank tab, and one with credentials, asks for that.
+    pub(super) fn paused(&self, params: &Value) -> (&'static str, Value) {
+        let id = &params["requestId"];
+        if !self.is_blank {
+            return ("Fetch.continueRequest", json!({ "requestId": id }));
+        }
+        let answer = json!({
+            "requestId": id, "responseCode": 200,
+            "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+            // <html></html>
+            "body": "PGh0bWw+PC9odG1sPg==",
+        });
+        ("Fetch.fulfillRequest", answer)
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
@@ -521,6 +682,11 @@ impl Tab {
         }
     }
 
+    /// Wake whoever waits, after something else than an event changed the state.
+    pub(super) fn notify(&self) {
+        self.changed.send_replace(());
+    }
+
     /// An error once the tab is closed.
     pub(super) fn check(&self) -> Result<(), Error> {
         match &self.state().closed {
@@ -585,17 +751,15 @@ impl Tab {
                     state.driver_world = None;
                 }
             }
-            "Runtime.executionContextsCleared" => {
+            "Runtime.executionContextsCleared" if source.session.is_none() => {
                 state.page_world = None;
                 state.driver_world = None;
             }
             "Page.frameNavigated" => {
                 let frame = &params["frame"];
                 let is_main = is_main(&frame["id"]);
-                if let Some(origin) = origin(frame["url"].as_str().unwrap_or_default())
-                    && !state.origins.contains(&origin)
-                {
-                    state.origins.push(origin);
+                if let Some(origin) = origin(frame["url"].as_str().unwrap_or_default()) {
+                    self.family.show(origin);
                 }
                 if !is_main {
                     return;
@@ -715,6 +879,16 @@ impl Tab {
             | "Network.requestWillBeSent"
             | "Network.loadingFinished" => {}
             "Network.loadingFailed" => state.fail_to_load(params),
+            // A page can write in its own document for ever, so its events only count for a step.
+            "Page.documentOpened" => {
+                if state.writers == 0 || !is_main(&params["frame"]["id"]) {
+                    return;
+                }
+                state.written += 1;
+                state.lifecycle.clear();
+            }
+            "Page.windowOpen" => state.popups.ask(params),
+            "Page.javascriptDialogClosed" => state.dialogs.close(params),
             "Input.dragIntercepted" => state.dragged = Some(params["data"].clone()),
             _ => return,
         }
@@ -724,7 +898,7 @@ impl Tab {
 }
 
 /// The origin of an HTTP(S) URL. Chrome wrote it, so its host is in lower case and has no default port.
-fn origin(url: &str) -> Option<String> {
+pub(super) fn origin(url: &str) -> Option<String> {
     let scheme = ["http://", "https://"]
         .into_iter()
         .find(|scheme| url.starts_with(scheme))?;
@@ -759,7 +933,7 @@ pub(super) fn thrown(details: &Value) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{End, Error, Source, Tab};
+    use super::{Arc, End, Error, Family, Source, Tab};
 
     /// Whoever waits may look only after the page went on, and hears how the first navigation ended.
     #[test]
@@ -861,5 +1035,17 @@ mod tests {
             tab.state().reloaded(before),
             Some(End::Nothing { .. })
         ));
+    }
+
+    /// Tabs that closed don't pile up in a context that opens many.
+    #[test]
+    fn a_family_forgets_the_tabs_that_nobody_has() {
+        let own = Arc::new(Tab::new("main", false));
+        own.family.add("main", &own);
+        for _ in 0..5 {
+            own.family.add("popup", &Arc::new(own.beside("popup")));
+        }
+        assert_eq!(own.family.tabs().len(), 1);
+        assert_eq!(Family::lock(&own.family.tabs).len(), 2);
     }
 }
