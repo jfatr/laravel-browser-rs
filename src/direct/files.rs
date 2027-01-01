@@ -1,10 +1,19 @@
 //! The files that an upload gives to a page.
+use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 
 use super::Error;
+
+/// Open a file to read it. Opening a named pipe would wait for somebody to write to it.
+pub(super) fn open(path: &Path) -> std::io::Result<File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it isn't a file"));
+    }
+    File::open(path)
+}
 
 /// A file for a page.
 #[derive(Debug)]
@@ -23,11 +32,7 @@ impl Upload {
         let failed = |error: std::io::Error| refuse(&error.to_string());
         let whole = std::path::absolute(path).map_err(failed)?;
         // Chrome takes any path, and gives the page no file when it can't read it.
-        // Opening a named pipe would wait for somebody to write to it.
-        if !std::fs::metadata(&whole).map_err(failed)?.is_file() {
-            return Err(refuse("it isn't a file"));
-        }
-        let mut file = std::fs::File::open(&whole).map_err(failed)?;
+        let mut file = open(&whole).map_err(failed)?;
         let name = path.file_name().and_then(|name| name.to_str());
         let name = name
             .ok_or_else(|| refuse("its name isn't text"))?

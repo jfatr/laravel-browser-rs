@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::Error;
 use super::chrome::Chrome;
+use super::frames::{Path, within};
 use super::page::{Deadline, Page, is_replaced, key_commands, late, string};
 use super::tab::thrown;
 
@@ -60,7 +61,9 @@ impl Page {
         .await?;
         let to = self.point_of(to, deadline).await?;
         self.tab.state().dragged = None;
-        self.act_by("watchDrag", json!({}), deadline).await?;
+        // The document that has the pointer sees it move, and a drag begin.
+        let own = json!({ "selector": within(from)? });
+        self.act_by("watchDrag", own.clone(), deadline).await?;
         let intercept = json!({ "enabled": true });
         self.ask_by("Input.setInterceptDrags", intercept, deadline)
             .await?;
@@ -69,7 +72,7 @@ impl Page {
             .await;
         let is_native = match moved {
             Ok(()) => self
-                .act_by("dragged", json!({}), deadline)
+                .act_by("dragged", own, deadline)
                 .await
                 .map(|begun| begun == true),
             Err(error) => Err(error),
@@ -104,6 +107,12 @@ impl Page {
     }
 
     async fn point_of(&self, selector: &str, deadline: Deadline) -> Result<Value, Error> {
+        if let Some(path) = Path::of(selector)? {
+            let aim = json!({ "enabled": false });
+            return self
+                .point_inside("drag to", &path, aim, deadline, |_, _| Vec::new())
+                .await;
+        }
         let aim = json!({
             "selector": selector, "steady": self.options.steady, "enabled": false,
         });
@@ -228,7 +237,7 @@ impl Page {
             .map_err(|_| late("evaluating a script", limit))?
     }
 
-    async fn in_page(&self, world: &str, source: &str) -> Result<Value, Error> {
+    pub(super) async fn in_page(&self, world: &str, source: &str) -> Result<Value, Error> {
         let evaluated = json!({
             "expression": source, "uniqueContextId": world, "awaitPromise": true, "returnByValue": true,
             "userGesture": true,
@@ -337,7 +346,8 @@ impl Page {
             .map_err(|_| late("evaluating a script in every frame", limit))?
     }
 
-    /// Whether the page has a frame of another process, which this engine doesn't follow.
+    /// Whether the page has a frame of another process, which
+    /// [`evaluate_everywhere`](Self::evaluate_everywhere) can't reach.
     pub fn has_far_frames(&self) -> bool {
         self.tab.state().has_far_frames
     }
@@ -395,4 +405,5 @@ fn stop_looking(chrome: &Chrome, session: Option<&str>, began: &Value) {
     drop(chrome.send(session, "Runtime.releaseObject", object));
 }
 
-const REPLACED: &str = "Execution context was destroyed, most likely because of a navigation";
+pub(super) const REPLACED: &str =
+    "Execution context was destroyed, most likely because of a navigation";

@@ -281,3 +281,73 @@ fn complete(cookie: &mut Value) {
         }
     }
 }
+
+/// The credentials of a context, as `user:password` or `user:password@origin`, a path of the server, and what the
+/// page says. `@` is the server.
+pub const CREDENTIALS: &[(&str, &[&str], &str, &str)] = &[
+    (
+        "right",
+        &["ada:secret"],
+        "/private?is=ada:secret",
+        "ada:secret",
+    ),
+    (
+        "wrong",
+        &["ada:other"],
+        "/private?is=ada:secret",
+        "refused ada:other",
+    ),
+    ("none", &[], "/private?is=ada:secret", "refused -:-"),
+    (
+        "of this origin",
+        &["ada:secret@@"],
+        "/private?is=ada:secret",
+        "ada:secret",
+    ),
+    (
+        "of another origin",
+        &["ada:secret@http://127.0.0.1:1"],
+        "/private?is=ada:secret",
+        "refused -:-",
+    ),
+    (
+        "the first that fit",
+        &["eva:x@http://127.0.0.1:1", "ada:secret@@", "eva:y"],
+        "/private?is=ada:secret",
+        "ada:secret",
+    ),
+    (
+        "no second try",
+        &["eva:y", "ada:secret"],
+        "/private?is=ada:secret",
+        "refused eva:y",
+    ),
+    (
+        "of nobody who asks",
+        &["ada:secret"],
+        "/headers",
+        "none none no cookies",
+    ),
+    (
+        "beyond ASCII",
+        &["ada:ñ€"],
+        "/private?is=ada:%C3%B1%E2%82%AC",
+        "ada:ñ€",
+    ),
+];
+
+/// The parts of the credentials of a case.
+pub fn credentials(given: &str, base: &str) -> (String, String, Option<String>) {
+    let (user, rest) = given.split_once(':').unwrap();
+    let (password, origin) = match rest.split_once('@') {
+        Some((password, origin)) => (password, Some(origin.replace('@', base))),
+        None => (rest, None),
+    };
+    (user.into(), password.into(), origin)
+}
+
+/// The page, a request of its script, and a frame of it, each of which the server asks for the credentials.
+pub const PRIVATE: &str = "Promise.all([document.getElementById('log').textContent, \
+    fetch(location.href).then(reply => reply.text()).then(text => /id=\"log\">([^<]*)/.exec(text)[1]), \
+    new Promise(done => { const frame = document.createElement('iframe'); frame.src = location.href; \
+        frame.onload = () => done(frame.contentDocument.getElementById('log').textContent); document.body.append(frame) })])";

@@ -85,6 +85,9 @@ rm -rf -- "$profile"
 /// How long Chrome may take to answer what is no step of a page, such as opening a context.
 const ANSWER: Duration = Duration::from_secs(30);
 
+/// What Chrome says when a page goes before it answers, and what this says for a frame of another process.
+pub(super) const GONE: &str = "Inspected target navigated or closed";
+
 /// How long a setting waits for the workers and the frames in another process that a tab has.
 const BUSY: Duration = Duration::from_millis(500);
 
@@ -256,11 +259,14 @@ struct Inner {
 }
 
 impl Routes {
-    fn remove_tab(&mut self, session: &str) -> Option<Arc<Tab>> {
+    /// Take away a tab and the sessions of its children, which it gives too.
+    fn remove_tab(&mut self, session: &str) -> Option<(Arc<Tab>, Vec<String>)> {
         let tab = self.tabs.remove(session)?;
-        self.children
-            .retain(|_, child| !Arc::ptr_eq(&child.tab, &tab));
-        Some(tab)
+        let children = (self.children)
+            .extract_if(|_, child| Arc::ptr_eq(&child.tab, &tab))
+            .map(|(session, _)| session)
+            .collect();
+        Some((tab, children))
     }
 
     /// Take away a child session and those that came with it.
@@ -292,6 +298,8 @@ pub(super) struct Chrome {
     /// What the thread of [`write`] sends. Chrome quits when this goes.
     commands: mpsc::Sender<Vec<u8>>,
     routes: Mutex<Routes>,
+    /// How many steps want new tabs to wait: see `popups.rs`.
+    pub(super) holders: Mutex<usize>,
     /// Closes when this goes, or when the process ends.
     _alive: PipeWriter,
     last_id: AtomicU64,
@@ -316,6 +324,7 @@ impl Chrome {
         let chrome = Arc::new(Self {
             commands: sender,
             routes: Mutex::default(),
+            holders: Mutex::default(),
             _alive: alive,
             last_id: AtomicU64::new(0),
             has_quit: Arc::default(),
@@ -334,6 +343,10 @@ impl Chrome {
 
     fn routes(&self) -> MutexGuard<'_, Routes> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn tabs(&self) -> Vec<Arc<Tab>> {
+        self.routes().tabs.values().cloned().collect()
     }
 
     pub(super) fn has_quit(&self) -> bool {
@@ -413,15 +426,15 @@ impl Chrome {
         &self,
         session: &str,
         tab: &Arc<Tab>,
-        method: &'static str,
-        params: Value,
+        setting: &Arc<Setting>,
     ) -> Result<(), Error> {
         let one_at_a_time = tab.setting.lock().await;
-        self.send(Some(session), method, params.clone()).await?;
-        let setting = Setting { method, params };
+        let method = setting.method;
+        self.send(Some(session), method, setting.params.clone())
+            .await?;
         let sent: Vec<_> = {
             let mut state = tab.state();
-            state.keep(setting.clone());
+            state.keep(Arc::clone(setting));
             let children: Vec<String> = (self.routes().children.iter())
                 .filter(|(_, child)| Arc::ptr_eq(&child.tab, tab))
                 .filter(|(_, child)| child.is_frame || setting.is_for_workers())
@@ -499,10 +512,13 @@ impl Chrome {
             {
                 self.end_session(session, "it was closed");
             }
+            // What only the steps that wait for a tab ask for: see `popups.rs`.
+            if event == "Target.attachedToTarget" {
+                self.tab_opened(&message["params"]);
+            }
             // What only the steps that wait for a download ask for: see `downloads.rs`.
             if event == "Target.targetCreated" || event.starts_with("Browser.download") {
-                let tabs: Vec<_> = self.routes().tabs.values().cloned().collect();
-                for tab in tabs {
+                for tab in self.tabs() {
                     tab.follow_downloads(event, &message["params"]);
                 }
             }
@@ -537,7 +553,13 @@ impl Chrome {
                         .collect();
                     (is_frame, Gone(gone), owed)
                 };
-                drop(owed);
+                // A step inside of the frame goes there again.
+                for pending in owed {
+                    let _ = pending.sender.send(Err(Error::Protocol {
+                        method: pending.method,
+                        message: GONE.into(),
+                    }));
+                }
                 // One that came back to the process of the page says so after this. As Playwright, wait for
                 // what the page says until it answers.
                 if is_frame {
@@ -545,15 +567,28 @@ impl Chrome {
                     drop(self.begin_with(Some(session), "Page.enable", nothing, None, gone));
                 }
             }
+            // A frame in another process asks in its own session.
+            "Fetch.requestPaused" => {
+                let (method, params) = tab.paused(&message["params"]);
+                drop(self.send(Some(session), method, params));
+            }
+            "Fetch.authRequired" => {
+                let answer = tab.state().authenticate(&message["params"]);
+                drop(self.send(Some(session), "Fetch.continueWithAuth", answer));
+            }
             // The rest of what a child says is about its own documents, not about the tab's.
             _ if source.session.is_some() => {
                 if [
                     "Runtime.consoleAPICalled",
                     "Runtime.exceptionThrown",
+                    "Runtime.executionContextCreated",
+                    "Runtime.executionContextDestroyed",
+                    "Runtime.executionContextsCleared",
                     "Log.entryAdded",
                     "Page.frameNavigated",
                     "Page.frameAttached",
                     "Page.frameDetached",
+                    "Page.windowOpen",
                     "Network.requestWillBeSent",
                     "Network.loadingFinished",
                     "Network.loadingFailed",
@@ -563,26 +598,11 @@ impl Chrome {
                     tab.receive(&source, event, &message["params"]);
                 }
             }
-            // Playwright dismisses the dialogs that nobody listens to.
+            // The page waits for it, and so does each command to it.
             "Page.javascriptDialogOpening" => {
-                let accept = message["params"]["type"] == "beforeunload";
-                drop(self.send(
-                    Some(session),
-                    "Page.handleJavaScriptDialog",
-                    json!({ "accept": accept }),
-                ));
+                let answer = tab.state().dialogs.open(&message["params"]);
+                drop(self.send(Some(session), "Page.handleJavaScriptDialog", answer));
             }
-            // Only the tabs that read and write the storage of an origin ask for this.
-            "Fetch.requestPaused" => drop(self.send(
-                Some(session),
-                "Fetch.fulfillRequest",
-                json!({
-                    "requestId": message["params"]["requestId"], "responseCode": 200,
-                    "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
-                    // <html></html>
-                    "body": "PGh0bWw+PC9odG1sPg==",
-                }),
-            )),
             "Inspector.targetCrashed" => self.end_session(session, "it crashed"),
             _ => tab.receive(&source, event, &message["params"]),
         }
@@ -632,10 +652,16 @@ impl Chrome {
         drop(self.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({})));
     }
 
-    fn end_session(&self, session: &str, reason: &str) {
+    /// A tab is gone, or nobody wants it any more: every step in it and in its frames ends now.
+    pub(super) fn end_session(&self, session: &str, reason: &str) {
         let (tab, replies) = {
             let mut routes = self.routes();
-            (routes.remove_tab(session), routes.owed(session))
+            let (tab, children) = routes.remove_tab(session).unzip();
+            let mut replies = routes.owed(session);
+            for child in children.into_iter().flatten() {
+                replies.extend(routes.owed(&child));
+            }
+            (tab, replies)
         };
         if let Some(tab) = tab {
             tab.close(reason);

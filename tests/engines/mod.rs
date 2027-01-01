@@ -1,8 +1,12 @@
 //! One set of steps over both engines, so that a scenario runs the same on each.
 #![allow(dead_code, clippy::large_enum_variant, clippy::unit_arg)]
 
+pub mod contents;
+pub mod dialogs;
 pub mod differences;
+pub mod frames;
 pub mod operations;
+pub mod popups;
 pub mod regressions;
 pub mod scenarios;
 pub mod selectors;
@@ -141,6 +145,9 @@ impl From<pw::Error> for Failure {
             "attribute is only supported for roles",
             "Unknown attribute",
             "selector cannot be first",
+            "Selector cannot start with",
+            "Selector cannot end with",
+            "not allowed inside composite locators",
             "must be one of",
         ]
         .iter()
@@ -161,6 +168,8 @@ impl From<pw::Error> for Failure {
             || has("Node is not an <input>")
             || has("requires passing a path to a directory")
             || has("not attached to the DOM")
+            || has("Failed to read CSS file")
+            || has("<iframe> was expected")
         {
             Kind::Element
         } else {
@@ -235,6 +244,8 @@ pub struct Tab {
     limits: Limits,
     /// The files that it uploads, which go with it.
     files: OnceCell<tempfile::TempDir>,
+    /// The dialogs that Playwright told of.
+    dialogs: dialogs::Heard,
     /// How long the steps of each name took.
     pub steps: RefCell<Vec<(&'static str, Duration)>>,
 }
@@ -350,6 +361,7 @@ impl Tab {
             base: base.to_owned(),
             limits,
             files: OnceCell::new(),
+            dialogs: dialogs::Heard::default(),
             steps: RefCell::default(),
         }
     }
@@ -375,7 +387,7 @@ impl Tab {
     }
 
     pub async fn goto(&self, path: &str) -> Step {
-        let url = if path.contains("://") {
+        let url = if path.contains("://") || path.starts_with("about:") {
             path.to_owned()
         } else {
             format!("{}{path}", self.base)
@@ -747,6 +759,9 @@ impl Tab {
             return Ok(context.add_init_script(target).await.map(|()| none())?);
         }
         if verb == "errors" {
+            if let Driver::Playwright { page, .. } = &*self.driver {
+                wait_for_errors(page).await;
+            }
             return Ok(self.page_errors().join(", "));
         }
         // A step on the session that must fail, and lets the case go on.
@@ -763,7 +778,15 @@ impl Tab {
         } else {
             (String::new(), Vec::new())
         };
+        let style = target.split_once('|').filter(|_| verb == "style");
+        let style = style.map(|(kind, given)| match kind {
+            "path" => (kind, self.upload(&format!("|{given}")).1[0].clone()),
+            _ => (kind, given.into()),
+        });
+        let sheet = style.clone().map(|(kind, given)| (kind.to_owned(), given));
         let (into, given) = (field.clone(), files.clone());
+        let heard = self.dialogs.clone();
+        let home = self.base.clone();
         step!(
             self,
             "operate",
@@ -921,6 +944,28 @@ impl Tab {
                             .await
                             .map(|()| none())?
                     }
+                    "set-content" => {
+                        let options = pw::protocol::GotoOptions::new().timeout(action);
+                        let written = page.set_content(&to, Some(options)).await;
+                        written.map(|()| none())?
+                    }
+                    "style" => {
+                        let (kind, given) = sheet.unwrap();
+                        let options = pw::protocol::AddStyleTagOptions::builder();
+                        let given = given.to_str().unwrap();
+                        let options = match kind.as_str() {
+                            "content" => options.content(given),
+                            "url" => options.url(given),
+                            _ => options.path(given),
+                        };
+                        page.add_style_tag(options.build()).await.map(|_| none())?
+                    }
+                    "popup" => popups::playwright(&page, &to, action)
+                        .await?
+                        .replace(&home, ""),
+                    "count-of" => locator.count().await?.to_string(),
+                    "answer" => heard.click(&page, &to, action).await?,
+                    "dialogs" => format!("{:?}", heard.all()),
                     "hold" => page.keyboard().down(&to).await.map(|()| none())?,
                     "release" => page.keyboard().up(&to).await.map(|()| none())?,
                     "drag" => {
@@ -1069,6 +1114,24 @@ impl Tab {
                     "wait-url" => {
                         (tab.wait_for_url(|url| url.ends_with(target)).await).map(|()| none())?
                     }
+                    "set-content" => tab.set_content(target).await.map(|()| none())?,
+                    "style" => {
+                        let (kind, given) = style.unwrap();
+                        let text = given.to_str().unwrap().to_owned();
+                        let style = match kind {
+                            "content" => direct::StyleTag::Content(text),
+                            "url" => direct::StyleTag::Url(text),
+                            _ => direct::StyleTag::Path(given),
+                        };
+                        tab.add_style_tag(&style).await.map(|()| none())?
+                    }
+                    "popup" => popups::direct(tab, target).await?.replace(&self.base, ""),
+                    "count-of" => tab.count(target).await?.to_string(),
+                    "answer" => dialogs::direct(tab, target).await?,
+                    "dialogs" => {
+                        let all: Vec<_> = tab.dialogs().iter().map(dialogs::shown).collect();
+                        format!("{all:?}")
+                    }
                     "hold" => tab.hold_key(target).await.map(|()| none())?,
                     "release" => tab.release_key(target).await.map(|()| none())?,
                     "drag" => {
@@ -1093,6 +1156,7 @@ impl Tab {
             let folder = tempfile::tempdir().unwrap();
             for (name, content) in [
                 ("a.txt", "first"),
+                ("hides.css", "#a { display: none }"),
                 ("b.csv", "1,2"),
                 ("empty.json", ""),
                 ("Dos ñ.PDF", "%PDF"),
@@ -1225,6 +1289,71 @@ impl Tab {
                 .map(first)
                 .collect(),
         }
+    }
+}
+
+/// Runs each case on both engines, and fails with those that end otherwise than `different` says.
+pub async fn compare(cases: &[differences::Case], different: &[(&str, &str, &str)]) {
+    use differences::{RACES, run};
+    use futures_util::StreamExt as _;
+
+    let server = Server::start(4);
+    let server = &server;
+    let only = std::env::var("ENGINES_ONLY").unwrap_or_default();
+    let cases = cases.iter().filter(|(name, ..)| name.contains(&only));
+    let outcomes: Vec<_> = futures_util::stream::iter(cases)
+        .map(|case| async move {
+            let playwright = run(Engine::Playwright, server, case).await;
+            let direct = run(Engine::Direct, server, case).await;
+            if case.0 == "console after loading" {
+                return (
+                    case.0,
+                    String::new(),
+                    if direct == "2 []" {
+                        String::new()
+                    } else {
+                        direct
+                    },
+                );
+            }
+            if RACES.contains(&case.0) {
+                let steps = |outcome: String| outcome.split('[').next().unwrap().trim().to_owned();
+                return (case.0, steps(playwright), steps(direct));
+            }
+            (case.0, playwright, direct)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    let mut unexpected = Vec::new();
+    for (name, playwright, direct) in &outcomes {
+        if std::env::var_os("ENGINES_PRINT").is_some() {
+            println!("{name} | {playwright} | {direct}");
+        }
+        let known = different.iter().find(|(known, ..)| known == name);
+        let is_expected = if *name == "replaced all the time" {
+            // On a slow machine Playwright may never see the button still. The direct engine has to click.
+            direct.is_empty() && ["", "Timeout"].contains(&playwright.as_str())
+        } else {
+            known.map_or(playwright == direct, |(_, one, other)| {
+                playwright == one && direct == other
+            })
+        };
+        if !is_expected {
+            unexpected.push(format!(
+                "{name}: Playwright {playwright:?}, direct {direct:?}"
+            ));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+/// The errors of a page can come after the answer to the step that made them on Playwright. The direct engine gets
+/// no time, because there they come before it.
+pub async fn wait_for_errors(page: &pw::protocol::Page) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while page.page_errors().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

@@ -713,8 +713,6 @@ pub const DIFFERENT: &[(&str, &str, &str)] = &[
     ),
     // Both fail; `browser_select` of laravel-testing-rs fails in its own script.
     ("select on a field", "Script []", "Element []"),
-    // Not covered.
-    ("frame selector", "[]", "Selector []"),
 ];
 
 /// The cases that end by when things happen: `repeat_a_case` counts how. Messages of the console can
@@ -738,6 +736,9 @@ pub const RACES: &[&str] = &[
 pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> String {
     let tab = Tab::open(engine, &server.url, LIMITS).await;
     let mut seen = Vec::new();
+    // The other name of this machine is another site.
+    let far = server.url.replace("127.0.0.1", "localhost");
+    let page = page.replace("@FAR@", &far);
     // No step ran then, so it isn't how one ended.
     if let Err(failure) = tab.html(&format!("{LOG}{page}")).await {
         tab.close().await;
@@ -746,6 +747,7 @@ pub async fn run(engine: Engine, server: &Server, (_, page, steps): &Case) -> St
     let result: Step = async {
         for line in steps.lines() {
             let line = line.replace("@NL@", "\n");
+            let line = line.replace("@>", ">> internal:control=enter-frame >>");
             let (verb, rest) = line.split_once(' ').unwrap_or((&line, ""));
             let (target, value) = match verb {
                 "fill" | "type" | "keys" | "select" | "select-several" | "see-in" => {
