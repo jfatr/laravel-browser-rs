@@ -207,10 +207,13 @@ globalThis.__direct ??= (() => {
     return control.closest('label')?.control ?? control;
   };
   const isChecked = (element) => checkedState(controlOf(element)) ?? fail('element', 'Not a checkbox or radio button');
+  // Whether the frame of this document can be seen, and those around it: see `frames.rs`.
+  let isFrameSeen = true;
+  const isSeen = (element) => isFrameSeen && isVisible(element);
   const missing = (element, states) => {
     if (!element.isConnected) return 'element was detached from the DOM';
     for (const state of states) {
-      if (state === 'visible' && !isVisible(element)) return 'element is not visible';
+      if (state === 'visible' && !isSeen(element)) return 'element is not visible';
       if (state === 'enabled' && isDisabled(controlOf(element))) return 'element is not enabled';
       if (state === 'editable' && isReadonly(controlOf(element))) return 'element is not editable';
       if (state === 'interactive' && closest(controlOf(element), '[inert]')) return 'element is inert';
@@ -260,21 +263,24 @@ globalThis.__direct ??= (() => {
     mouse: ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'],
     hover: ['mousemove'],
   };
-  for (const [kind, type] of Object.entries(guarded).flatMap(([kind, types]) => types.map((type) => [kind, type]))) {
-    // Registered before any script of the page runs, so a click that would land elsewhere reaches nothing.
-    addEventListener(
-      type,
-      (event) => {
-        if (guard?.kind !== kind || !event.isTrusted) return;
-        guard.result ??= hit([event.clientX, event.clientY], guard.target) ?? 'done';
-        if (guard.result !== 'done') {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-        }
-      },
-      { capture: true, passive: false },
-    );
-  }
+  const watch = () => {
+    for (const [kind, type] of Object.entries(guarded).flatMap(([kind, types]) => types.map((type) => [kind, type]))) {
+      // Registered before any script of the page runs, so a click that would land elsewhere reaches nothing.
+      addEventListener(
+        type,
+        (event) => {
+          if (guard?.kind !== kind || !event.isTrusted) return;
+          guard.result ??= hit([event.clientX, event.clientY], guard.target) ?? 'done';
+          if (guard.result !== 'done') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        { capture: true, passive: false },
+      );
+    }
+  };
+  watch();
   // Whether it has the same place in frames at least 15 ms apart: the first frame after an idle time
   // comes at once, and a page's timers may not have run before the second.
   const isSteady = async (element, time = 15) => {
@@ -337,7 +343,38 @@ globalThis.__direct ??= (() => {
     return ['INPUT', 'TEXTAREA', 'SELECT'].includes(control.nodeName) ? control.value : fail('element', 'Node is not an <input>, <textarea> or <select> element');
   };
 
+  // The frames that steps went through, so that they find them again.
+  const numbers = new WeakMap();
+  const entered = new Map();
+  const frameOf = (number) => entered.get(number)?.deref() ?? null;
+  // How the inside of a frame lies in this document: where it begins, and how large its pixels are. Null when it
+  // is turned, which no two numbers say.
+  const insideOf = (element) => {
+    for (let around = element; around; around = around.assignedSlot ?? outOf(around)) {
+      const { transform, rotate, offsetPath } = styleOf(around);
+      const { a, b, c, d, is2D } = new DOMMatrix(transform === 'none' ? '' : transform);
+      if (!is2D || b !== 0 || c !== 0 || a <= 0 || d <= 0 || rotate !== 'none' || (offsetPath ?? 'none') !== 'none') return null;
+    }
+    const { left, top, width, height } = element.getBoundingClientRect();
+    const { paddingLeft, paddingTop } = styleOf(element);
+    const [across, down] = [width / element.offsetWidth, height / element.offsetHeight];
+    return {
+      x: left + (element.clientLeft + parseFloat(paddingLeft)) * across,
+      y: top + (element.clientTop + parseFloat(paddingTop)) * down,
+      across,
+      down,
+    };
+  };
+
   const present = (selector) => find(selector)[0] ?? fail('element', `Element not found: ${selector}`);
+  // The same one for all the looks of a `step` inside of a frame, until it says `leave`. An element that nothing
+  // refers to any more is as good as removed.
+  const held = new Map();
+  const first = (selector, step) => {
+    if (!step) return present(selector);
+    if (!held.has(step)) held.set(step, new WeakRef(present(selector)));
+    return held.get(step).deref() ?? document.createElement('i');
+  };
   let moving = null;
   let upload = null;
   let dragging = null;
@@ -389,14 +426,54 @@ globalThis.__direct ??= (() => {
         aiming.delete(step);
       }
     },
+    // The first half of going into a frame: its element, if it is there.
+    enter: ({ selector }) => {
+      const element = only(selector);
+      if (!element) return null;
+      if (!['IFRAME', 'FRAME'].includes(element.nodeName)) fail('element', `${selector} is ${describe(element)}, and an <iframe> was expected`);
+      if (!numbers.has(element)) {
+        numbers.set(element, entered.size + 1);
+        entered.set(entered.size + 1, new WeakRef(element));
+      }
+      return { number: numbers.get(element), isSeen: isSeen(element) };
+    },
+    // Where a point, or a box, inside of a frame is in this document. A step of the pointer also wants the frame to
+    // be still and to get what lands there, unless it is forced. One with `events` then stops what lands on
+    // something else, as in `aim`.
+    outside: async ({ number, point, box, steady, isChecked, events, step }) => {
+      const element = frameOf(number);
+      if (!element?.isConnected) return { reason: 'the frame was detached from the DOM' };
+      // The step may end meanwhile, and then leaves no guard.
+      if (events) aiming.add(step);
+      const isStill = !steady || (await isSteady(element));
+      const isOver = events && !aiming.delete(step);
+      if (!isStill || isOver) return { reason: 'the frame is not stable' };
+      const inside = insideOf(element);
+      if (!inside) return fail('element', `the frame ${describe(element)} is turned, and its points can't be told`);
+      const outer = ([x, y]) => [inside.x + x * inside.across, inside.y + y * inside.down];
+      if (box) {
+        const [x, y] = outer([box.x, box.y]);
+        return { box: { x, y, width: box.width * inside.across, height: box.height * inside.down } };
+      }
+      const there = outer(point);
+      if (events && guard !== null && guard.step !== step) return { reason: TAKEN };
+      const obstacle = isChecked ? hit(there, element) : null;
+      if (obstacle) return { reason: obstacle };
+      if (events) {
+        guard = { target: element, step, kind: events, result: null };
+      }
+      return { point: there };
+    },
     // No timer here: Chrome holds a page's timers back until the frame after an input.
-    landed: ({ step }) => {
+    landed: ({ step, isInside }) => {
       if (!step || guard?.step !== step) return 'done';
-      const result = guard.result ?? 'done';
+      // The input may go to what covers the frame, where nobody inside of it hears of it.
+      const result = guard.result ?? (isInside && guard.kind ? 'the input did not reach the frame' : 'done');
       free();
       return result;
     },
     leave: ({ step }) => {
+      held.delete(step);
       aiming.delete(step);
       if (guard?.step === step) free();
     },
@@ -538,8 +615,16 @@ globalThis.__direct ??= (() => {
     },
     contents: ({ selector }) => find(selector).map((element) => element.textContent ?? ''),
     // Whether one of the first hundred is visible: Pest looks at no more.
-    seen: ({ selector }) => find(selector).slice(0, 100).some(isVisible),
+    seen: ({ selector }) => find(selector).slice(0, 100).some(isSeen),
     title: () => document.title,
+    url: () => document.URL,
+    // Opening a document takes the listeners of its window away, ours too. They come before those of its scripts.
+    write: ({ html }) => {
+      document.open();
+      watch();
+      document.write(html);
+      document.close();
+    },
     tree: () => selectors().tree(),
     selectorOf: ({ reference }) => selectors().selectorOf(reference),
     source: () => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + (document.documentElement?.outerHTML ?? ''),
@@ -550,8 +635,8 @@ globalThis.__direct ??= (() => {
         const holds = {
           attached: () => element !== null,
           detached: () => element === null,
-          visible: () => element !== null && isVisible(element),
-          hidden: () => element === null || !isVisible(element),
+          visible: () => element !== null && isSeen(element),
+          hidden: () => element === null || !isSeen(element),
         }[state]();
         return holds ? {} : `element is not ${state}`;
       }),
@@ -571,7 +656,7 @@ globalThis.__direct ??= (() => {
     texts: ({ selector }) => find(selector).map((element) => element.innerText ?? ''),
     visible: ({ selector }) => {
       const element = only(selector);
-      return element !== null && isVisible(element);
+      return element !== null && isSeen(element);
     },
     expectText: ({ selector, text, not, timeout }) => {
       const wanted = collapsed(text);
@@ -595,7 +680,7 @@ globalThis.__direct ??= (() => {
           try {
             strict = null;
             const element = only(selector);
-            return (element !== null && isVisible(element)) === visible ? {} : `but it was ${visible ? 'hidden' : 'visible'}`;
+            return (element !== null && isSeen(element)) === visible ? {} : `but it was ${visible ? 'hidden' : 'visible'}`;
           } catch (error) {
             if (error.kind !== 'strict') throw error;
             strict = error;
@@ -678,8 +763,8 @@ globalThis.__direct ??= (() => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return { x, y, width, height };
     },
-    scroll: ({ selector, timeout }) => {
-      const element = present(selector);
+    scroll: ({ selector, timeout, step }) => {
+      const element = first(selector, step);
       return waiting(`scroll to ${selector}`, timeout, async () => {
         if (!(await isSteady(element))) return 'element is not stable';
         if (!element.isConnected) return fail('element', 'Element is not attached to the DOM');
@@ -688,16 +773,16 @@ globalThis.__direct ??= (() => {
         return {};
       });
     },
-    state: ({ selector, state, timeout }) => {
-      const element = present(selector);
+    state: ({ selector, state, timeout, step }) => {
+      const element = first(selector, step);
       return waiting(`wait until ${selector} is ${state}`, timeout, async () => {
         if (state === 'stable') return (await isSteady(element)) ? {} : 'element is not stable';
         if (!element.isConnected) return state === 'hidden' ? {} : fail('element', 'Element is not attached to the DOM');
         const control = controlOf(element);
         if (state === 'editable' && isReadonly(control) === null) fail('element', 'Element is not an <input>, <textarea>, <select> or [contenteditable] element');
         const holds = {
-          visible: () => isVisible(element),
-          hidden: () => !isVisible(element),
+          visible: () => isSeen(element),
+          hidden: () => !isSeen(element),
           enabled: () => !isDisabled(control),
           disabled: () => isDisabled(control),
           editable: () => !isDisabled(control) && !isReadonly(control),
@@ -711,8 +796,11 @@ globalThis.__direct ??= (() => {
     // What `selectors.js` takes from here, and where it goes.
     base: { fail, normalize, during, remember, tagOf, isElement, isText, outOf, closest, styleOf, everywhere, isTextShown, isStyledVisible, isVisible, isSkipped, textOf, refsOf, isDisabledNatively },
     selectors: null,
-    carrier: () => upload.carrier,
+    // None in a document that came after the one of the upload.
+    carrier: () => upload?.carrier ?? null,
+    frameOf,
     run: async (operation, argument) => {
+      if ('isFrameSeen' in argument) ({ isFrameSeen } = argument);
       try {
         return { ok: (await operations[operation](argument)) ?? null };
       } catch (error) {

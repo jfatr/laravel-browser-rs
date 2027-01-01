@@ -152,6 +152,36 @@ pipe, without Node. It is faster and covers less, and nothing uses it unless you
 [its figures](benches/engines/README.md) and [what it covers](benches/engines/COVERAGE.md).
 With `direct-websocket`, `Browser::connect` uses a browser that runs already, at its `ws://` address.
 
+A step that opens a dialog can answer it and read its message. Without an answer, dialogs are dismissed:
+
+```rust
+use laravel_browser::direct::Answer;
+
+let dialog = page.answer_dialog(Answer::Accept, page.click("#delete")).await?;
+assert_eq!(dialog.message, "Delete the report?");
+```
+
+`page.frame("iframe#card")` has the steps, reads and assertions of a page inside of a frame, of another site too:
+
+```rust
+let card = page.frame("iframe#card");
+card.fill("#number", "4242").await?;
+card.press("Pay").await?;
+card.assert_see("Paid").await?;
+```
+
+`page.popup(step)` gives the tab that a step opens, with the headers, scripts and credentials of its page:
+
+```rust
+let invoice = page.popup(page.click("text=Print")).await?;
+invoice.assert_see("Invoice 1").await?;
+invoice.close().await?;
+```
+
+`page.set_content(html)` writes a document without a server, and `page.add_style_tag` adds a style sheet.
+
+`ContextOptions::http_credentials` answers servers that ask for a name and a password with a 401.
+
 ## Run the suites on PostgreSQL
 
 The suites that use a database run on SQLite. To run them on PostgreSQL, name an existing database;
