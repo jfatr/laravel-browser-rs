@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::chrome::{Browser, GONE, Undo, parse};
 use super::context::{ContextOptions, Device, metrics};
-use super::frames::{Path as Frames, within};
+use super::frames::{Path as Frames, is_gone, within};
 use super::popups::Holder;
 use super::tab::{End, Home, SCRIPT, SELECTORS, Setting, Tab, WORLD, thrown};
 use super::{Error, files, keyboard};
@@ -974,7 +974,7 @@ impl Page {
             match tokio::time::timeout(deadline.left() + MARGIN, self.load_files(&read, &frames))
                 .await
             {
-                Ok(Err(error)) if is_replaced(&error) => {}
+                Ok(Err(error)) if is_gone(&error) => {}
                 Ok(loaded) => loaded?,
                 Err(_) => {
                     return Err(deadline.late(&format!(
@@ -999,10 +999,11 @@ impl Page {
             return Ok(());
         }
         let place = self.place_in(frames).await?;
-        let place = place.ok_or_else(|| Error::Protocol {
+        let gone = || Error::Protocol {
             method: "Runtime.evaluate",
             message: GONE.into(),
-        })?;
+        };
+        let place = place.ok_or_else(gone)?;
         let carrier = self
             .send_to(
                 &place.session,
@@ -1011,6 +1012,10 @@ impl Page {
             )
             .await?;
         let id = json!({ "objectId": carrier["result"]["objectId"] });
+        // An exception is an object too.
+        if id["objectId"].is_null() || !carrier["exceptionDetails"].is_null() {
+            return Err(gone());
+        }
         let files = json!({ "files": paths, "objectId": id["objectId"] });
         self.send_to(&place.session, "DOM.setFileInputFiles", files)
             .await?;

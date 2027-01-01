@@ -2035,3 +2035,63 @@ async fn an_element_that_leaves_a_frame_is_hidden() {
         }
     }
 }
+
+/// An upload begins again when the document goes on to another one with the same input, in a page and in a frame.
+#[tokio::test]
+async fn an_upload_follows_its_input_to_the_next_document() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    std::fs::write(&file, "first").unwrap();
+    let (browser, _) = launch("upload-leaves", &[]);
+    let port = serve(|path| {
+        match path {
+        "/framed" => "<iframe id=f src=/></iframe>".into(),
+        _ => {
+            "<input id=u type=file><script>setTimeout(() => location.reload(), Math.random() * 12)</script>".into()
+        }
+    }
+    });
+    let mut wrong = Vec::new();
+    for (path, selector) in [
+        ("/", "#u"),
+        ("/framed", "#f >> internal:control=enter-frame >> #u"),
+    ] {
+        let context = open(&browser).await;
+        let page = context.page();
+        let _ = page.goto(&format!("http://127.0.0.1:{port}{path}")).await;
+        let started = Instant::now();
+        while started.elapsed() < 4 * LIMIT {
+            let given = page.set_input_files(selector, &[&file]).await;
+            // One that never finds the time for it is late, which is no concern here.
+            if !matches!(given, Ok(()) | Err(Error::Timeout(_))) {
+                wrong.push(format!("{path}: {given:?}"));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Opening a named pipe would wait for somebody to write to it, with no limit, and hold back all that runs beside.
+#[tokio::test]
+async fn a_style_from_a_named_pipe_is_refused_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let pipe = folder.path().join("style.css");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let (browser, _) = launch("style-pipe", &[]);
+    let context = open(&browser).await;
+    let writer = pipe.clone();
+    // Lets a step that waits for it go on, so that this test ends.
+    std::thread::spawn(move || {
+        std::thread::sleep(3 * LIMIT);
+        let _ = std::fs::write(writer, "p { color: red }");
+    });
+    let started = Instant::now();
+    let added = context.page().add_style_tag(&StyleTag::Path(pipe)).await;
+    let took = started.elapsed();
+    assert!(
+        matches!(added, Err(Error::Element(_))) && took < 2 * LIMIT,
+        "{added:?} after {took:?}"
+    );
+}

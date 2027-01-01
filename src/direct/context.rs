@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -75,21 +76,63 @@ impl HttpCredentials {
         let Some(given) = &self.origin else {
             return Ok(self.clone());
         };
-        let url = reqwest::Url::parse(given).ok().filter(|url| {
-            ["http", "https"].contains(&url.scheme())
-                && (url.username(), url.password()) == ("", None)
-                && (url.path(), url.query(), url.fragment()) == ("/", None, None)
-        });
-        let url = url.ok_or_else(|| {
+        let origin = written_origin(given).ok_or_else(|| {
             Error::Navigation(format!(
                 "the credentials are for `{given}`, which isn't an origin such as https://example.org"
             ))
         })?;
         Ok(Self {
-            origin: Some(url.origin().ascii_serialization()),
+            origin: Some(origin),
             ..self.clone()
         })
     }
+}
+
+/// An origin as Chrome writes it, or none for what it would write otherwise or refuse: a part of an IPv4 address, or
+/// letters beyond ASCII. This module has no crate to read a URL: see its doc.
+fn written_origin(given: &str) -> Option<String> {
+    let given = given.to_ascii_lowercase();
+    let (scheme, place) = given
+        .strip_suffix('/')
+        .unwrap_or(&given)
+        .split_once("://")?;
+    let own = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (host, rest) = if let Some(inside) = place.strip_prefix('[') {
+        let (address, rest) = inside.split_once(']')?;
+        let address: Ipv6Addr = address.parse().ok()?;
+        if address.to_ipv4_mapped().is_some() {
+            return None;
+        }
+        (format!("[{address}]"), rest)
+    } else {
+        let (host, rest) = place.split_at(place.find(':').unwrap_or(place.len()));
+        let is_letter = |one: u8| one.is_ascii_alphanumeric() || b".-_".contains(&one);
+        if host.is_empty() || !host.bytes().all(is_letter) {
+            return None;
+        }
+        let last = host.strip_suffix('.').unwrap_or(host).rsplit('.').next()?;
+        let is_number = last.bytes().all(|one| one.is_ascii_digit())
+            || (last.strip_prefix("0x"))
+                .is_some_and(|rest| rest.bytes().all(|one| one.is_ascii_hexdigit()));
+        if is_number && host.parse::<Ipv4Addr>().is_err() {
+            return None;
+        }
+        (host.to_owned(), rest)
+    };
+    if rest.is_empty() {
+        return Some(format!("{scheme}://{host}"));
+    }
+    let port = (rest.strip_prefix(':')).filter(|port| port.bytes().all(|one| one.is_ascii_digit()));
+    let port: u16 = port?.parse().ok()?;
+    Some(if port == own {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    })
 }
 
 /// Without the password, which would end in the output of a test.
@@ -874,4 +917,41 @@ fn fonts() -> Value {
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_origin;
+
+    #[test]
+    fn an_origin_is_written_as_chrome_does() {
+        for (given, written) in [
+            ("http://example.org", "http://example.org"),
+            ("HTTPS://Example.org:443/", "https://example.org"),
+            ("http://example.org:443", "http://example.org:443"),
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+            ("http://[0:0::1]:8080", "http://[::1]:8080"),
+            ("http://my_app.test:080", "http://my_app.test"),
+        ] {
+            assert_eq!(written_origin(given).as_deref(), Some(written), "{given}");
+        }
+        for given in [
+            "http://127.1",
+            "http://256.1.1.1",
+            "http://010.0.0.1",
+            "http://0x7f.1",
+            "http://example.0x1",
+            "http://[::ffff:1.2.3.4]",
+            "http://[::1",
+            "http://[::1]8",
+            "http://a b",
+            "http://example.org:",
+            "http://example.org:+80",
+            "http://example.org:99999",
+            "http://example.org//",
+            "http://a.\u{f1}.org",
+        ] {
+            assert_eq!(written_origin(given), None, "{given}");
+        }
+    }
 }

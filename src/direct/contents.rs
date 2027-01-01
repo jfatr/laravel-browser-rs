@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use super::files;
 use super::page::{Place, Ready, is_replaced, late, or_forever};
 use super::steps::REPLACED;
 use super::{Error, Page};
@@ -69,7 +70,8 @@ impl Page {
             StyleTag::Content(content) => json!({ "content": content, "url": null }),
             StyleTag::Url(url) => json!({ "content": null, "url": url }),
             StyleTag::Path(path) => {
-                let content = std::fs::read_to_string(path).map_err(|error| {
+                let content = files::open(path).and_then(std::io::read_to_string);
+                let content = content.map_err(|error| {
                     Error::Element(format!("can't read the style {}: {error}", path.display()))
                 })?;
                 json!({ "content": content, "url": null })

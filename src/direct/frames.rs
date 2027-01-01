@@ -138,7 +138,7 @@ fn when_absent(operation: &str, argument: &Value, has_begun: bool) -> Option<Val
 }
 
 /// Whether the document that a command was for is gone, or the frame with it.
-fn is_gone(error: &Error) -> bool {
+pub(super) fn is_gone(error: &Error) -> bool {
     is_replaced(error)
         || matches!(error, Error::Protocol { message, .. } if [
             "Session with given id not found",
@@ -243,6 +243,15 @@ impl Page {
         Ok(())
     }
 
+    /// Tell a document that a step is over, without waiting.
+    fn leave(&self, place: &Place, step: u64) {
+        let leave = json!({
+            "expression": format!("__direct.run(\"leave\", {{ step: {step} }})"),
+            "uniqueContextId": place.world, "returnByValue": true,
+        });
+        drop(self.send_to(&place.session, "Runtime.evaluate", leave));
+    }
+
     /// [`run_until`](Self::run_until) inside of frames.
     pub(super) async fn run_inside(
         &self,
@@ -254,9 +263,13 @@ impl Page {
     ) -> Result<Value, Error> {
         let deadline = Instant::now() + limit;
         // These hold on to the element that they found first.
-        if ["state", "scroll"].contains(&operation) {
-            argument["step"] = json!(self.next_step());
+        let step = ["state", "scroll"]
+            .contains(&operation)
+            .then(|| self.next_step());
+        if let Some(step) = step {
+            argument["step"] = json!(step);
         }
+        let mut holding: Option<Holding<'_>> = None;
         let mut has_begun = false;
         let attempt = async {
             loop {
@@ -266,6 +279,16 @@ impl Page {
                 let failed = match self.enter(frames).await? {
                     Some(inside) => {
                         look = inside.look(left);
+                        let is_there = (holding.as_ref())
+                            .is_some_and(|one| one.place.world == inside.place.world);
+                        if let (Some(step), false) = (step, is_there) {
+                            let place = inside.place.clone();
+                            holding = Some(Holding {
+                                page: self,
+                                place,
+                                step,
+                            });
+                        }
                         argument["timeout"] = json!(look.as_secs_f64() * 1000.0);
                         argument["isFrameSeen"] = json!(inside.is_seen);
                         match self.run_in(&inside.place, operation, &argument).await {
@@ -498,6 +521,19 @@ fn with_limit(error: Error, look: Duration, limit: Duration) -> Error {
     }
 }
 
+/// The element that a wait found first, in the document that holds on to it until the wait is over.
+struct Holding<'a> {
+    page: &'a Page,
+    place: Place,
+    step: u64,
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        self.page.leave(&self.place, self.step);
+    }
+}
+
 /// What a step of the pointer leaves in the document of its element and in those around it, until it knows where its
 /// input landed: see `Guard` in `page.rs`.
 struct Guards<'a> {
@@ -547,11 +583,7 @@ impl Drop for Guards<'_> {
             return;
         }
         for place in self.places() {
-            let leave = format!("__direct.run(\"leave\", {{ step: {} }})", self.step);
-            let leave = json!({
-                "expression": leave, "uniqueContextId": place.world, "returnByValue": true,
-            });
-            drop(self.page.send_to(&place.session, "Runtime.evaluate", leave));
+            self.page.leave(place, self.step);
         }
     }
 }
