@@ -218,7 +218,10 @@ pub async fn playwright(page: &Page, target: &str, limit: Duration) -> pw::Resul
                 check.to_contain_text(rest).await?;
             }
             "sleep" => tokio::time::sleep(Duration::from_millis(rest.parse().unwrap())).await,
-            "errors" => read.push(tab.page_errors().len().to_string()),
+            "errors" => {
+                super::wait_for_errors(&tab).await;
+                read.push(tab.page_errors().len().to_string());
+            }
             "popup" => tab = open(&tab.clone(), rest).await?,
             "close" => tab.close().await?,
             "closed" => read.push(tab.is_closed().to_string()),
